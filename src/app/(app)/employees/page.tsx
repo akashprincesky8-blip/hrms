@@ -1,0 +1,255 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import { UserPlus, Pencil, Search } from "lucide-react";
+import { api, post, patch } from "@/lib/client";
+import { Card, Badge, Spinner, Modal, Field, EmptyState, statusTone } from "@/components/ui";
+
+interface Employee {
+  id: string;
+  employeeCode: string;
+  firstName: string;
+  lastName: string;
+  email: string;
+  phone: string | null;
+  employmentType: string;
+  status: string;
+  baseSalary: string;
+  dateOfJoining: string;
+  department?: { id: string; name: string } | null;
+  designation?: { id: string; title: string } | null;
+  location?: { id: string; name: string } | null;
+  defaultShift?: { id: string; name: string } | null;
+  user?: { role: string; email: string } | null;
+}
+
+interface Dept { id: string; name: string; _count: { employees: number } }
+interface Designation { id: string; title: string; level: number }
+interface ShiftType { id: string; name: string }
+interface Location { id: string; name: string }
+
+const EMPTY = {
+  firstName: "", lastName: "", email: "", phone: "", employeeCode: "", dateOfJoining: "",
+  departmentId: "", designationId: "", locationId: "", defaultShiftId: "",
+  employmentType: "PERMANENT", baseSalary: 0, createLogin: true,
+};
+
+export default function EmployeesPage() {
+  const [employees, setEmployees] = useState<Employee[]>([]);
+  const [departments, setDepartments] = useState<Dept[]>([]);
+  const [designations, setDesignations] = useState<Designation[]>([]);
+  const [shifts, setShifts] = useState<ShiftType[]>([]);
+  const [locations, setLocations] = useState<Location[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [q, setQ] = useState("");
+  const [deptFilter, setDeptFilter] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [addOpen, setAddOpen] = useState(false);
+  const [editEmp, setEditEmp] = useState<Employee | null>(null);
+  const [form, setForm] = useState(EMPTY);
+  const [msg, setMsg] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const params = new URLSearchParams();
+      if (q) params.set("q", q);
+      if (deptFilter) params.set("departmentId", deptFilter);
+      const data = await api<{ employees: Employee[] }>(`/api/employees?${params}`);
+      setEmployees(data.employees);
+      const meta = await api<{ departments: Dept[]; designations: Designation[] }>("/api/departments");
+      setDepartments(meta.departments);
+      setDesignations(meta.designations);
+      const shiftData = await api<{ shiftTypes: ShiftType[] }>("/api/shifts");
+      setShifts(shiftData.shiftTypes);
+      const settings = await api<{ company: { locations: Location[] } }>("/api/settings");
+      setLocations(settings.company?.locations ?? []);
+      setError(null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to load");
+    }
+    setLoading(false);
+  }, [q, deptFilter]);
+
+  useEffect(() => {
+    const t = setTimeout(load, 250);
+    return () => clearTimeout(t);
+  }, [load]);
+
+  function openAdd() {
+    setForm(EMPTY);
+    setMsg(null);
+    setAddOpen(true);
+  }
+
+  function openEdit(e: Employee) {
+    setForm({
+      firstName: e.firstName, lastName: e.lastName, email: e.email, phone: e.phone ?? "",
+      employeeCode: e.employeeCode, dateOfJoining: e.dateOfJoining?.slice(0, 10) ?? "",
+      departmentId: e.department?.id ?? "", designationId: e.designation?.id ?? "",
+      locationId: e.location?.id ?? "", defaultShiftId: e.defaultShift?.id ?? "",
+      employmentType: e.employmentType, baseSalary: Number(e.baseSalary), createLogin: false,
+    });
+    setMsg(null);
+    setEditEmp(e);
+  }
+
+  async function saveAdd() {
+    setMsg(null);
+    try {
+      await post("/api/employees", { ...form, baseSalary: Number(form.baseSalary) });
+      setAddOpen(false);
+      await load();
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : "Failed");
+    }
+  }
+
+  async function saveEdit() {
+    if (!editEmp) return;
+    setMsg(null);
+    try {
+      await patch(`/api/employees/${editEmp.id}`, {
+        firstName: form.firstName, lastName: form.lastName, phone: form.phone,
+        departmentId: form.departmentId || null, designationId: form.designationId || null,
+        locationId: form.locationId || null, defaultShiftId: form.defaultShiftId || null,
+        employmentType: form.employmentType, baseSalary: Number(form.baseSalary),
+      });
+      setEditEmp(null);
+      await load();
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : "Failed");
+    }
+  }
+
+  const fields = (
+    <div className="space-y-3">
+      <div className="grid grid-cols-2 gap-3">
+        <Field label="First name"><input className="input" value={form.firstName} onChange={(e) => setForm({ ...form, firstName: e.target.value })} /></Field>
+        <Field label="Last name"><input className="input" value={form.lastName} onChange={(e) => setForm({ ...form, lastName: e.target.value })} /></Field>
+        <Field label="Email"><input type="email" className="input" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} /></Field>
+        <Field label="Phone"><input className="input" value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} /></Field>
+        <Field label="Employee code"><input className="input" value={form.employeeCode} onChange={(e) => setForm({ ...form, employeeCode: e.target.value })} /></Field>
+        <Field label="Date of joining"><input type="date" className="input" value={form.dateOfJoining} onChange={(e) => setForm({ ...form, dateOfJoining: e.target.value })} /></Field>
+        <Field label="Department">
+          <select className="input" value={form.departmentId} onChange={(e) => setForm({ ...form, departmentId: e.target.value })}>
+            <option value="">—</option>
+            {departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+          </select>
+        </Field>
+        <Field label="Designation">
+          <select className="input" value={form.designationId} onChange={(e) => setForm({ ...form, designationId: e.target.value })}>
+            <option value="">—</option>
+            {designations.map((d) => <option key={d.id} value={d.id}>{d.title}</option>)}
+          </select>
+        </Field>
+        <Field label="Location / plant">
+          <select className="input" value={form.locationId} onChange={(e) => setForm({ ...form, locationId: e.target.value })}>
+            <option value="">—</option>
+            {locations.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+          </select>
+        </Field>
+        <Field label="Default shift">
+          <select className="input" value={form.defaultShiftId} onChange={(e) => setForm({ ...form, defaultShiftId: e.target.value })}>
+            <option value="">—</option>
+            {shifts.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+          </select>
+        </Field>
+        <Field label="Employment type">
+          <select className="input" value={form.employmentType} onChange={(e) => setForm({ ...form, employmentType: e.target.value })}>
+            {["PERMANENT", "CONTRACT", "INTERN", "TRAINEE"].map((t) => <option key={t} value={t}>{t}</option>)}
+          </select>
+        </Field>
+        <Field label="Monthly gross (basic)"><input type="number" className="input" value={form.baseSalary} onChange={(e) => setForm({ ...form, baseSalary: Number(e.target.value) })} /></Field>
+      </div>
+      {msg && <p className="text-xs text-red-600">{msg}</p>}
+    </div>
+  );
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold text-slate-800">Employees</h1>
+          <p className="text-sm text-slate-500">{employees.length} people · master data, org & statutory info</p>
+        </div>
+        <button className="btn-primary" onClick={openAdd}><UserPlus size={15} /> Add employee</button>
+      </div>
+
+      {error && <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600">{error}</p>}
+
+      <div className="flex flex-wrap gap-2">
+        <div className="relative flex-1 min-w-[220px]">
+          <Search size={15} className="absolute left-3 top-2.5 text-slate-400" />
+          <input placeholder="Search name, code, email..." className="input pl-9" value={q} onChange={(e) => setQ(e.target.value)} />
+        </div>
+        <select className="input w-48" value={deptFilter} onChange={(e) => setDeptFilter(e.target.value)}>
+          <option value="">All departments</option>
+          {departments.map((d) => <option key={d.id} value={d.id}>{d.name} ({d._count.employees})</option>)}
+        </select>
+      </div>
+
+      <Card>
+        {loading ? (
+          <Spinner />
+        ) : employees.length === 0 ? (
+          <EmptyState title="No employees found" />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[760px]">
+              <thead className="border-b border-slate-100">
+                <tr>
+                  <th className="th">Employee</th>
+                  <th className="th">Department</th>
+                  <th className="th">Designation</th>
+                  <th className="th">Shift</th>
+                  <th className="th">Type</th>
+                  <th className="th">Status</th>
+                  <th className="th"></th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-50">
+                {employees.map((e) => (
+                  <tr key={e.id} className="hover:bg-slate-50/60">
+                    <td className="td">
+                      <p className="font-medium">{e.firstName} {e.lastName}</p>
+                      <p className="text-[11px] text-slate-400">{e.employeeCode} · {e.email}</p>
+                    </td>
+                    <td className="td">{e.department?.name ?? "—"}</td>
+                    <td className="td">{e.designation?.title ?? "—"}</td>
+                    <td className="td">{e.defaultShift?.name ?? "—"}</td>
+                    <td className="td"><Badge>{e.employmentType}</Badge></td>
+                    <td className="td"><Badge tone={statusTone(e.status)}>{e.status}</Badge></td>
+                    <td className="td text-right">
+                      <button className="btn-secondary !px-2.5 !py-1.5" onClick={() => openEdit(e)}><Pencil size={13} /> Edit</button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+
+      <Modal open={addOpen} onClose={() => setAddOpen(false)} title="Add employee" wide>
+        {fields}
+        <label className="mt-3 flex items-center gap-2 text-sm text-slate-600">
+          <input type="checkbox" checked={form.createLogin} onChange={(e) => setForm({ ...form, createLogin: e.target.checked })} />
+          Create login (password: NupurHR@123)
+        </label>
+        <div className="mt-3 flex justify-end gap-2">
+          <button className="btn-secondary" onClick={() => setAddOpen(false)}>Cancel</button>
+          <button className="btn-primary" onClick={saveAdd} disabled={!form.firstName || !form.lastName || !form.email || !form.employeeCode}>Save</button>
+        </div>
+      </Modal>
+
+      <Modal open={!!editEmp} onClose={() => setEditEmp(null)} title={`Edit — ${editEmp?.firstName} ${editEmp?.lastName}`} wide>
+        {fields}
+        <div className="mt-3 flex justify-end gap-2">
+          <button className="btn-secondary" onClick={() => setEditEmp(null)}>Cancel</button>
+          <button className="btn-primary" onClick={saveEdit}>Save changes</button>
+        </div>
+      </Modal>
+    </div>
+  );
+}
