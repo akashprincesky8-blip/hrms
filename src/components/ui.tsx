@@ -1,0 +1,149 @@
+"use client";
+
+import { useEffect, type ReactNode } from "react";
+import { X } from "lucide-react";
+import { cn } from "@/lib/utils";
+
+export function Card({ children, className, title, subtitle, action }: {
+  children?: ReactNode;
+  className?: string;
+  title?: string;
+  subtitle?: string;
+  action?: ReactNode;
+}) {
+  return (
+    <div className={cn("rounded-xl border border-slate-200 bg-white shadow-card", className)}>
+      {(title || action) && (
+        <div className="flex items-center justify-between gap-3 border-b border-slate-100 px-4 py-3">
+          <div>
+            {title && <h3 className="text-sm font-semibold text-slate-800">{title}</h3>}
+            {subtitle && <p className="mt-0.5 text-xs text-slate-500">{subtitle}</p>}
+          </div>
+          {action}
+        </div>
+      )}
+      <div className="p-4">{children}</div>
+    </div>
+  );
+}
+
+export function Badge({ children, tone = "slate" }: {
+  children: ReactNode;
+  tone?: "slate" | "green" | "red" | "amber" | "brand" | "blue";
+}) {
+  const tones: Record<string, string> = {
+    slate: "bg-slate-100 text-slate-700",
+    green: "bg-emerald-100 text-emerald-700",
+    red: "bg-red-100 text-red-700",
+    amber: "bg-amber-100 text-amber-800",
+    brand: "bg-brand-100 text-brand-700",
+    blue: "bg-sky-100 text-sky-700",
+  };
+  return (
+    <span className={cn("inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium", tones[tone])}>
+      {children}
+    </span>
+  );
+}
+
+export function Modal({ open, onClose, title, children, wide }: {
+  open: boolean;
+  onClose: () => void;
+  title: string;
+  children: ReactNode;
+  wide?: boolean;
+}) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    if (open) window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
+  if (!open) return null;
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <div className="absolute inset-0 bg-slate-900/50 backdrop-blur-sm" onClick={onClose} />
+      <div className={cn("relative max-h-[90vh] w-full overflow-auto rounded-xl bg-white shadow-xl", wide ? "max-w-3xl" : "max-w-lg")}>
+        <div className="sticky top-0 flex items-center justify-between border-b border-slate-100 bg-white px-4 py-3">
+          <h3 className="text-sm font-semibold text-slate-800">{title}</h3>
+          <button onClick={onClose} className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600">
+            <X size={16} />
+          </button>
+        </div>
+        <div className="p-4">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+export function Field({ label, children, hint }: { label: string; children: ReactNode; hint?: string }) {
+  return (
+    <label className="block">
+      <span className="mb-1 block text-xs font-medium text-slate-600">{label}</span>
+      {children}
+      {hint && <span className="mt-1 block text-[11px] text-slate-400">{hint}</span>}
+    </label>
+  );
+}
+
+export function Spinner({ label }: { label?: string }) {
+  return (
+    <div className="flex items-center justify-center gap-2 py-10 text-sm text-slate-500">
+      <span className="h-4 w-4 animate-spin rounded-full border-2 border-slate-300 border-t-brand-600" />
+      {label ?? "Loading..."}
+    </div>
+  );
+}
+
+export function EmptyState({ title, hint }: { title: string; hint?: string }) {
+  return (
+    <div className="py-10 text-center">
+      <p className="text-sm font-medium text-slate-600">{title}</p>
+      {hint && <p className="mt-1 text-xs text-slate-400">{hint}</p>}
+    </div>
+  );
+}
+
+export function StatCard({ label, value, tone = "brand", hint }: {
+  label: string;
+  value: string | number;
+  tone?: "brand" | "green" | "amber" | "red";
+  hint?: string;
+}) {
+  const tones: Record<string, string> = {
+    brand: "from-brand-600 to-brand-800",
+    green: "from-emerald-500 to-emerald-700",
+    amber: "from-amber-500 to-amber-600",
+    red: "from-red-500 to-red-700",
+  };
+  return (
+    <div className={cn("rounded-xl bg-gradient-to-br p-4 text-white shadow-card", tones[tone])}>
+      <p className="text-xs font-medium opacity-80">{label}</p>
+      <p className="mt-1 text-2xl font-bold">{value}</p>
+      {hint && <p className="mt-0.5 text-[11px] opacity-75">{hint}</p>}
+    </div>
+  );
+}
+
+export function statusTone(status: string): "slate" | "green" | "red" | "amber" | "brand" | "blue" {
+  switch (status) {
+    case "PRESENT":
+    case "APPROVED":
+      return "green";
+    case "LATE":
+    case "PENDING":
+    case "AUTO_DRAFT":
+      return "amber";
+    case "ABSENT":
+    case "REJECTED":
+      return "red";
+    case "ON_LEAVE":
+    case "WEEK_OFF":
+    case "HOLIDAY":
+      return "blue";
+    case "HALF_DAY":
+      return "amber";
+    default:
+      return "slate";
+  }
+}
