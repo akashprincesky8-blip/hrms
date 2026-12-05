@@ -1,0 +1,152 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import Link from "next/link";
+import { usePathname, useRouter } from "next/navigation";
+import {
+  LayoutDashboard,
+  Users,
+  Clock,
+  Timer,
+  CalendarRange,
+  CalendarDays,
+  Banknote,
+  FileBarChart,
+  Settings,
+  LogOut,
+  Menu,
+  X,
+  Download,
+} from "lucide-react";
+import { cn } from "@/lib/utils";
+import { PwaRegister } from "./pwa-register";
+
+export interface SessionUser {
+  name: string;
+  role: string;
+  email: string;
+  company: string;
+}
+
+const NAV = [
+  { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { href: "/attendance", label: "Attendance", icon: Clock, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { href: "/overtime", label: "Overtime", icon: Timer, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { href: "/shifts", label: "Shifts", icon: CalendarRange, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { href: "/leave", label: "Leave", icon: CalendarDays, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { href: "/payroll", label: "Payroll", icon: Banknote, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { href: "/employees", label: "Employees", icon: Users, roles: ["ADMIN", "HR", "MANAGER"] },
+  { href: "/reports", label: "Reports", icon: FileBarChart, roles: ["ADMIN", "HR", "MANAGER"] },
+  { href: "/settings", label: "Settings", icon: Settings, roles: ["ADMIN"] },
+];
+
+type BeforeInstallPromptEvent = Event & { prompt: () => Promise<void> };
+
+export function AppShell({ user, children }: { user: SessionUser; children: React.ReactNode }) {
+  const pathname = usePathname();
+  const router = useRouter();
+  const [open, setOpen] = useState(false);
+  const [installEvt, setInstallEvt] = useState<BeforeInstallPromptEvent | null>(null);
+
+  useEffect(() => {
+    const handler = (e: Event) => {
+      e.preventDefault();
+      setInstallEvt(e as BeforeInstallPromptEvent);
+    };
+    window.addEventListener("beforeinstallprompt", handler);
+    return () => window.removeEventListener("beforeinstallprompt", handler);
+  }, []);
+
+  async function logout() {
+    await fetch("/api/auth/logout", { method: "POST" });
+    router.replace("/login");
+    router.refresh();
+  }
+
+  const items = NAV.filter((n) => n.roles.includes(user.role));
+
+  const sidebar = (
+    <div className="flex h-full flex-col">
+      <div className="flex items-center gap-2.5 px-4 py-5">
+        <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-brand-600 text-lg font-bold text-white">N</div>
+        <div>
+          <p className="text-sm font-bold text-white">NupurHRMS</p>
+          <p className="text-[10px] text-brand-200">{user.company}</p>
+        </div>
+      </div>
+      <nav className="flex-1 space-y-1 overflow-y-auto px-2">
+        {items.map((n) => {
+          const active = pathname.startsWith(n.href);
+          return (
+            <Link
+              key={n.href}
+              href={n.href}
+              onClick={() => setOpen(false)}
+              className={cn(
+                "flex items-center gap-3 rounded-lg px-3 py-2 text-sm transition",
+                active ? "bg-white/15 font-semibold text-white" : "text-brand-100 hover:bg-white/10"
+              )}
+            >
+              <n.icon size={17} />
+              {n.label}
+            </Link>
+          );
+        })}
+      </nav>
+      <div className="border-t border-white/10 p-3">
+        {installEvt && (
+          <button
+            onClick={() => installEvt.prompt()}
+            className="mb-2 flex w-full items-center gap-2 rounded-lg bg-accent/20 px-3 py-2 text-xs font-medium text-amber-200 hover:bg-accent/30"
+          >
+            <Download size={14} /> Install app (PWA)
+          </button>
+        )}
+        <p className="px-3 text-xs font-medium text-white">{user.name}</p>
+        <p className="px-3 text-[10px] text-brand-200">{user.role}</p>
+        <button
+          onClick={logout}
+          className="mt-2 flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-brand-100 hover:bg-white/10"
+        >
+          <LogOut size={15} /> Sign out
+        </button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="flex min-h-screen">
+      <PwaRegister />
+      {/* Desktop sidebar */}
+      <aside className="hidden w-60 flex-col bg-gradient-to-b from-brand-800 to-brand-900 md:flex">
+        {sidebar}
+      </aside>
+
+      {/* Mobile sidebar */}
+      {open && (
+        <div className="fixed inset-0 z-40 md:hidden">
+          <div className="absolute inset-0 bg-slate-900/60" onClick={() => setOpen(false)} />
+          <aside className="absolute left-0 top-0 h-full w-64 bg-gradient-to-b from-brand-800 to-brand-900">
+            <button className="absolute right-3 top-4 text-white/70" onClick={() => setOpen(false)}>
+              <X size={18} />
+            </button>
+            {sidebar}
+          </aside>
+        </div>
+      )}
+
+      <div className="flex-1">
+        <header className="sticky top-0 z-30 flex items-center justify-between border-b border-slate-200 bg-white/90 px-4 py-3 backdrop-blur md:hidden">
+          <button onClick={() => setOpen(true)} className="rounded p-1 hover:bg-slate-100">
+            <Menu size={20} />
+          </button>
+          <p className="text-sm font-bold text-brand-800">NupurHRMS</p>
+          <button onClick={logout} className="rounded p-1 hover:bg-slate-100">
+            <LogOut size={18} />
+          </button>
+        </header>
+        <main className="mx-auto max-w-6xl p-4 md:p-6">{children}</main>
+      </div>
+    </div>
+  );
+}
