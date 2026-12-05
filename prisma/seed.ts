@@ -1,0 +1,423 @@
+/**
+ * NupurHRMS seed — demo company: a manufacturing plant + office.
+ * Creates org structure, shifts, 12 employees with logins, 30 days of
+ * realistic attendance (late arrivals, overtime, night shifts), leave,
+ * payroll setup and manufacturing extras (contractor, safety, PPE, skills).
+ *
+ * Run: npm run db:seed   (or via `npm run demo`)
+ */
+import { PrismaClient, Prisma } from "@prisma/client";
+import bcrypt from "bcryptjs";
+import {
+  computeLateArrival,
+  computeOvertime,
+  roundTo,
+  parseHHMM,
+  shiftWindow,
+  DEFAULT_OT_RULES,
+  DEFAULT_LATE_RULES,
+  type SalaryComponent,
+} from "../src/lib/rules";
+
+const db = new PrismaClient();
+
+const rand = (min: number, max: number) => Math.floor(Math.random() * (max - min + 1)) + min;
+const pick = <T,>(arr: T[]): T => arr[rand(0, arr.length - 1)];
+
+function dateOnly(d: Date) {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+}
+function addDays(d: Date, days: number) {
+  const n = new Date(d);
+  n.setDate(n.getDate() + days);
+  return n;
+}
+function atTime(day: Date, minutes: number) {
+  const t = new Date(day);
+  t.setHours(Math.floor(minutes / 60), minutes % 60, rand(0, 59), 0);
+  return t;
+}
+
+async function main() {
+  const existing = await db.company.findUnique({ where: { code: "NUPUR-DEMO" } });
+  if (existing) {
+    console.log("✅ Demo data already seeded (company NUPUR-DEMO exists). Nothing to do.");
+    return;
+  }
+
+  console.log("🌱 Seeding NupurHRMS demo...");
+
+  const company = await db.company.create({
+    data: {
+      name: "Nupur Industries Demo",
+      code: "NUPUR-DEMO",
+      legalName: "Nupur Industries Demo Pvt Ltd",
+      country: "IN",
+      currency: "INR",
+      timezone: "Asia/Kolkata",
+      settings: {
+        create: {
+          otRuleJson: DEFAULT_OT_RULES as unknown as Prisma.InputJsonObject,
+          lateRuleJson: DEFAULT_LATE_RULES as unknown as Prisma.InputJsonObject,
+          payrollJson: {},
+          weekOffDays: 0,
+        },
+      },
+    },
+  });
+
+  // Locations (geo-fenced punch zones)
+  const plant = await db.location.create({
+    data: { companyId: company.id, name: "Plant 1 — Gate A", address: " MIDC Industrial Area, Pune", geoLat: 19.076, geoLng: 72.8777, geoFenceRadiusM: 300 },
+  });
+  const office = await db.location.create({
+    data: { companyId: company.id, name: "Head Office", address: "B-7, Business Park, Pune", geoLat: 19.1136, geoLng: 72.8697, geoFenceRadiusM: 150 },
+  });
+
+  // Departments & designations
+  const deptNames = [
+    ["Production", "PROD"], ["Quality", "QUAL"], ["Maintenance", "MNT"], ["Human Resources", "HRD"], ["Finance", "FIN"],
+  ] as const;
+  const departments: Record<string, string> = {};
+  for (const [name, code] of deptNames) {
+    const d = await db.department.create({ data: { companyId: company.id, name, code } });
+    departments[code] = d.id;
+  }
+  const desigTitles = [
+    ["Operator", 1], ["Line Supervisor", 2], ["QC Inspector", 2], ["Maintenance Technician", 2], ["HR Executive", 3], ["Plant Manager", 4], ["Finance Manager", 4],
+  ] as const;
+  const designations: Record<string, string> = {};
+  for (const [title, level] of desigTitles) {
+    const d = await db.designation.create({ data: { companyId: company.id, title, level } });
+    designations[title] = d.id;
+  }
+
+  // Shifts
+  const shiftDefs = [
+    { name: "General (Office)", code: "GEN", startTime: "09:00", endTime: "18:00", graceMinutes: 15, isNightShift: false, color: "#4F46E5" },
+    { name: "Morning Shift A", code: "A", startTime: "06:00", endTime: "14:30", graceMinutes: 10, isNightShift: false, color: "#059669" },
+    { name: "Afternoon Shift B", code: "B", startTime: "14:30", endTime: "23:00", graceMinutes: 10, isNightShift: false, color: "#F59E0B" },
+    { name: "Night Shift C", code: "C", startTime: "22:00", endTime: "06:30", graceMinutes: 10, isNightShift: true, color: "#7C3AED" },
+  ];
+  const shifts: Record<string, { id: string; startTime: string; endTime: string; isNightShift: boolean; graceMinutes: number }> = {};
+  for (const s of shiftDefs) {
+    const created = await db.shiftType.create({ data: { companyId: company.id, ...s } });
+    shifts[s.code] = { id: created.id, startTime: created.startTime, endTime: created.endTime, isNightShift: created.isNightShift, graceMinutes: created.graceMinutes };
+  }
+
+  // Leave types
+  const leaveDefs = [
+    { name: "Casual Leave", code: "CL", annualQuota: 12, isCarryForward: false, requiresDocument: false },
+    { name: "Earned Leave", code: "EL", annualQuota: 15, isCarryForward: true, maxCarryForward: 15, requiresDocument: false },
+    { name: "Sick Leave", code: "SL", annualQuota: 7, isCarryForward: false, requiresDocument: true },
+    { name: "Comp Off", code: "CO", annualQuota: 6, isCarryForward: true, maxCarryForward: 12, requiresDocument: false },
+  ];
+  const leaveTypes: Record<string, string> = {};
+  for (const l of leaveDefs) {
+    const t = await db.leaveType.create({ data: { companyId: company.id, ...l } });
+    leaveTypes[l.code] = t.id;
+  }
+
+  // Holidays
+  const y = new Date().getFullYear();
+  for (const [name, m, d] of [["Republic Day", 0, 26], ["Independence Day", 7, 15], ["Gandhi Jayanti", 9, 2], ["Diwali", 10, 1]] as const) {
+    await db.holiday.create({ data: { companyId: company.id, name, date: dateOnly(new Date(y, m, d)) } });
+  }
+
+  // Salary structure
+  const structureComponents: SalaryComponent[] = [
+    { code: "HRA", name: "House Rent Allowance", type: "EARNING", calcType: "PERCENT_OF_BASIC", value: 40 },
+    { code: "CONV", name: "Conveyance Allowance", type: "EARNING", calcType: "FIXED", value: 1600 },
+    { code: "SPL", name: "Special Allowance", type: "EARNING", calcType: "PERCENT_OF_BASIC", value: 15 },
+  ];
+  const structure = await db.salaryStructure.create({
+    data: {
+      companyId: company.id,
+      name: "Default India",
+      currency: "INR",
+      componentsJson: structureComponents as unknown as Prisma.InputJsonObject,
+      isDefault: true,
+    },
+  });
+
+  // Employees
+  interface EmpDef {
+    code: string; first: string; last: string; email: string; password: string; role: "ADMIN" | "HR" | "MANAGER" | "EMPLOYEE";
+    dept: string; desig: string; shift: string; location: string; salary: number; type?: "PERMANENT" | "CONTRACT";
+  }
+  const empDefs: EmpDef[] = [
+    { code: "NUP001", first: "Priya", last: "Sharma", email: "admin@nupurhrms.dev", password: "Admin@123", role: "ADMIN", dept: "PROD", desig: "Plant Manager", shift: "GEN", location: "plant", salary: 65000 },
+    { code: "NUP002", first: "Anjali", last: "Mehta", email: "hr@nupurhrms.dev", password: "Hr@123", role: "HR", dept: "HRD", desig: "HR Executive", shift: "GEN", location: "office", salary: 38000 },
+    { code: "NUP003", first: "Ravi", last: "Patel", email: "manager@nupurhrms.dev", password: "Manager@123", role: "MANAGER", dept: "PROD", desig: "Line Supervisor", shift: "A", location: "plant", salary: 42000 },
+    { code: "NUP004", first: "Vikram", last: "Singh", email: "worker1@nupurhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "MNT", desig: "Maintenance Technician", shift: "B", location: "plant", salary: 26000 },
+    { code: "NUP005", first: "Amit", last: "Kumar", email: "amit.kumar@nupurhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "PROD", desig: "Operator", shift: "A", location: "plant", salary: 21000 },
+    { code: "NUP006", first: "Sunita", last: "Devi", email: "sunita.devi@nupurhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "PROD", desig: "Operator", shift: "B", location: "plant", salary: 21000 },
+    { code: "NUP007", first: "Manoj", last: "Yadav", email: "manoj.yadav@nupurhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "PROD", desig: "Operator", shift: "C", location: "plant", salary: 22000, type: "CONTRACT" },
+    { code: "NUP008", first: "Kavita", last: "Joshi", email: "kavita.joshi@nupurhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "QUAL", desig: "QC Inspector", shift: "A", location: "plant", salary: 28000 },
+    { code: "NUP009", first: "Deepak", last: "Nair", email: "deepak.nair@nupurhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "PROD", desig: "Operator", shift: "B", location: "plant", salary: 21500 },
+    { code: "NUP010", first: "Rekha", last: "Gupta", email: "rekha.gupta@nupurhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "FIN", desig: "Finance Manager", shift: "GEN", location: "office", salary: 55000 },
+    { code: "NUP011", first: "Sanjay", last: "Mishra", email: "sanjay.mishra@nupurhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "PROD", desig: "Operator", shift: "A", location: "plant", salary: 20500, type: "CONTRACT" },
+    { code: "NUP012", first: "Pooja", last: "Iyer", email: "pooja.iyer@nupurhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "HRD", desig: "HR Executive", shift: "GEN", location: "office", salary: 32000 },
+  ];
+
+  const employees: { id: string; def: EmpDef }[] = [];
+  for (const def of empDefs) {
+    const hash = await bcrypt.hash(def.password, 10);
+    const emp = await db.employee.create({
+      data: {
+        companyId: company.id,
+        employeeCode: def.code,
+        firstName: def.first,
+        lastName: def.last,
+        email: def.email,
+        phone: `9${rand(100000000, 999999999)}`,
+        gender: ["Priya", "Anjali", "Sunita", "Kavita", "Rekha", "Pooja"].includes(def.first) ? "FEMALE" : "MALE",
+        dateOfBirth: new Date(rand(1978, 2001), rand(0, 11), rand(1, 28)),
+        dateOfJoining: addDays(new Date(), -rand(120, 900)),
+        departmentId: departments[def.dept],
+        designationId: designations[def.desig],
+        locationId: def.location === "plant" ? plant.id : office.id,
+        employmentType: def.type ?? "PERMANENT",
+        status: "ACTIVE",
+        defaultShiftId: shifts[def.shift].id,
+        baseSalary: def.salary,
+        bankName: "HDFC Bank",
+        bankAccount: `5010${rand(10000000, 99999999)}`,
+        bankIfsc: "HDFC0001234",
+        panNumber: `ABCPD${rand(1000, 9999)}E`,
+        uanNumber: `10${rand(1000000000, 9999999999)}`,
+        pfNumber: `IN/PUN/${rand(100000, 999999)}`,
+      },
+    });
+
+    const user = await db.user.create({
+      data: { email: def.email, passwordHash: hash, role: def.role, companyId: company.id },
+    });
+    await db.employee.update({ where: { id: emp.id }, data: { userId: user.id } });
+
+    await db.employeeSalary.create({
+      data: { employeeId: emp.id, structureId: structure.id, basicAmount: def.salary, effectiveFrom: dateOnly(new Date()) },
+    });
+
+    employees.push({ id: emp.id, def });
+  }
+
+  // Manager: Ravi Patel supervises production operators
+  const supervisor = employees.find((e) => e.def.code === "NUP003")!;
+  for (const e of employees) {
+    if (["NUP005", "NUP006", "NUP007", "NUP009", "NUP011"].includes(e.def.code)) {
+      await db.employee.update({ where: { id: e.id }, data: { managerId: supervisor.id } });
+    }
+  }
+
+  // Leave balances (current year)
+  const year = new Date().getFullYear();
+  for (const e of employees) {
+    for (const [code, entitled, cf] of [["CL", 12, 0], ["EL", 15, 5], ["SL", 7, 0], ["CO", 6, 0]] as const) {
+      await db.leaveBalance.create({
+        data: { employeeId: e.id, leaveTypeId: leaveTypes[code], year, entitled, carriedForward: cf, used: rand(0, 4) },
+      });
+    }
+  }
+
+  // Sample leave requests
+  const amit = employees.find((e) => e.def.code === "NUP005")!;
+  const sunita = employees.find((e) => e.def.code === "NUP006")!;
+  await db.leaveRequest.create({
+    data: {
+      employeeId: amit.id, leaveTypeId: leaveTypes["CL"], startDate: addDays(new Date(), 3), endDate: addDays(new Date(), 4),
+      days: 2, reason: "Family function at hometown", status: "PENDING",
+    },
+  });
+  await db.leaveRequest.create({
+    data: {
+      employeeId: sunita.id, leaveTypeId: leaveTypes["SL"], startDate: addDays(new Date(), -10), endDate: addDays(new Date(), -10),
+      days: 1, reason: "Fever", status: "APPROVED", reviewedAt: addDays(new Date(), -11), reviewNote: "Get well soon",
+    },
+  });
+
+  // 30 days of attendance using the real rule engines
+  const otRules = DEFAULT_OT_RULES;
+  const lateRules = DEFAULT_LATE_RULES;
+  const holidaySet = new Set(
+    (await db.holiday.findMany({ where: { companyId: company.id } })).map((h) => h.date.toDateString())
+  );
+
+  let lateMarksTotal = 0;
+  let otLogsTotal = 0;
+
+  for (const e of employees) {
+    const shift = shifts[e.def.shift];
+    const win = shiftWindow(shift.startTime, shift.endTime);
+    let monthLateCount = 0;
+
+    for (let i = 29; i >= 0; i--) {
+      const day = dateOnly(addDays(new Date(), -i));
+      const dow = day.getDay();
+      const isSunday = dow === 0;
+      const isSaturday = dow === 6 && e.def.shift === "GEN"; // office: 5-day week
+      if (isSunday || isSaturday) continue;
+      if (holidaySet.has(day.toDateString())) continue;
+
+      // ~7% absent
+      if (Math.random() < 0.07) {
+        await db.attendanceRecord.create({
+          data: { companyId: company.id, employeeId: e.id, date: day, shiftTypeId: shift.id, status: "ABSENT" },
+        });
+        continue;
+      }
+
+      // Check-in: sometimes late (10-30 min beyond start)
+      const lateRoll = Math.random();
+      const lateMinutes = lateRoll < 0.16 ? rand(lateRules.graceMinutes + 2, lateRules.graceMinutes + 25) : rand(0, Math.min(5, lateRules.graceMinutes));
+      const checkIn = atTime(day, parseHHMM(shift.startTime) + lateMinutes);
+
+      const lateComputation = computeLateArrival(parseHHMM(shift.startTime), checkIn, lateRules, monthLateCount);
+      if (lateComputation.isLate) monthLateCount++;
+
+      // Overtime on ~28% of days: 40-110 extra minutes
+      const otRoll = Math.random();
+      const extraOt = otRoll < 0.28 ? rand(otRules.minMinutesPerBlock + 10, 110) : 0;
+      const earlyLeave = otRoll > 0.9 ? rand(5, 20) : 0;
+
+      const checkOutMinutes = win.start + win.scheduledMinutes + extraOt - earlyLeave;
+      const checkOut = atTime(day, checkOutMinutes);
+
+      const workedMinutes = Math.round((checkOut.getTime() - checkIn.getTime()) / 60000);
+
+      const ot = computeOvertime({
+        shiftStart: win.start,
+        scheduledMinutes: win.scheduledMinutes,
+        workedMinutes,
+        checkInDate: day,
+        isHoliday: false,
+        isWeekOff: false,
+        isNightShift: shift.isNightShift,
+        rules: otRules,
+      });
+
+      const status = lateComputation.isLate ? "LATE" : "PRESENT";
+
+      await db.attendanceRecord.create({
+        data: {
+          companyId: company.id,
+          employeeId: e.id,
+          date: day,
+          shiftTypeId: shift.id,
+          checkInAt: checkIn,
+          checkOutAt: checkOut,
+          checkInGeoLat: 19.076 + Math.random() * 0.002,
+          checkInGeoLng: 72.8777 + Math.random() * 0.002,
+          checkOutGeoLat: 19.076 + Math.random() * 0.002,
+          checkOutGeoLng: 72.8777 + Math.random() * 0.002,
+          source: pick(["PWA", "PWA", "BIOMETRIC"]),
+          status,
+          lateMinutes: lateComputation.lateMinutes,
+          earlyLeaveMinutes: earlyLeave,
+          workedMinutes,
+          otMinutes: ot.cappedOtMinutes,
+        },
+      });
+
+      if (ot.cappedOtMinutes >= otRules.minMinutesPerBlock) {
+        await db.overtimeLog.create({
+          data: {
+            companyId: company.id,
+            employeeId: e.id,
+            date: day,
+            shiftTypeId: shift.id,
+            otType: shift.isNightShift ? "NIGHT" : "WEEKDAY",
+            actualMinutes: ot.cappedOtMinutes,
+            multiplier: ot.multiplier,
+            status: "APPROVED",
+            approvedAt: checkOut,
+            reason: ot.capped ? "Capped by policy" : "Auto-detected from punch data",
+          },
+        });
+        otLogsTotal++;
+      }
+    }
+    lateMarksTotal += monthLateCount;
+  }
+
+  // Manufacturing extras
+  const contractor = await db.contractor.create({
+    data: {
+      companyId: company.id,
+      name: "Shakti Manpower Services",
+      licenseNo: "CL/PUN/2023/4587",
+      contactPerson: "Suresh Kadam",
+      phone: "9822011223",
+      complianceJson: { licenceExpiry: `${y + 1}-03-31`, wageRegisterUpdated: true },
+    },
+  });
+  for (const [name, badge, trade] of [["Ramesh Pawar", "C-101", "Fitter"], ["Iqbal Sheikh", "C-102", "Welder"], ["Ganesh Salunkhe", "C-103", "Helper"]] as const) {
+    await db.contractorWorker.create({ data: { contractorId: contractor.id, name, badgeNo: badge, trade, idProof: "Aadhaar (on file)" } });
+  }
+
+  await db.safetyIncident.create({
+    data: {
+      companyId: company.id, locationId: plant.id, employeeId: supervisor.id,
+      type: "NEAR_MISS", severity: "LOW", description: "Pallet near miss at loading bay — no injury",
+      correctiveAction: "Floor markings repainted; fork-lift speed limiter set", status: "CLOSED",
+      reportedAt: addDays(new Date(), -12), closedAt: addDays(new Date(), -9),
+    },
+  });
+
+  for (const e of employees.slice(4, 8)) {
+    await db.pPEIssue.create({
+      data: { employeeId: e.id, item: pick(["Safety shoes", "Helmet", "Cut-resistant gloves", "Goggles"]), issuedAt: addDays(new Date(), -rand(5, 40)), returnDueAt: addDays(new Date(), 150) },
+    });
+  }
+
+  // Skills matrix
+  const skillDefs: [string, string, number][] = [
+    ["Machine Operation", "MACHINE_OPS", 4],
+    ["Safety Induction", "SAFETY", 5],
+    ["Quality Checks", "QUALITY", 3],
+    ["Basic IT", "IT", 3],
+  ];
+  const skills: Record<string, string> = {};
+  for (const [name, category, target] of skillDefs) {
+    const s = await db.skill.create({ data: { companyId: company.id, name, category, targetLevel: target } });
+    skills[name] = s.id;
+  }
+  for (const e of employees) {
+    for (const name of ["Machine Operation", "Safety Induction", "Quality Checks", "Basic IT"]) {
+      if (Math.random() < 0.7) {
+        await db.employeeSkill.create({
+          data: { employeeId: e.id, skillId: skills[name], level: rand(2, 5), certifiedAt: addDays(new Date(), -rand(30, 400)) },
+        });
+      }
+    }
+  }
+
+  // Training + announcement
+  const training = await db.trainingProgram.create({
+    data: { companyId: company.id, title: "Fire Safety & Evacuation Drill", category: "SAFETY", description: "Quarterly mandatory drill for plant staff", durationHrs: 2, isMandatory: true },
+  });
+  for (const e of employees.slice(0, 8)) {
+    await db.trainingAssignment.create({
+      data: { programId: training.id, employeeId: e.id, dueDate: addDays(new Date(), 14), completedAt: Math.random() < 0.5 ? addDays(new Date(), -rand(1, 10)) : null, score: rand(60, 98) },
+    });
+  }
+
+  await db.announcement.create({
+    data: { companyId: company.id, title: "Fire safety drill — Friday 11 AM", body: "All plant staff to assemble at Gate A. Office staff join via the lobby screen.", audience: "ALL" },
+  });
+  await db.announcement.create({
+    data: { companyId: company.id, title: "Overtime drive for export orders", body: "Shift B and C may see planned OT this week — requests go through your supervisor.", audience: "ALL" },
+  });
+
+  console.log("✅ Seed complete:");
+  console.log(`   • ${employees.length} employees (12 login accounts)`);
+  console.log(`   • 30 days attendance, ${lateMarksTotal} late marks, ${otLogsTotal} overtime logs`);
+  console.log("   • Sign in: admin@nupurhrms.dev / Admin@123 · hr@nupurhrms.dev / Hr@123 · worker1@nupurhrms.dev / Worker@123");
+}
+
+main()
+  .catch((e) => {
+    console.error(e);
+    process.exit(1);
+  })
+  .finally(() => db.$disconnect());
