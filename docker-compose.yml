@@ -1,0 +1,32 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: nupurhrms
+      POSTGRES_PASSWORD: nupurhrms
+      POSTGRES_DB: nupurhrms
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nupurhrms"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://nupurhrms:nupurhrms@db:5432/nupurhrms?schema=public
+      SESSION_SECRET: change-me-to-a-long-random-secret
+    ports:
+      - "3000:3000"
+    # After first boot, seed once:
+    #   docker compose exec app npx prisma db push && docker compose exec app npx prisma db seed
+
+volumes:
+  pgdata:
