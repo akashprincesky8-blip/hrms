@@ -1,0 +1,104 @@
+"use client";
+
+import { useState } from "react";
+import { useRouter } from "next/navigation";
+import { LogIn, Smartphone } from "lucide-react";
+import { post } from "@/lib/client";
+
+/** Branded sign-in card. Rendered on /login and on / for unauthenticated visitors. */
+export default function LoginForm() {
+  const router = useRouter();
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      await post("/api/auth/login", { email, password });
+      router.replace("/dashboard");
+      router.refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Login failed");
+      setBusy(false);
+    }
+  }
+
+  function fillDemo(role: string) {
+    if (role === "admin") {
+      setEmail("admin@nupurhrms.dev");
+      setPassword("Admin@123");
+    } else if (role === "hr") {
+      setEmail("hr@nupurhrms.dev");
+      setPassword("Hr@123");
+    } else {
+      setEmail("worker1@nupurhrms.dev");
+      setPassword("Worker@123");
+    }
+  }
+
+  return (
+    <div className="flex min-h-screen items-center justify-center bg-gradient-to-br from-brand-800 via-brand-700 to-brand-900 p-4">
+      <div className="w-full max-w-md">
+        <div className="mb-6 text-center text-white">
+          <div className="mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-2xl bg-white/10 text-2xl font-bold backdrop-blur">
+            N
+          </div>
+          <h1 className="text-2xl font-bold tracking-tight">NupurHRMS</h1>
+          <p className="mt-1 text-sm text-brand-100">
+            HR platform for every industry — office, retail and the factory floor
+          </p>
+        </div>
+
+        <form onSubmit={submit} className="space-y-4 rounded-2xl bg-white p-6 shadow-xl">
+          <div>
+            <label className="mb-1 block text-xs font-medium text-slate-600">Email</label>
+            <input
+              type="email"
+              required
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="you@company.com"
+              className="input"
+              autoComplete="email"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium text-slate-600">Password</label>
+            <input
+              type="password"
+              required
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="••••••••"
+              className="input"
+              autoComplete="current-password"
+            />
+          </div>
+
+          {error && <p className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-600">{error}</p>}
+
+          <button type="submit" disabled={busy} className="btn-primary w-full">
+            <LogIn size={16} /> {busy ? "Signing in..." : "Sign in"}
+          </button>
+
+          <div className="rounded-lg bg-slate-50 p-3 text-xs text-slate-500">
+            <p className="mb-1.5 font-medium text-slate-600">Demo accounts (after seeding):</p>
+            <div className="flex flex-wrap gap-1.5">
+              <button type="button" onClick={() => fillDemo("admin")} className="rounded border bg-white px-2 py-1 hover:border-brand-500">Admin</button>
+              <button type="button" onClick={() => fillDemo("hr")} className="rounded border bg-white px-2 py-1 hover:border-brand-500">HR</button>
+              <button type="button" onClick={() => fillDemo("worker")} className="rounded border bg-white px-2 py-1 hover:border-brand-500">Worker</button>
+            </div>
+          </div>
+
+          <p className="flex items-center justify-center gap-1.5 text-center text-[11px] text-slate-400">
+            <Smartphone size={12} /> Installable PWA — works offline, add to home screen
+          </p>
+        </form>
+      </div>
+    </div>
+  );
+}
