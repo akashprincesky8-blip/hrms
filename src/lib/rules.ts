@@ -1,0 +1,421 @@
+/**
+ * NupurHRMS rule engines — the heart of the product.
+ *
+ * OvertimeEngine  — manufacturing-grade overtime computation:
+ *   auto-detect OT from punch data, holiday/week-off/night handling,
+ *   rounding, minimum block, daily/weekly/monthly caps.
+ *
+ * LateArrivalEngine — configurable late-arrival policy:
+ *   grace period, late marks, auto half-day after N late marks,
+ *   per-minute / per-instance deductions, escalation.
+ *
+ * PayrollEngine — salary computation with India statutory presets
+ *   (PF, ESI, PT, TDS) and a fully configurable global mode.
+ *
+ * All rules are plain data (stored as JSON per company) so any
+ * industry can tune the product to its own policies.
+ */
+
+// ---------- Shared ----------
+
+export type CalcType = "FIXED" | "PERCENT_OF_BASIC";
+
+export interface SalaryComponent {
+  code: string;
+  name: string;
+  type: "EARNING" | "DEDUCTION";
+  calcType: CalcType;
+  /** FIXED → monthly amount; PERCENT_OF_BASIC → percent of basic */
+  value: number;
+}
+
+export interface PayrollRules {
+  /** Working days used to derive daily/hourly rates (e.g. 26 in India) */
+  workingDaysPerMonth: number;
+  hoursPerDay: number;
+  /** Statutory preset: "IN" applies PF/ESI/PT/TDS, "NONE" is fully global */
+  countryPreset: "IN" | "NONE";
+  pfWageCeiling: number; // monthly PF wage ceiling (IN: 15000)
+  pfEmployeeRate: number; // 12
+  esiGrossCeiling: number; // 21000
+  esiEmployeeRate: number; // 0.75
+  ptAnnualSlabs: { from: number; to: number; monthly: number }[];
+  /** New-regime style annual slabs for TDS estimate: [ {upto, rate} ] */
+  tdsSlabs: { upto: number; rate: number }[];
+  standardDeduction: number;
+}
+
+export interface OvertimeRules {
+  enabled: boolean;
+  /** OT below this many minutes is discarded */
+  minMinutesPerBlock: number;
+  /** OT minutes are rounded to the nearest N */
+  roundingMinutes: number;
+  weekdayMultiplier: number;
+  weekOffMultiplier: number;
+  holidayMultiplier: number;
+  /** Extra multiplier added for night shifts (e.g. 0.1) */
+  nightShiftExtra: number;
+  /** Max paid OT hours per day / week / month */
+  dailyCapHours: number;
+  weeklyCapHours: number;
+  monthlyCapHours: number;
+  /** If true, OT pay needs explicit approval before payroll */
+  requirePreApproval: boolean;
+  /** Auto-create OT drafts from attendance punch data */
+  autoDetectFromAttendance: boolean;
+}
+
+export interface LateRules {
+  graceMinutes: number;
+  /** After this many late marks in a month, one day becomes half-day LOP */
+  lateMarksBeforeHalfDay: number;
+  deductionType: "NONE" | "PER_MINUTE" | "LATE_MARK" | "HALF_DAY";
+  /** PER_MINUTE → amount per late minute; LATE_MARK → flat amount per late mark */
+  perMinuteAmount: number;
+  lateMarkAmount: number;
+  /** Late-mark count that triggers an HR notification */
+  escalationAfterCount: number;
+  allowRegularization: boolean;
+}
+
+export const DEFAULT_OT_RULES: OvertimeRules = {
+  enabled: true,
+  minMinutesPerBlock: 30,
+  roundingMinutes: 15,
+  weekdayMultiplier: 1.5,
+  weekOffMultiplier: 2,
+  holidayMultiplier: 2,
+  nightShiftExtra: 0.1,
+  dailyCapHours: 4,
+  weeklyCapHours: 14,
+  monthlyCapHours: 50,
+  requirePreApproval: false,
+  autoDetectFromAttendance: true,
+};
+
+export const DEFAULT_LATE_RULES: LateRules = {
+  graceMinutes: 10,
+  lateMarksBeforeHalfDay: 3,
+  deductionType: "NONE",
+  perMinuteAmount: 0,
+  lateMarkAmount: 100,
+  escalationAfterCount: 5,
+  allowRegularization: true,
+};
+
+export const DEFAULT_PAYROLL_RULES: PayrollRules = {
+  workingDaysPerMonth: 26,
+  hoursPerDay: 8,
+  countryPreset: "IN",
+  pfWageCeiling: 15000,
+  pfEmployeeRate: 12,
+  esiGrossCeiling: 21000,
+  esiEmployeeRate: 0.75,
+  ptAnnualSlabs: [
+    { from: 0, to: 12000, monthly: 0 },
+    { from: 12000, to: 15000, monthly: 150 },
+    { from: 15000, to: 999999, monthly: 200 },
+  ],
+  tdsSlabs: [
+    { upto: 400000, rate: 0 },
+    { upto: 800000, rate: 5 },
+    { upto: 1200000, rate: 10 },
+    { upto: Number.MAX_SAFE_INTEGER, rate: 15 },
+  ],
+  standardDeduction: 75000,
+};
+
+// ---------- Time helpers ----------
+
+/** Parse "HH:MM" → minutes since midnight */
+export function parseHHMM(hhmm: string): number {
+  const [h, m] = hhmm.split(":").map(Number);
+  return h * 60 + m;
+}
+
+export function minutesSinceMidnight(d: Date): number {
+  return d.getHours() * 60 + d.getMinutes();
+}
+
+/** Resolve shift start/end into minutes; handles overnight shifts. */
+export function shiftWindow(startTime: string, endTime: string) {
+  const start = parseHHMM(startTime);
+  let end = parseHHMM(endTime);
+  if (end <= start) end += 24 * 60; // overnight shift (e.g. 22:00 → 06:00)
+  return { start, end, scheduledMinutes: end - start };
+}
+
+export function roundTo(n: number, step: number): number {
+  if (step <= 0) return Math.round(n);
+  return Math.round(n / step) * step;
+}
+
+export function isWeekOff(date: Date, weekOffDay: number): boolean {
+  return date.getDay() === weekOffDay;
+}
+
+// ---------- Overtime Engine ----------
+
+export interface OtComputation {
+  /** Raw OT minutes detected beyond the shift */
+  rawOtMinutes: number;
+  /** After rounding + minimum block, before caps */
+  otMinutes: number;
+  /** After caps */
+  cappedOtMinutes: number;
+  otType: "WEEKDAY" | "WEEK_OFF" | "HOLIDAY" | "NIGHT";
+  multiplier: number;
+  /** true when OT crosses a cap and needs review */
+  capped: boolean;
+}
+
+interface OtInput {
+  shiftStart: number; // minutes since midnight
+  scheduledMinutes: number;
+  workedMinutes: number;
+  checkInDate: Date;
+  isHoliday: boolean;
+  isWeekOff: boolean;
+  isNightShift: boolean;
+  rules: OvertimeRules;
+  /** already-approved OT minutes this week / month (for caps) */
+  otMinutesUsedWeek?: number;
+  otMinutesUsedMonth?: number;
+}
+
+export function computeOvertime(input: OtInput): OtComputation {
+  const r = input.rules;
+  const empty = { rawOtMinutes: 0, otMinutes: 0, cappedOtMinutes: 0, otType: "WEEKDAY" as const, multiplier: 0, capped: false };
+  if (!r.enabled || input.workedMinutes <= input.scheduledMinutes) return empty;
+
+  const raw = input.workedMinutes - input.scheduledMinutes;
+  let ot = roundTo(raw, r.roundingMinutes);
+  if (ot < r.minMinutesPerBlock) return { ...empty, rawOtMinutes: raw };
+
+  // Determine OT category & multiplier
+  let otType: OtComputation["otType"] = "WEEKDAY";
+  let multiplier = r.weekdayMultiplier;
+  if (input.isHoliday) {
+    otType = "HOLIDAY";
+    multiplier = r.holidayMultiplier;
+  } else if (input.isWeekOff) {
+    otType = "WEEK_OFF";
+    multiplier = r.weekOffMultiplier;
+  } else if (input.isNightShift) {
+    otType = "NIGHT";
+    multiplier = r.weekdayMultiplier + r.nightShiftExtra;
+  }
+
+  // Apply caps (daily → weekly → monthly)
+  const dailyCap = r.dailyCapHours * 60;
+  let capped = false;
+  let cappedOt = Math.min(ot, dailyCap);
+  if (cappedOt < ot) capped = true;
+
+  const weeklyRemaining = Math.max(0, r.weeklyCapHours * 60 - (input.otMinutesUsedWeek ?? 0));
+  if (cappedOt > weeklyRemaining) {
+    cappedOt = Math.max(0, weeklyRemaining);
+    capped = true;
+  }
+  const monthlyRemaining = Math.max(0, r.monthlyCapHours * 60 - (input.otMinutesUsedMonth ?? 0));
+  if (cappedOt > monthlyRemaining) {
+    cappedOt = Math.max(0, monthlyRemaining);
+    capped = true;
+  }
+
+  return { rawOtMinutes: raw, otMinutes: ot, cappedOtMinutes: cappedOt, otType, multiplier, capped };
+}
+
+// ---------- Late Arrival Engine ----------
+
+export interface LateComputation {
+  lateMinutes: number;
+  /** minutes beyond grace */
+  effectiveLateMinutes: number;
+  isLate: boolean;
+  isEscalation: boolean;
+}
+
+export function computeLateArrival(
+  shiftStart: number,
+  checkIn: Date,
+  rules: LateRules,
+  monthLateCountSoFar: number
+): LateComputation {
+  const inMinutes = minutesSinceMidnight(checkIn);
+  const rawLate = Math.max(0, inMinutes - shiftStart);
+  const effective = Math.max(0, rawLate - rules.graceMinutes);
+  const isLate = effective > 0;
+  return {
+    lateMinutes: rawLate,
+    effectiveLateMinutes: effective,
+    isLate,
+    isEscalation: isLate && monthLateCountSoFar + 1 >= rules.escalationAfterCount,
+  };
+}
+
+/** Monthly late-mark aggregation → half-day LOP trigger + deduction amount */
+export interface LateMonthlyResult {
+  lateMarks: number;
+  totalLateMinutes: number;
+  halfDayTriggered: boolean;
+  escalation: boolean;
+  deductionAmount: number;
+}
+
+export function aggregateLateMonth(
+  effectiveLateMinutesList: number[],
+  rules: LateRules,
+  halfDayDailyRate: number
+): LateMonthlyResult {
+  const marks = effectiveLateMinutesList.filter((m) => m > 0).length;
+  const total = effectiveLateMinutesList.reduce((a, b) => a + b, 0);
+  const halfDayTriggered = rules.lateMarksBeforeHalfDay > 0 && marks >= rules.lateMarksBeforeHalfDay;
+
+  let deduction = 0;
+  if (rules.deductionType === "PER_MINUTE") deduction = total * rules.perMinuteAmount;
+  else if (rules.deductionType === "LATE_MARK") deduction = marks * rules.lateMarkAmount;
+  else if (rules.deductionType === "HALF_DAY" || halfDayTriggered) deduction = halfDayTriggered ? halfDayDailyRate / 2 : 0;
+
+  return {
+    lateMarks: marks,
+    totalLateMinutes: total,
+    halfDayTriggered,
+    escalation: marks >= rules.escalationAfterCount,
+    deductionAmount: Math.round(deduction),
+  };
+}
+
+// ---------- Payroll Engine ----------
+
+export interface PayrollInput {
+  basic: number;
+  /** e.g. gross monthly baseline (basic + fixed allowances) */
+  gross: number;
+  components: SalaryComponent[];
+  presentDays: number;
+  paidLeaveDays: number;
+  lopDays: number;
+  /** total approved OT minutes for the month */
+  otMinutes: number;
+  otMultiplier: number;
+  lateDeduction: number;
+  rules: PayrollRules;
+}
+
+export interface PayslipLine {
+  code: string;
+  name: string;
+  type: "EARNING" | "DEDUCTION";
+  amount: number;
+}
+
+export interface PayrollResult {
+  lines: PayslipLine[];
+  grossEarnings: number;
+  totalDeductions: number;
+  netPay: number;
+  otPay: number;
+  lopDays: number;
+  workedDays: number;
+  paidDays: number;
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+export function computePayroll(input: PayrollInput): PayrollResult {
+  const r = input.rules;
+  const perDay = input.basic / r.workingDaysPerMonth;
+
+  // 1. Loss of pay
+  const lopAmount = round2(input.lopDays * perDay);
+
+  // 2. Overtime pay — paid on top, at the applied multiplier
+  const otHours = input.otMinutes / 60;
+  // Ordinary rate of wages = gross/workingDays/hours (excludes OT itself, per standard practice)
+  const otHourlyRate = input.gross / r.workingDaysPerMonth / r.hoursPerDay;
+  const otPay = round2(otHours * otHourlyRate * input.otMultiplier);
+
+  // 3. Earnings from salary structure
+  const lines: PayslipLine[] = [];
+  let grossEarnings = 0;
+  const totalDays = r.workingDaysPerMonth;
+  const payableFraction = totalDays > 0 ? Math.max(0, totalDays - input.lopDays) / totalDays : 1;
+
+  for (const c of input.components) {
+    if (c.type !== "EARNING") continue;
+    const full = c.calcType === "FIXED" ? c.value : (input.basic * c.value) / 100;
+    const amount = round2(full * payableFraction);
+    lines.push({ code: c.code, name: c.name, type: "EARNING", amount });
+    grossEarnings += amount;
+  }
+  if (otPay > 0) {
+    lines.push({ code: "OT_PAY", name: "Overtime Pay", type: "EARNING", amount: otPay });
+    grossEarnings += otPay;
+  }
+
+  // 4. Statutory deductions (country preset)
+  const deductions: PayslipLine[] = [];
+  if (r.countryPreset === "IN") {
+    const pfWage = Math.min(input.basic, r.pfWageCeiling);
+    const pf = round2((pfWage * r.pfEmployeeRate) / 100);
+    if (pf > 0) deductions.push({ code: "PF", name: "Provident Fund (Employee)", type: "DEDUCTION", amount: pf });
+
+    if (grossEarnings <= r.esiGrossCeiling) {
+      const esi = round2((grossEarnings * r.esiEmployeeRate) / 100);
+      if (esi > 0) deductions.push({ code: "ESI", name: "ESI (Employee)", type: "DEDUCTION", amount: esi });
+    }
+
+    const monthlyGrossForPT = grossEarnings;
+    const ptSlab = r.ptAnnualSlabs.find((s) => monthlyGrossForPT > s.from && monthlyGrossForPT <= s.to);
+    if (ptSlab && ptSlab.monthly > 0) {
+      deductions.push({ code: "PT", name: "Professional Tax", type: "DEDUCTION", amount: ptSlab.monthly });
+    }
+
+    // TDS estimate: annualize gross, apply slabs, take 1/12
+    const annualGross = grossEarnings * 12 - r.standardDeduction;
+    let tdsAnnual = 0;
+    let last = 0;
+    for (const slab of r.tdsSlabs) {
+      const span = Math.max(0, Math.min(annualGross, slab.upto) - last);
+      tdsAnnual += (span * slab.rate) / 100;
+      last = slab.upto;
+      if (annualGross <= slab.upto) break;
+    }
+    const tds = round2(tdsAnnual / 12);
+    if (tds > 0) deductions.push({ code: "TDS", name: "Income Tax (TDS)", type: "DEDUCTION", amount: tds });
+  }
+
+  // 5. Other configured deductions (advance, loan, etc.)
+  for (const c of input.components) {
+    if (c.type !== "DEDUCTION") continue;
+    const full = c.calcType === "FIXED" ? c.value : (input.basic * c.value) / 100;
+    const amount = round2(full * payableFraction);
+    if (amount > 0) deductions.push({ code: c.code, name: c.name, type: "DEDUCTION", amount });
+  }
+
+  // 6. Late deduction
+  if (input.lateDeduction > 0) {
+    deductions.push({ code: "LATE", name: "Late Arrival Deduction", type: "DEDUCTION", amount: input.lateDeduction });
+  }
+  if (lopAmount > 0) {
+    deductions.push({ code: "LOP", name: "Loss of Pay", type: "DEDUCTION", amount: lopAmount });
+  }
+
+  const totalDeductions = round2(deductions.reduce((a, d) => a + d.amount, 0));
+  const netPay = round2(grossEarnings - totalDeductions);
+
+  return {
+    lines: [...lines, ...deductions],
+    grossEarnings: round2(grossEarnings),
+    totalDeductions,
+    netPay,
+    otPay,
+    lopDays: input.lopDays,
+    workedDays: round2(input.presentDays),
+    paidDays: round2(input.presentDays + input.paidLeaveDays),
+  };
+}
