@@ -1,0 +1,844 @@
+// ============================================================
+// NupurHRMS — Prisma data model
+// A complete HRMS schema: core HR operations (MVP) plus the
+// full-vision models for every planned module.
+// ============================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------- Enums ----------
+
+enum Role {
+  ADMIN
+  HR
+  MANAGER
+  EMPLOYEE
+}
+
+enum EmploymentType {
+  PERMANENT
+  CONTRACT
+  INTERN
+  TRAINEE
+}
+
+enum EmployeeStatus {
+  ACTIVE
+  ON_LEAVE
+  SUSPENDED
+  EXITED
+}
+
+enum Gender {
+  MALE
+  FEMALE
+  OTHER
+}
+
+enum AttendanceStatus {
+  PRESENT
+  LATE
+  HALF_DAY
+  ABSENT
+  ON_LEAVE
+  WEEK_OFF
+  HOLIDAY
+}
+
+enum AttendanceSource {
+  PWA
+  WEB
+  MOBILE_APP
+  BIOMETRIC
+  MANUAL
+}
+
+enum RequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+}
+
+enum OvertimeType {
+  WEEKDAY
+  WEEK_OFF
+  HOLIDAY
+  NIGHT
+}
+
+enum OvertimeStatus {
+  AUTO_DRAFT
+  PENDING
+  APPROVED
+  REJECTED
+  PAID
+}
+
+enum PayrollStatus {
+  DRAFT
+  PROCESSING
+  COMPLETED
+  LOCKED
+}
+
+enum LeaveRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+}
+
+enum DocumentType {
+  OFFER_LETTER
+  APPOINTMENT_LETTER
+  ID_PROOF
+  CERTIFICATE
+  CONTRACT
+  OTHER
+}
+
+enum IncidentType {
+  NEAR_MISS
+  INJURY
+  PROPERTY_DAMAGE
+  HAZARD
+}
+
+enum IncidentSeverity {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum AnnouncementAudience {
+  ALL
+  DEPARTMENT
+  LOCATION
+}
+
+// ---------- Tenancy & identity ----------
+
+model Company {
+  id        String   @id @default(cuid())
+  name      String
+  code      String   @unique
+  legalName String?
+  // Country preset drives statutory defaults (e.g. "IN" → PF/ESI/PT/TDS, Factories Act-style OT rules)
+  country   String   @default("IN")
+  currency  String   @default("INR")
+  timezone  String   @default("Asia/Kolkata")
+  logoUrl   String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  settings         CompanySettings?
+  users            User[]
+  employees        Employee[]
+  departments      Department[]
+  designations     Designation[]
+  locations        Location[]
+  shiftTypes       ShiftType[]
+  attendance       AttendanceRecord[]
+  overtimeLogs     OvertimeLog[]
+  leaveTypes       LeaveType[]
+  holidays         Holiday[]
+  salaryStructures SalaryStructure[]
+  payrollRuns      PayrollRun[]
+  skills           Skill[]
+  trainingPrograms TrainingProgram[]
+  jobOpenings      JobOpening[]
+  announcements    Announcement[]
+  contractors      Contractor[]
+  safetyIncidents  SafetyIncident[]
+  auditLogs        AuditLog[]
+}
+
+model CompanySettings {
+  id        String  @id @default(cuid())
+  companyId String  @unique
+  company   Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  // Rule engines are fully configurable so the same product fits
+  // factories, offices, retail chains or global teams.
+  otRuleJson   Json // OvertimeRules (multipliers, caps, approval policy)
+  lateRuleJson Json // LateRules (grace period, late-mark policy, deductions)
+  payrollJson  Json // PayrollRules (statutory components, working days, rates)
+  weekOffDays  Int  @default(0) // ISO weekday number for the default week-off (0 = Sunday)
+
+  updatedAt DateTime @updatedAt
+}
+
+model User {
+  id           String    @id @default(cuid())
+  email        String    @unique
+  passwordHash String
+  role         Role      @default(EMPLOYEE)
+  companyId    String
+  company      Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  employee     Employee? @relation("UserEmployee")
+  isActive     Boolean   @default(true)
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  notifications Notification[]
+}
+
+// ---------- Organization ----------
+
+model Department {
+  id                 String       @id @default(cuid())
+  companyId          String
+  company            Company      @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name               String
+  code               String
+  headEmployeeId     String?
+  parentDepartmentId String?
+  parentDepartment   Department?  @relation("DeptTree", fields: [parentDepartmentId], references: [id], onDelete: SetNull)
+  subDepartments     Department[] @relation("DeptTree")
+  employees          Employee[]
+  announcements      Announcement[]
+
+  @@unique([companyId, code])
+}
+
+model Designation {
+  id        String     @id @default(cuid())
+  companyId String
+  company   Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  title     String
+  level     Int        @default(1) // 1 = entry level, higher = senior
+  employees Employee[]
+
+  @@unique([companyId, title])
+}
+
+model Location {
+  id              String           @id @default(cuid())
+  companyId       String
+  company         Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name            String
+  address         String?
+  geoLat          Float?
+  geoLng          Float?
+  // Geo-fence radius for mobile punch-in validation (meters). Factory
+  // gates, offices and retail stores can each have their own fence.
+  geoFenceRadiusM Int              @default(200)
+  employees       Employee[]
+  safetyIncidents SafetyIncident[]
+
+  @@unique([companyId, name])
+}
+
+model Employee {
+  id            String         @id @default(cuid())
+  companyId     String
+  company       Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  employeeCode  String
+  user          User?          @relation("UserEmployee", fields: [userId], references: [id], onDelete: SetNull)
+  userId        String?        @unique
+  firstName     String
+  lastName      String
+  email         String         @unique
+  phone         String?
+  gender        Gender?
+  dateOfBirth   DateTime?
+  dateOfJoining DateTime
+  photoUrl      String?
+  address       String?
+
+  departmentId  String?
+  department    Department?    @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+  designationId String?
+  designation   Designation?   @relation(fields: [designationId], references: [id], onDelete: SetNull)
+  locationId    String?
+  location      Location?      @relation(fields: [locationId], references: [id], onDelete: SetNull)
+  managerId     String?
+  manager       Employee?      @relation("EmpManager", fields: [managerId], references: [id], onDelete: SetNull)
+  reports       Employee[]     @relation("EmpManager")
+
+  employmentType EmploymentType @default(PERMANENT)
+  status         EmployeeStatus @default(ACTIVE)
+  defaultShiftId String?
+  defaultShift   ShiftType?     @relation(fields: [defaultShiftId], references: [id], onDelete: SetNull)
+
+  // Compensation
+  baseSalary Decimal @db.Decimal(12, 2) @default(0) // monthly gross baseline
+  salary     EmployeeSalary?
+
+  // Statutory identity (India-first fields, reusable worldwide)
+  bankName    String?
+  bankAccount String?
+  bankIfsc    String?
+  panNumber   String?
+  uanNumber   String? // PF universal account number
+  pfNumber    String?
+  esiNumber   String?
+
+  attendance        AttendanceRecord[]
+  overtimeLogs      OvertimeLog[]
+  shiftAssignments  ShiftAssignment[]
+  shiftSwapsAsked   ShiftSwapRequest[] @relation("SwapRequester")
+  shiftSwapsFor     ShiftSwapRequest[] @relation("SwapTarget")
+  regularizations   RegularizationRequest[]
+  leaveBalances     LeaveBalance[]
+  leaveRequests     LeaveRequest[]          @relation("LeaveRequester")
+  leaveReviews      LeaveRequest[]          @relation("LeaveReviewer")
+  payslips          Payslip[]
+  skills            EmployeeSkill[]
+  trainings         TrainingAssignment[]
+  assetAssignments  AssetAssignment[]
+  documents         Document[]
+  ppeIssues         PPEIssue[]
+  incidentsReported SafetyIncident[]        @relation("IncidentReporter")
+  expenseClaims     ExpenseClaim[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([companyId, employeeCode])
+  @@index([companyId, status])
+}
+
+// ---------- Shifts & roster ----------
+
+model ShiftType {
+  id           String  @id @default(cuid())
+  companyId    String
+  company      Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name         String
+  code         String
+  startTime    String // "09:00"
+  endTime      String // "18:00" (overnight when endTime <= startTime)
+  graceMinutes Int     @default(10)
+  breakMinutes Int     @default(60)
+  isNightShift Boolean @default(false)
+  workingDays  Int     @default(6) // days per week
+  // OT multiplier default per shift (company-level rules take precedence)
+  otMultiplier Decimal @default(1.5) @db.Decimal(4, 2)
+  color        String  @default("#4F46E5")
+
+  assignments  ShiftAssignment[]
+  employees    Employee[]
+  overtimeLogs OvertimeLog[]
+  attendance   AttendanceRecord[]
+
+  @@unique([companyId, code])
+}
+
+model ShiftAssignment {
+  id          String    @id @default(cuid())
+  employeeId  String
+  employee    Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  shiftTypeId String
+  shiftType   ShiftType @relation(fields: [shiftTypeId], references: [id], onDelete: Cascade)
+  startDate   DateTime  @db.Date
+  endDate     DateTime? @db.Date
+  isRecurring Boolean   @default(true)
+  createdAt   DateTime  @default(now())
+
+  swaps ShiftSwapRequest[] @relation("SwapForAssignment")
+
+  @@index([employeeId, startDate])
+}
+
+model ShiftSwapRequest {
+  id           String           @id @default(cuid())
+  requesterId  String
+  requester    Employee         @relation("SwapRequester", fields: [requesterId], references: [id], onDelete: Cascade)
+  targetId     String
+  target       Employee         @relation("SwapTarget", fields: [targetId], references: [id], onDelete: Cascade)
+  assignmentId String?
+  assignment   ShiftAssignment? @relation("SwapForAssignment", fields: [assignmentId], references: [id], onDelete: SetNull)
+  status       RequestStatus    @default(PENDING)
+  createdAt    DateTime         @default(now())
+}
+
+// ---------- Attendance ----------
+
+model AttendanceRecord {
+  id                String           @id @default(cuid())
+  companyId         String
+  company           Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  employeeId        String
+  employee          Employee         @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  date              DateTime         @db.Date
+  shiftTypeId       String?
+  shiftType         ShiftType?       @relation(fields: [shiftTypeId], references: [id], onDelete: SetNull)
+
+  checkInAt         DateTime?
+  checkOutAt        DateTime?
+  checkInGeoLat     Float?
+  checkInGeoLng     Float?
+  checkOutGeoLat    Float?
+  checkOutGeoLng    Float?
+  source            AttendanceSource @default(PWA)
+
+  status            AttendanceStatus @default(ABSENT)
+  lateMinutes       Int              @default(0)
+  earlyLeaveMinutes Int              @default(0)
+  workedMinutes     Int              @default(0)
+
+  // Auto-computed overtime (minutes beyond shift as per OT rules)
+  otMinutes         Int              @default(0)
+
+  isRegularized     Boolean          @default(false)
+  notes             String?
+
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+
+  @@unique([employeeId, date])
+  @@index([companyId, date])
+}
+
+model RegularizationRequest {
+  id         String        @id @default(cuid())
+  employeeId String
+  employee   Employee      @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  date       DateTime      @db.Date
+  checkInAt  DateTime
+  checkOutAt DateTime
+  reason     String
+  status     RequestStatus @default(PENDING)
+  reviewerId String?
+  reviewedAt DateTime?
+  reviewNote String?
+  createdAt  DateTime      @default(now())
+
+  @@unique([employeeId, date])
+}
+
+model Holiday {
+  id        String   @id @default(cuid())
+  companyId String
+  company   Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name      String
+  date      DateTime @db.Date
+  region    String?
+  isPaid    Boolean  @default(true)
+
+  @@unique([companyId, date])
+}
+
+// ---------- Overtime ----------
+
+model OvertimeLog {
+  id             String         @id @default(cuid())
+  companyId      String
+  company        Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  employeeId     String
+  employee       Employee       @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  date           DateTime       @db.Date
+  shiftTypeId    String?
+  shiftType      ShiftType?     @relation(fields: [shiftTypeId], references: [id], onDelete: SetNull)
+
+  otType         OvertimeType   @default(WEEKDAY)
+  plannedMinutes Int?
+  actualMinutes  Int            @default(0)
+  multiplier     Decimal        @default(1.5) @db.Decimal(4, 2)
+  status         OvertimeStatus @default(AUTO_DRAFT)
+  approvedById   String?
+  approvedAt     DateTime?
+  reason         String?
+  payslipId      String?
+  payslip        Payslip?       @relation(fields: [payslipId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([employeeId, date])
+  @@index([companyId, status])
+}
+
+// ---------- Leave ----------
+
+model LeaveType {
+  id               String        @id @default(cuid())
+  companyId        String
+  company          Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name             String        // Casual Leave, Earned/Privilege Leave, Sick Leave, Comp-off...
+  code             String
+  annualQuota      Decimal       @default(12) @db.Decimal(5, 1)
+  accrualPerMonth  Decimal       @default(0) @db.Decimal(5, 1)
+  isCarryForward   Boolean       @default(false)
+  maxCarryForward  Decimal       @default(0) @db.Decimal(5, 1)
+  isEncashable     Boolean       @default(false)
+  requiresDocument Boolean       @default(false)
+  isPaid           Boolean       @default(true)
+
+  balances LeaveBalance[]
+  requests LeaveRequest[]
+
+  @@unique([companyId, code])
+}
+
+model LeaveBalance {
+  id             String    @id @default(cuid())
+  employeeId     String
+  employee       Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  leaveTypeId    String
+  leaveType      LeaveType @relation(fields: [leaveTypeId], references: [id], onDelete: Cascade)
+  year           Int
+  entitled       Decimal   @default(0) @db.Decimal(5, 1)
+  used           Decimal   @default(0) @db.Decimal(5, 1)
+  pending        Decimal   @default(0) @db.Decimal(5, 1)
+  carriedForward Decimal   @default(0) @db.Decimal(5, 1)
+
+  @@unique([employeeId, leaveTypeId, year])
+}
+
+model LeaveRequest {
+  id            String             @id @default(cuid())
+  employeeId    String
+  employee      Employee           @relation("LeaveRequester", fields: [employeeId], references: [id], onDelete: Cascade)
+  leaveTypeId   String
+  leaveType     LeaveType          @relation(fields: [leaveTypeId], references: [id], onDelete: Cascade)
+  startDate     DateTime           @db.Date
+  endDate       DateTime           @db.Date
+  days          Decimal            @db.Decimal(5, 1)
+  isHalfDay     Boolean            @default(false)
+  reason        String
+  attachmentUrl String?
+  status        LeaveRequestStatus @default(PENDING)
+  reviewerId    String?
+  reviewer      Employee?          @relation("LeaveReviewer", fields: [reviewerId], references: [id], onDelete: SetNull)
+  reviewedAt    DateTime?
+  reviewNote    String?
+  createdAt     DateTime           @default(now())
+
+  @@index([employeeId, status])
+}
+
+// ---------- Payroll ----------
+
+model SalaryStructure {
+  id             String   @id @default(cuid())
+  companyId      String
+  company        Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name           String
+  currency       String   @default("INR")
+  // [{ code, name, calcType: FIXED | PERCENT_OF_BASIC, value, type: EARNING | DEDUCTION }]
+  componentsJson Json
+  isDefault      Boolean  @default(false)
+
+  employees EmployeeSalary[]
+
+  @@unique([companyId, name])
+}
+
+model EmployeeSalary {
+  id            String          @id @default(cuid())
+  employeeId    String          @unique
+  employee      Employee        @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  structureId   String
+  structure     SalaryStructure @relation(fields: [structureId], references: [id], onDelete: Cascade)
+  basicAmount   Decimal         @db.Decimal(12, 2)
+  effectiveFrom DateTime        @db.Date
+}
+
+model PayrollRun {
+  id            String        @id @default(cuid())
+  companyId     String
+  company       Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  month         String // "2026-01"
+  status        PayrollStatus @default(DRAFT)
+  processedById String?
+  processedAt   DateTime?
+  totalsJson    Json?
+  createdAt     DateTime      @default(now())
+
+  payslips Payslip[]
+
+  @@unique([companyId, month])
+}
+
+model Payslip {
+  id              String     @id @default(cuid())
+  payrollRunId    String
+  payrollRun      PayrollRun @relation(fields: [payrollRunId], references: [id], onDelete: Cascade)
+  employeeId      String
+  employee        Employee   @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  workedDays      Decimal    @db.Decimal(5, 2)
+  paidDays        Decimal    @db.Decimal(5, 2)
+  lopDays         Decimal    @db.Decimal(5, 2)
+  grossEarnings   Decimal    @db.Decimal(12, 2)
+  otPay           Decimal    @default(0) @db.Decimal(12, 2)
+  lateDeduction   Decimal    @default(0) @db.Decimal(12, 2)
+  totalDeductions Decimal    @db.Decimal(12, 2)
+  netPay          Decimal    @db.Decimal(12, 2)
+  componentsJson  Json
+
+  overtimeLogs OvertimeLog[]
+
+  @@unique([payrollRunId, employeeId])
+}
+
+// ---------- Recruitment (module: roadmap phase 2) ----------
+
+model JobOpening {
+  id           String           @id @default(cuid())
+  companyId    String
+  company      Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  title        String
+  description  String?
+  departmentId String?
+  openings     Int              @default(1)
+  isOpen       Boolean          @default(true)
+  postedAt     DateTime         @default(now())
+
+  applications JobApplication[]
+}
+
+model JobApplication {
+  id            String     @id @default(cuid())
+  openingId     String
+  opening       JobOpening @relation(fields: [openingId], references: [id], onDelete: Cascade)
+  candidateName String
+  email         String
+  phone         String?
+  resumeUrl     String?
+  stage         String     @default("APPLIED") // APPLIED | SCREENING | INTERVIEW | OFFER | HIRED | REJECTED
+  rating        Int?
+  notes         String?
+  appliedAt     DateTime   @default(now())
+}
+
+// ---------- Performance (module: roadmap phase 2) ----------
+
+model Goal {
+  id         String    @id @default(cuid())
+  employeeId String
+  title      String
+  kra        String? // key result area
+  weightage  Int       @default(20) // percent
+  target     String?
+  progress   Int       @default(0) // percent
+  dueDate    DateTime?
+  createdAt  DateTime  @default(now())
+}
+
+model Appraisal {
+  id            String    @id @default(cuid())
+  employeeId    String
+  cycleName     String
+  periodFrom    DateTime  @db.Date
+  periodTo      DateTime  @db.Date
+  selfRating    Decimal?  @db.Decimal(4, 2)
+  managerRating Decimal?  @db.Decimal(4, 2)
+  finalRating   Decimal?  @db.Decimal(4, 2)
+  strengths     String?
+  improvements  String?
+  status        String    @default("DRAFT")
+  createdAt     DateTime  @default(now())
+}
+
+// ---------- Skills & training (module: roadmap phase 2) ----------
+
+model Skill {
+  id          String          @id @default(cuid())
+  companyId   String
+  company     Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name        String
+  category    String          @default("GENERAL") // MACHINE_OPS | SAFETY | QUALITY | IT | SOFT | GENERAL
+  targetLevel Int             @default(3) // 1-5 for skill-matrix gap analysis
+
+  employeeSkills EmployeeSkill[]
+
+  @@unique([companyId, name])
+}
+
+model EmployeeSkill {
+  id          String    @id @default(cuid())
+  employeeId  String
+  employee    Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  skillId     String
+  skill       Skill     @relation(fields: [skillId], references: [id], onDelete: Cascade)
+  level       Int       @default(1) // 1-5
+  certifiedAt DateTime?
+  // Safety/machine certifications can expire (e.g. crane licence)
+  expiryAt    DateTime?
+
+  @@unique([employeeId, skillId])
+}
+
+model TrainingProgram {
+  id          String               @id @default(cuid())
+  companyId   String
+  company     Company              @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  title       String
+  category    String               @default("GENERAL")
+  description String?
+  durationHrs Int                  @default(1)
+  isMandatory Boolean              @default(false) // e.g. safety induction for the plant
+  createdAt   DateTime             @default(now())
+
+  assignments TrainingAssignment[]
+}
+
+model TrainingAssignment {
+  id          String          @id @default(cuid())
+  programId   String
+  program     TrainingProgram @relation(fields: [programId], references: [id], onDelete: Cascade)
+  employeeId  String
+  employee    Employee        @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  dueDate     DateTime?
+  completedAt DateTime?
+  score       Decimal?        @db.Decimal(5, 2)
+
+  @@unique([programId, employeeId])
+}
+
+// ---------- Expenses & assets (module: roadmap phase 2) ----------
+
+model ExpenseClaim {
+  id           String        @id @default(cuid())
+  employeeId   String
+  employee     Employee      @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  title        String
+  category     String        @default("TRAVEL")
+  amount       Decimal       @db.Decimal(12, 2)
+  currency     String        @default("INR")
+  expenseDate  DateTime      @db.Date
+  receiptUrl   String?
+  status       RequestStatus @default(PENDING)
+  reviewedById String?
+  reviewedAt   DateTime?
+  createdAt    DateTime      @default(now())
+}
+
+model Asset {
+  id           String    @id @default(cuid())
+  companyId    String
+  name         String
+  category     String
+  serialNumber String?
+  purchaseDate DateTime?
+  isAssigned   Boolean   @default(false)
+  createdAt    DateTime  @default(now())
+
+  assignments AssetAssignment[]
+}
+
+model AssetAssignment {
+  id         String    @id @default(cuid())
+  assetId    String
+  asset      Asset     @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  employeeId String
+  employee   Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  assignedAt DateTime  @default(now())
+  returnedAt DateTime?
+  condition  String?
+}
+
+// ---------- Manufacturing suite (module: roadmap phase 3) ----------
+
+model Contractor {
+  id             String  @id @default(cuid())
+  companyId      String
+  company        Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name           String
+  licenseNo      String? // contract labour licence
+  contactPerson  String?
+  phone          String?
+  complianceJson Json? // licence expiry, contract-labour compliance docs
+  isActive       Boolean @default(true)
+}
+
+model ContractorWorker {
+  id           String  @id @default(cuid())
+  contractorId String
+  name         String
+  badgeNo      String?
+  idProof      String?
+  trade        String? // fitter, welder, helper...
+  isActive     Boolean @default(true)
+}
+
+model SafetyIncident {
+  id               String           @id @default(cuid())
+  companyId        String
+  company          Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  locationId       String?
+  location         Location?        @relation(fields: [locationId], references: [id], onDelete: SetNull)
+  employeeId       String?
+  employee         Employee?        @relation("IncidentReporter", fields: [employeeId], references: [id], onDelete: SetNull)
+  type             IncidentType
+  severity         IncidentSeverity @default(LOW)
+  description      String
+  correctiveAction String?
+  status           String           @default("OPEN") // OPEN | INVESTIGATING | CLOSED
+  reportedAt       DateTime         @default(now())
+  closedAt         DateTime?
+}
+
+model PPEIssue {
+  id          String    @id @default(cuid())
+  employeeId  String
+  employee    Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  item        String // helmet, gloves, safety shoes, goggles...
+  issuedAt    DateTime  @default(now())
+  returnDueAt DateTime?
+  returnedAt  DateTime?
+  condition   String?
+}
+
+// ---------- Communication, documents & audit ----------
+
+model Announcement {
+  id           String               @id @default(cuid())
+  companyId    String
+  company      Company              @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  title        String
+  body         String
+  audience     AnnouncementAudience @default(ALL)
+  departmentId String?
+  department   Department?          @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+  createdById  String?
+  publishedAt  DateTime             @default(now())
+}
+
+model Notification {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title     String
+  body      String?
+  type      String   @default("INFO")
+  link      String?
+  isRead    Boolean  @default(false)
+  createdAt DateTime @default(now())
+}
+
+model Document {
+  id         String       @id @default(cuid())
+  employeeId String?
+  employee   Employee?    @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  name       String
+  type       DocumentType @default(OTHER)
+  fileUrl    String
+  expiryDate DateTime?    @db.Date
+  uploadedAt DateTime     @default(now())
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  companyId String?
+  company   Company? @relation(fields: [companyId], references: [id], onDelete: SetNull)
+  userId    String?
+  action    String
+  entity    String
+  entityId  String?
+  metaJson  Json?
+  createdAt DateTime @default(now())
+}
