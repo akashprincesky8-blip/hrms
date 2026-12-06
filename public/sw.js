@@ -1,5 +1,5 @@
 /* NupurHRMS service worker — offline shell + smart caching */
-const CACHE = "nupurhrms-v1";
+const CACHE = "nupurhrms-v2";
 const PRECACHE = ["/", "/login", "/manifest.json", "/icons/icon-192.png", "/icons/icon-512.png"];
 
 self.addEventListener("install", (event) => {
