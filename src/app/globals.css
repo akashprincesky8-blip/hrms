@@ -52,3 +52,21 @@ body {
 ::-webkit-scrollbar-thumb {
   @apply rounded-full bg-slate-300;
 }
+
+/* Print: only the .print-area (e.g. a payslip) is rendered */
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  .print-area,
+  .print-area * {
+    visibility: visible;
+  }
+  .print-area {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    padding: 16px;
+  }
+}
