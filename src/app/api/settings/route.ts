@@ -11,7 +11,7 @@ export const GET = handle(async () => {
     include: { locations: true, settings: true },
   });
   const settings = await getCompanySettings(session.companyId);
-  return Response.json({ company, settings });
+  return Response.json({ company, settings, viewer: { role: session.role } });
 });
 
 const otRulesSchema = z.object({
