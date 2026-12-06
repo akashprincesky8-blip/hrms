@@ -1,9 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Save } from "lucide-react";
-import { api, patch } from "@/lib/client";
-import { Card, Spinner, Field } from "@/components/ui";
+import { Save, Plus, Trash2, Building2, Cake, Megaphone, BadgeCheck } from "lucide-react";
+import { api, patch, post, del } from "@/lib/client";
+import { Card, Spinner, Field, Badge, Modal, EmptyState } from "@/components/ui";
+import { fmtDate } from "@/lib/utils";
 
 interface OtRules {
   enabled: boolean; minMinutesPerBlock: number; roundingMinutes: number;
@@ -16,6 +17,10 @@ interface LateRules {
   deductionType: string; perMinuteAmount: number; lateMarkAmount: number;
   escalationAfterCount: number; allowRegularization: boolean;
 }
+interface Dept { id: string; name: string; code: string; _count: { employees: number } }
+interface Designation { id: string; title: string; level: number }
+interface Holiday { id: string; name: string; date: string; isPaid: boolean; region: string | null }
+interface Announcement { id: string; title: string; body: string; publishedAt: string }
 
 export default function SettingsPage() {
   const [companyName, setCompanyName] = useState("");
@@ -26,13 +31,45 @@ export default function SettingsPage() {
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
 
+  // Org data
+  const [departments, setDepartments] = useState<Dept[]>([]);
+  const [designations, setDesignations] = useState<Designation[]>([]);
+  const [holidays, setHolidays] = useState<Holiday[]>([]);
+  const [announcements, setAnnouncements] = useState<Announcement[]>([]);
+  const [isEditor, setIsEditor] = useState(false);
+
+  // New-item modals
+  const [orgModal, setOrgModal] = useState<"DEPARTMENT" | "DESIGNATION" | null>(null);
+  const [orgForm, setOrgForm] = useState({ name: "", code: "", level: 1 });
+  const [holidayOpen, setHolidayOpen] = useState(false);
+  const [holidayForm, setHolidayForm] = useState({ name: "", date: "", isPaid: true });
+  const [announceOpen, setAnnounceOpen] = useState(false);
+  const [announceForm, setAnnounceForm] = useState({ title: "", body: "" });
+  const [modalMsg, setModalMsg] = useState<string | null>(null);
+
   const load = useCallback(async () => {
     try {
-      const data = await api<{ company: { name: string; settings?: { weekOffDays: number } }; settings: { otRules: OtRules; lateRules: LateRules } }>("/api/settings");
+      const data = await api<{
+        company: { name: string; settings?: { weekOffDays: number } };
+        settings: { otRules: OtRules; lateRules: LateRules };
+        viewer: { role: string };
+      }>("/api/settings");
       setCompanyName(data.company.name);
       setWeekOffDay(data.company.settings?.weekOffDays ?? 0);
       setOt(data.settings.otRules);
       setLate(data.settings.lateRules);
+      setIsEditor(["ADMIN", "HR"].includes(data.viewer.role));
+
+      const [org, hol, ann] = await Promise.all([
+        api<{ departments: Dept[]; designations: Designation[] }>("/api/departments"),
+        api<{ holidays: Holiday[] }>("/api/holidays"),
+        api<{ announcements: Announcement[] }>("/api/announcements"),
+      ]);
+      setDepartments(org.departments);
+      setDesignations(org.designations);
+      setHolidays(hol.holidays);
+      setAnnouncements(ann.announcements);
+      setMsg(null);
     } catch (e) {
       setMsg(e instanceof Error ? e.message : "Failed to load");
     }
@@ -55,6 +92,60 @@ export default function SettingsPage() {
     setSaving(false);
   }
 
+  async function createOrg() {
+    if (!orgModal) return;
+    setModalMsg(null);
+    try {
+      await post("/api/departments", orgModal === "DEPARTMENT"
+        ? { kind: "DEPARTMENT", name: orgForm.name, code: orgForm.code || orgForm.name.slice(0, 5).toUpperCase() }
+        : { kind: "DESIGNATION", name: orgForm.name, level: orgForm.level });
+      setOrgModal(null);
+      setOrgForm({ name: "", code: "", level: 1 });
+      const org = await api<{ departments: Dept[]; designations: Designation[] }>("/api/departments");
+      setDepartments(org.departments);
+      setDesignations(org.designations);
+    } catch (e) {
+      setModalMsg(e instanceof Error ? e.message : "Failed");
+    }
+  }
+
+  async function createHoliday() {
+    setModalMsg(null);
+    try {
+      await post("/api/holidays", holidayForm);
+      setHolidayOpen(false);
+      setHolidayForm({ name: "", date: "", isPaid: true });
+      const hol = await api<{ holidays: Holiday[] }>("/api/holidays");
+      setHolidays(hol.holidays);
+    } catch (e) {
+      setModalMsg(e instanceof Error ? e.message : "Failed");
+    }
+  }
+
+  async function createAnnouncement() {
+    setModalMsg(null);
+    try {
+      await post("/api/announcements", announceForm);
+      setAnnounceOpen(false);
+      setAnnounceForm({ title: "", body: "" });
+      const ann = await api<{ announcements: Announcement[] }>("/api/announcements");
+      setAnnouncements(ann.announcements);
+    } catch (e) {
+      setModalMsg(e instanceof Error ? e.message : "Failed");
+    }
+  }
+
+  async function remove(kind: "holiday" | "announcement", id: string) {
+    if (!window.confirm("Remove this item?")) return;
+    try {
+      await del(`/api/${kind === "holiday" ? "holidays" : "announcements"}?id=${id}`);
+      if (kind === "holiday") setHolidays((h) => h.filter((x) => x.id !== id));
+      else setAnnouncements((a) => a.filter((x) => x.id !== id));
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : "Failed to remove");
+    }
+  }
+
   if (loading || !ot || !late) return <Spinner />;
 
   const num = (label: string, value: number, onChange: (v: number) => void, step = 1, hint?: string) => (
@@ -68,7 +159,7 @@ export default function SettingsPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold text-slate-800">Settings</h1>
-          <p className="text-sm text-slate-500">Company profile and the rule engines behind attendance, OT and payroll</p>
+          <p className="text-sm text-slate-500">Company profile, org structure and the rule engines behind attendance, OT and payroll</p>
         </div>
         <button className="btn-primary" onClick={save} disabled={saving}><Save size={15} /> {saving ? "Saving..." : "Save settings"}</button>
       </div>
@@ -128,6 +219,169 @@ export default function SettingsPage() {
           </label>
         </div>
       </Card>
+
+      {/* ---- Organization: departments & designations ---- */}
+      {isEditor && (
+        <Card
+          title="Departments & designations"
+          subtitle="Used across employees, filters and reporting"
+          action={
+            <div className="flex gap-2">
+              <button className="btn-secondary !px-3 !py-1.5" onClick={() => { setOrgForm({ name: "", code: "", level: 1 }); setOrgModal("DESIGNATION"); }}><BadgeCheck size={14} /> Add designation</button>
+              <button className="btn-primary !px-3 !py-1.5" onClick={() => { setOrgForm({ name: "", code: "", level: 1 }); setOrgModal("DEPARTMENT"); }}><Plus size={14} /> Add department</button>
+            </div>
+          }
+        >
+          <div className="grid gap-4 md:grid-cols-2">
+            <div>
+              <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">Departments</p>
+              {departments.length === 0 ? (
+                <EmptyState title="No departments yet" />
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {departments.map((d) => (
+                    <span key={d.id} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1 text-xs">
+                      <Building2 size={12} className="text-brand-500" />
+                      <b>{d.name}</b>
+                      <span className="text-slate-400">{d._count.employees} · {d.code}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div>
+              <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">Designations</p>
+              {designations.length === 0 ? (
+                <EmptyState title="No designations yet" />
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {designations.map((d) => (
+                    <span key={d.id} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1 text-xs">
+                      <b>{d.title}</b>
+                      <span className="text-slate-400">L{d.level}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </Card>
+      )}
+
+      {/* ---- Holidays ---- */}
+      {isEditor && (
+        <Card
+          title="Holiday calendar"
+          subtitle="Holidays feed the OT engine's holiday multiplier and the dashboard"
+          action={
+            <button className="btn-primary !px-3 !py-1.5" onClick={() => { setHolidayForm({ name: "", date: "", isPaid: true }); setHolidayOpen(true); }}>
+              <Cake size={14} /> Add holiday
+            </button>
+          }
+        >
+          {holidays.length === 0 ? (
+            <EmptyState title="No holidays configured" hint="Add company holidays so OT is paid at the holiday rate" />
+          ) : (
+            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              {holidays.map((h) => (
+                <div key={h.id} className="flex items-center justify-between rounded-lg border border-slate-100 bg-slate-50 px-3 py-2">
+                  <div>
+                    <p className="text-sm font-medium text-slate-700">{h.name}</p>
+                    <p className="text-[11px] text-slate-400">{fmtDate(h.date)} · {h.isPaid ? "paid" : "unpaid"}{h.region ? ` · ${h.region}` : ""}</p>
+                  </div>
+                  <button onClick={() => remove("holiday", h.id)} className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600" aria-label={`Remove ${h.name}`}>
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+      )}
+
+      {/* ---- Announcements ---- */}
+      {isEditor && (
+        <Card
+          title="Announcements"
+          subtitle="Broadcast to every dashboard"
+          action={
+            <button className="btn-primary !px-3 !py-1.5" onClick={() => { setAnnounceForm({ title: "", body: "" }); setAnnounceOpen(true); }}>
+              <Megaphone size={14} /> New announcement
+            </button>
+          }
+        >
+          {announcements.length === 0 ? (
+            <EmptyState title="No announcements yet" hint="Published announcements appear on all dashboards" />
+          ) : (
+            <div className="space-y-2">
+              {announcements.map((a) => (
+                <div key={a.id} className="flex items-start justify-between gap-3 rounded-lg border border-slate-100 bg-slate-50 px-3 py-2.5">
+                  <div>
+                    <p className="text-sm font-medium text-slate-700">{a.title}</p>
+                    <p className="text-xs text-slate-500">{a.body}</p>
+                    <p className="mt-0.5 text-[10px] text-slate-400">{fmtDate(a.publishedAt)}</p>
+                  </div>
+                  <button onClick={() => remove("announcement", a.id)} className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600" aria-label={`Remove ${a.title}`}>
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+      )}
+
+      {/* Dept / designation modal */}
+      <Modal open={!!orgModal} onClose={() => setOrgModal(null)} title={orgModal === "DEPARTMENT" ? "Add department" : "Add designation"}>
+        <div className="space-y-3">
+          <Field label={orgModal === "DEPARTMENT" ? "Department name" : "Designation title"}>
+            <input className="input" value={orgForm.name} onChange={(e) => setOrgForm({ ...orgForm, name: e.target.value })} placeholder={orgModal === "DEPARTMENT" ? "Production" : "Plant Manager"} />
+          </Field>
+          {orgModal === "DEPARTMENT" ? (
+            <Field label="Code" hint="Short code shown in filters (e.g. PROD)">
+              <input className="input" value={orgForm.code} onChange={(e) => setOrgForm({ ...orgForm, code: e.target.value })} />
+            </Field>
+          ) : (
+            <Field label="Level" hint="1 = topmost rank">
+              <input type="number" min={1} className="input" value={orgForm.level} onChange={(e) => setOrgForm({ ...orgForm, level: Number(e.target.value) })} />
+            </Field>
+          )}
+          {modalMsg && <p className="text-xs text-red-600">{modalMsg}</p>}
+          <div className="flex justify-end gap-2">
+            <button className="btn-secondary" onClick={() => setOrgModal(null)}>Cancel</button>
+            <button className="btn-primary" onClick={createOrg} disabled={orgForm.name.length < 2}>Create</button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Holiday modal */}
+      <Modal open={holidayOpen} onClose={() => setHolidayOpen(false)} title="Add holiday">
+        <div className="space-y-3">
+          <Field label="Name"><input className="input" value={holidayForm.name} onChange={(e) => setHolidayForm({ ...holidayForm, name: e.target.value })} placeholder="Independence Day" /></Field>
+          <Field label="Date"><input type="date" className="input" value={holidayForm.date} onChange={(e) => setHolidayForm({ ...holidayForm, date: e.target.value })} /></Field>
+          <label className="flex items-center gap-2 text-sm text-slate-600">
+            <input type="checkbox" checked={holidayForm.isPaid} onChange={(e) => setHolidayForm({ ...holidayForm, isPaid: e.target.checked })} /> Paid holiday
+          </label>
+          {modalMsg && <p className="text-xs text-red-600">{modalMsg}</p>}
+          <div className="flex justify-end gap-2">
+            <button className="btn-secondary" onClick={() => setHolidayOpen(false)}>Cancel</button>
+            <button className="btn-primary" onClick={createHoliday} disabled={!holidayForm.name || !holidayForm.date}>Add</button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Announcement modal */}
+      <Modal open={announceOpen} onClose={() => setAnnounceOpen(false)} title="New announcement">
+        <div className="space-y-3">
+          <Field label="Title"><input className="input" value={announceForm.title} onChange={(e) => setAnnounceForm({ ...announceForm, title: e.target.value })} placeholder="Diwali break: 20–22 Oct" /></Field>
+          <Field label="Body"><textarea className="input" rows={4} value={announceForm.body} onChange={(e) => setAnnounceForm({ ...announceForm, body: e.target.value })} placeholder="Share details your team should know..." /></Field>
+          {modalMsg && <p className="text-xs text-red-600">{modalMsg}</p>}
+          <div className="flex justify-end gap-2">
+            <button className="btn-secondary" onClick={() => setAnnounceOpen(false)}>Cancel</button>
+            <button className="btn-primary" onClick={createAnnouncement} disabled={announceForm.title.length < 2 || announceForm.body.length < 2}>Publish</button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }
