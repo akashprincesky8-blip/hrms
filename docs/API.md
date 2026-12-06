@@ -8,7 +8,7 @@ Roles required are shown per endpoint; "any" = any authenticated role.
 
 | Method | Endpoint | Roles | Body / Query | Notes |
 | --- | --- | --- | --- | --- |
-| POST | `/api/auth/login` | — | `{ email, password }` | Sets session cookie, returns user + role |
+| POST | `/api/auth/login` | — | `{ email, password }` | Sets session cookie, returns user + role. Rate-limited: 10 attempts / 5 min per email+IP → `429` with `Retry-After` |
 | POST | `/api/auth/logout` | any | — | Clears cookie |
 | GET | `/api/auth/me` | any | — | Current user, employee profile, company |
 
@@ -19,8 +19,8 @@ Roles required are shown per endpoint; "any" = any authenticated role.
 | GET | `/api/employees?q=&departmentId=&status=` | ADMIN, HR, MANAGER | Search by name/code/email |
 | POST | `/api/employees` | ADMIN, HR | Full payload; `createLogin: true` provisions a user (default password `NupurHR@123`) |
 | GET | `/api/employees/:id` | ADMIN, HR, MANAGER | Includes org, salary, login role |
-| PATCH | `/api/employees/:id` | ADMIN, HR | Partial update incl. status, org mapping, salary |
-| DELETE | `/api/employees/:id` | ADMIN | Hard delete (cascades) |
+| PATCH | `/api/employees/:id` | ADMIN, HR | Partial update incl. status, org mapping, salary. Setting status `EXITED` deactivates the linked login; any other status restores it |
+| DELETE | `/api/employees/:id` | ADMIN | **Soft exit**: sets status `EXITED` + deactivates login. Attendance, leave and payroll history are preserved (statutory compliance) |
 | GET | `/api/departments` | any | Departments + designations |
 | POST | `/api/departments` | ADMIN, HR | `{ kind: "DEPARTMENT" \| "DESIGNATION", name, code? , level? }` |
 
@@ -55,9 +55,9 @@ Roles required are shown per endpoint; "any" = any authenticated role.
 
 | Method | Endpoint | Roles | Notes |
 | --- | --- | --- | --- |
-| GET | `/api/leave` | any | Types, own balances, requests; approvers get pending queue |
+| GET | `/api/leave` | any | Types, own balances, requests, `viewerEmployeeId`; approvers get pending queue |
 | POST | `/api/leave` | any (with employee) | `{ leaveTypeId, startDate, endDate, isHalfDay?, reason }`; balance-guarded |
-| PATCH | `/api/leave/requests/:id` | ADMIN, HR, MANAGER | `{ status: APPROVED \| REJECTED \| CANCELLED, note? }`; moves balance, marks attendance `ON_LEAVE` |
+| PATCH | `/api/leave/requests/:id` | ADMIN, HR, MANAGER (any status) or **owner (CANCELLED only)** | `{ status: APPROVED \| REJECTED \| CANCELLED, note? }`; moves balance, marks attendance `ON_LEAVE`. Employees may cancel their own pending requests |
 
 ## Payroll
 
@@ -77,8 +77,14 @@ Roles required are shown per endpoint; "any" = any authenticated role.
 | Method | Endpoint | Roles | Notes |
 | --- | --- | --- | --- |
 | GET | `/api/dashboard` | any | Today's counts, 14-day trend, OT month hours, my punch, pending approvals, announcements, next holiday |
-| GET | `/api/settings` | any | Company (with locations) + merged rule engines |
+| GET | `/api/settings` | any | Company (with locations) + merged rule engines + `viewer.role` |
 | PATCH | `/api/settings` | ADMIN | `{ name?, weekOffDay?, otRules?, lateRules? }` — Zod-validated rule updates |
+| GET | `/api/holidays?year=YYYY` | any | Company holiday calendar for the year |
+| POST | `/api/holidays` | ADMIN, HR | `{ name, date "YYYY-MM-DD", region?, isPaid? }`; unique per company+date |
+| DELETE | `/api/holidays?id=` | ADMIN, HR | Removes a holiday |
+| GET | `/api/announcements` | any | Latest 20 announcements |
+| POST | `/api/announcements` | ADMIN, HR | `{ title, body }`; appears on all dashboards |
+| DELETE | `/api/announcements?id=` | ADMIN, HR | Removes an announcement |
 
 ## Conventions
 
