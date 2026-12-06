@@ -24,6 +24,10 @@ export function patch<T = unknown>(url: string, body: unknown): Promise<T> {
   return api<T>(url, { method: "PATCH", body: JSON.stringify(body) });
 }
 
+export function del<T = unknown>(url: string): Promise<T> {
+  return api<T>(url, { method: "DELETE" });
+}
+
 export function downloadCsv(filename: string, rows: Record<string, unknown>[]) {
   if (rows.length === 0) return;
   const headers = Object.keys(rows[0]);
