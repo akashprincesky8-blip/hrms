@@ -1,9 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { UserPlus, Pencil, Search } from "lucide-react";
-import { api, post, patch } from "@/lib/client";
+import { UserPlus, Pencil, Search, Eye, UserMinus, Download } from "lucide-react";
+import { api, post, patch, del, downloadCsv } from "@/lib/client";
 import { Card, Badge, Spinner, Modal, Field, EmptyState, statusTone } from "@/components/ui";
+import { fmtDate, fmtMoney } from "@/lib/utils";
 
 interface Employee {
   id: string;
@@ -23,6 +24,20 @@ interface Employee {
   user?: { role: string; email: string } | null;
 }
 
+interface EmployeeDetail extends Employee {
+  gender?: string | null;
+  dateOfBirth?: string | null;
+  manager?: { firstName: string; lastName: string } | null;
+  bankName?: string | null;
+  bankAccount?: string | null;
+  bankIfsc?: string | null;
+  panNumber?: string | null;
+  uanNumber?: string | null;
+  pfNumber?: string | null;
+  esiNumber?: string | null;
+  salary?: { structure: { name: string }; basic: string } | null;
+}
+
 interface Dept { id: string; name: string; _count: { employees: number } }
 interface Designation { id: string; title: string; level: number }
 interface ShiftType { id: string; name: string }
@@ -34,6 +49,8 @@ const EMPTY = {
   employmentType: "PERMANENT", baseSalary: 0, createLogin: true,
 };
 
+const STATUSES = ["ACTIVE", "ON_LEAVE", "SUSPENDED", "EXITED"];
+
 export default function EmployeesPage() {
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [departments, setDepartments] = useState<Dept[]>([]);
@@ -43,10 +60,15 @@ export default function EmployeesPage() {
   const [loading, setLoading] = useState(true);
   const [q, setQ] = useState("");
   const [deptFilter, setDeptFilter] = useState("");
+  const [statusFilter, setStatusFilter] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [editEmp, setEditEmp] = useState<Employee | null>(null);
+  const [detail, setDetail] = useState<EmployeeDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(false);
   const [form, setForm] = useState(EMPTY);
+  const [editStatus, setEditStatus] = useState("ACTIVE");
   const [msg, setMsg] = useState<string | null>(null);
 
   const load = useCallback(async () => {
@@ -55,6 +77,7 @@ export default function EmployeesPage() {
       const params = new URLSearchParams();
       if (q) params.set("q", q);
       if (deptFilter) params.set("departmentId", deptFilter);
+      if (statusFilter) params.set("status", statusFilter);
       const data = await api<{ employees: Employee[] }>(`/api/employees?${params}`);
       setEmployees(data.employees);
       const meta = await api<{ departments: Dept[]; designations: Designation[] }>("/api/departments");
@@ -62,14 +85,15 @@ export default function EmployeesPage() {
       setDesignations(meta.designations);
       const shiftData = await api<{ shiftTypes: ShiftType[] }>("/api/shifts");
       setShifts(shiftData.shiftTypes);
-      const settings = await api<{ company: { locations: Location[] } }>("/api/settings");
+      const settings = await api<{ company: { locations: Location[] }; viewer: { role: string } }>("/api/settings");
       setLocations(settings.company?.locations ?? []);
+      setIsAdmin(settings.viewer?.role === "ADMIN");
       setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load");
     }
     setLoading(false);
-  }, [q, deptFilter]);
+  }, [q, deptFilter, statusFilter]);
 
   useEffect(() => {
     const t = setTimeout(load, 250);
@@ -90,8 +114,21 @@ export default function EmployeesPage() {
       locationId: e.location?.id ?? "", defaultShiftId: e.defaultShift?.id ?? "",
       employmentType: e.employmentType, baseSalary: Number(e.baseSalary), createLogin: false,
     });
+    setEditStatus(e.status);
     setMsg(null);
     setEditEmp(e);
+  }
+
+  async function openDetail(e: Employee) {
+    setDetail(null);
+    setDetailLoading(true);
+    try {
+      const data = await api<{ employee: EmployeeDetail }>(`/api/employees/${e.id}`);
+      setDetail(data.employee);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load profile");
+    }
+    setDetailLoading(false);
   }
 
   async function saveAdd() {
@@ -114,12 +151,42 @@ export default function EmployeesPage() {
         departmentId: form.departmentId || null, designationId: form.designationId || null,
         locationId: form.locationId || null, defaultShiftId: form.defaultShiftId || null,
         employmentType: form.employmentType, baseSalary: Number(form.baseSalary),
+        status: editStatus,
       });
       setEditEmp(null);
       await load();
     } catch (e) {
       setMsg(e instanceof Error ? e.message : "Failed");
     }
+  }
+
+  async function exitEmployee(e: Employee) {
+    if (!window.confirm(`Mark ${e.firstName} ${e.lastName} as EXITED? Their login will be deactivated, but all attendance, leave and payroll history is preserved.`)) return;
+    setError(null);
+    try {
+      await del(`/api/employees/${e.id}`);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to exit employee");
+    }
+  }
+
+  function exportCsv() {
+    downloadCsv(`employees-${new Date().toISOString().slice(0, 10)}.csv`, employees.map((e) => ({
+      Code: e.employeeCode,
+      "First name": e.firstName,
+      "Last name": e.lastName,
+      Email: e.email,
+      Phone: e.phone ?? "",
+      Department: e.department?.name ?? "",
+      Designation: e.designation?.title ?? "",
+      Location: e.location?.name ?? "",
+      Shift: e.defaultShift?.name ?? "",
+      Type: e.employmentType,
+      Status: e.status,
+      "Monthly gross": e.baseSalary,
+      "Date of joining": e.dateOfJoining?.slice(0, 10) ?? "",
+    })));
   }
 
   const fields = (
@@ -173,7 +240,10 @@ export default function EmployeesPage() {
           <h1 className="text-xl font-bold text-slate-800">Employees</h1>
           <p className="text-sm text-slate-500">{employees.length} people · master data, org & statutory info</p>
         </div>
-        <button className="btn-primary" onClick={openAdd}><UserPlus size={15} /> Add employee</button>
+        <div className="flex gap-2">
+          <button className="btn-secondary" onClick={exportCsv} disabled={employees.length === 0}><Download size={15} /> Export CSV</button>
+          <button className="btn-primary" onClick={openAdd}><UserPlus size={15} /> Add employee</button>
+        </div>
       </div>
 
       {error && <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600">{error}</p>}
@@ -187,6 +257,10 @@ export default function EmployeesPage() {
           <option value="">All departments</option>
           {departments.map((d) => <option key={d.id} value={d.id}>{d.name} ({d._count.employees})</option>)}
         </select>
+        <select className="input w-36" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+          <option value="">All statuses</option>
+          {STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
+        </select>
       </div>
 
       <Card>
@@ -196,7 +270,7 @@ export default function EmployeesPage() {
           <EmptyState title="No employees found" />
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[760px]">
+            <table className="w-full min-w-[820px]">
               <thead className="border-b border-slate-100">
                 <tr>
                   <th className="th">Employee</th>
@@ -221,7 +295,13 @@ export default function EmployeesPage() {
                     <td className="td"><Badge>{e.employmentType}</Badge></td>
                     <td className="td"><Badge tone={statusTone(e.status)}>{e.status}</Badge></td>
                     <td className="td text-right">
-                      <button className="btn-secondary !px-2.5 !py-1.5" onClick={() => openEdit(e)}><Pencil size={13} /> Edit</button>
+                      <div className="flex justify-end gap-1.5">
+                        <button className="btn-secondary !px-2.5 !py-1.5" onClick={() => openDetail(e)} aria-label={`View ${e.firstName}'s profile`}><Eye size={13} /> View</button>
+                        <button className="btn-secondary !px-2.5 !py-1.5" onClick={() => openEdit(e)} aria-label={`Edit ${e.firstName}`}><Pencil size={13} /> Edit</button>
+                        {isAdmin && e.status !== "EXITED" && (
+                          <button className="btn-danger !px-2.5 !py-1.5" onClick={() => exitEmployee(e)} aria-label={`Exit ${e.firstName}`}><UserMinus size={13} /> Exit</button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -245,10 +325,61 @@ export default function EmployeesPage() {
 
       <Modal open={!!editEmp} onClose={() => setEditEmp(null)} title={`Edit — ${editEmp?.firstName} ${editEmp?.lastName}`} wide>
         {fields}
+        <Field label="Employment status" hint="EXITED deactivates the login automatically; switching back restores it">
+          <select className="input" value={editStatus} onChange={(e) => setEditStatus(e.target.value)}>
+            {STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
+          </select>
+        </Field>
         <div className="mt-3 flex justify-end gap-2">
           <button className="btn-secondary" onClick={() => setEditEmp(null)}>Cancel</button>
           <button className="btn-primary" onClick={saveEdit}>Save changes</button>
         </div>
+      </Modal>
+
+      <Modal open={detailLoading || !!detail} onClose={() => setDetail(null)} title={`Profile — ${detail ? `${detail.firstName} ${detail.lastName}` : "..."}`} wide>
+        {detailLoading || !detail ? (
+          <Spinner />
+        ) : (
+          <div className="space-y-4 text-sm">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge tone={statusTone(detail.status)}>{detail.status}</Badge>
+              <Badge>{detail.employmentType}</Badge>
+              {detail.user && <Badge tone="brand">{detail.user.role} login</Badge>}
+            </div>
+
+            <div className="grid gap-x-6 gap-y-2 sm:grid-cols-2">
+              <p className="text-slate-500">Code: <b className="text-slate-700">{detail.employeeCode}</b></p>
+              <p className="text-slate-500">Email: <b className="text-slate-700">{detail.email}</b></p>
+              <p className="text-slate-500">Phone: <b className="text-slate-700">{detail.phone ?? "—"}</b></p>
+              <p className="text-slate-500">Joined: <b className="text-slate-700">{fmtDate(detail.dateOfJoining)}</b></p>
+              <p className="text-slate-500">Department: <b className="text-slate-700">{detail.department?.name ?? "—"}</b></p>
+              <p className="text-slate-500">Designation: <b className="text-slate-700">{detail.designation?.title ?? "—"}</b></p>
+              <p className="text-slate-500">Location: <b className="text-slate-700">{detail.location?.name ?? "—"}</b></p>
+              <p className="text-slate-500">Shift: <b className="text-slate-700">{detail.defaultShift?.name ?? "—"}</b></p>
+              <p className="text-slate-500">Manager: <b className="text-slate-700">{detail.manager ? `${detail.manager.firstName} ${detail.manager.lastName}` : "—"}</b></p>
+              <p className="text-slate-500">Monthly gross: <b className="text-slate-700">{fmtMoney(detail.baseSalary)}</b></p>
+            </div>
+
+            <div className="rounded-lg border border-slate-100 bg-slate-50 p-3">
+              <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">Bank & statutory</p>
+              <div className="grid gap-x-6 gap-y-2 sm:grid-cols-2">
+                <p className="text-slate-500">Bank: <b className="text-slate-700">{detail.bankName ?? "—"}</b></p>
+                <p className="text-slate-500">A/C: <b className="text-slate-700">{detail.bankAccount ?? "—"}</b></p>
+                <p className="text-slate-500">IFSC: <b className="text-slate-700">{detail.bankIfsc ?? "—"}</b></p>
+                <p className="text-slate-500">PAN: <b className="text-slate-700">{detail.panNumber ?? "—"}</b></p>
+                <p className="text-slate-500">UAN: <b className="text-slate-700">{detail.uanNumber ?? "—"}</b></p>
+                <p className="text-slate-500">PF: <b className="text-slate-700">{detail.pfNumber ?? "—"}</b></p>
+                <p className="text-slate-500">ESI: <b className="text-slate-700">{detail.esiNumber ?? "—"}</b></p>
+              </div>
+            </div>
+
+            {detail.salary && (
+              <p className="text-slate-500">
+                Salary structure: <b className="text-slate-700">{detail.salary.structure.name}</b> · basic {fmtMoney(detail.salary.basic)}
+              </p>
+            )}
+          </div>
+        )}
       </Modal>
     </div>
   );
