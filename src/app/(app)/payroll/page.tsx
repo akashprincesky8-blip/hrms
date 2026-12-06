@@ -1,8 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Banknote, Play, FileText } from "lucide-react";
-import { api, post } from "@/lib/client";
+import { Banknote, Play, FileText, Download, Printer } from "lucide-react";
+import { api, post, downloadCsv } from "@/lib/client";
 import { Card, Badge, Spinner, Modal, Field, EmptyState, statusTone } from "@/components/ui";
 import { fmtMoney, currentMonth, fmtDate } from "@/lib/utils";
 
@@ -73,6 +73,26 @@ export default function PayrollPage() {
     setRunning(false);
   }
 
+  function exportCsv() {
+    downloadCsv(`payslips-${month}.csv`, payslips.map((p) => ({
+      Month: month,
+      Code: p.employee.employeeCode,
+      Employee: `${p.employee.firstName} ${p.employee.lastName}`,
+      Department: p.employee.department?.name ?? "",
+      "Paid days": p.paidDays,
+      "LOP days": p.lopDays,
+      Gross: p.grossEarnings,
+      "OT pay": p.otPay,
+      "Late deduction": p.lateDeduction,
+      Deductions: p.totalDeductions,
+      "Net pay": p.netPay,
+    })));
+  }
+
+  function printPayslip() {
+    window.print();
+  }
+
   if (loading) return <Spinner />;
 
   const monthRun = runs.find((r) => r.month === month);
@@ -86,6 +106,7 @@ export default function PayrollPage() {
         </div>
         <div className="flex items-center gap-2">
           <input type="month" value={month} onChange={(e) => setMonth(e.target.value)} className="input w-44" />
+          <button className="btn-secondary" onClick={exportCsv} disabled={payslips.length === 0}><Download size={15} /> Export CSV</button>
           {isApprover && (
             <button className="btn-primary" onClick={runPayroll} disabled={running || !!monthRun}>
               <Play size={15} /> {monthRun ? "Already run" : running ? "Running..." : "Run payroll"}
@@ -163,27 +184,33 @@ export default function PayrollPage() {
       <Modal open={!!selected} onClose={() => setSelected(null)} title={`Payslip — ${selected?.employee.firstName} ${selected?.employee.lastName}`} wide>
         {selected && (
           <div className="space-y-4 text-sm">
-            <div className="grid grid-cols-3 gap-3 text-center">
-              <div className="rounded-lg bg-slate-50 p-3"><p className="text-xs text-slate-500">Paid days</p><p className="font-bold">{selected.paidDays}</p></div>
-              <div className="rounded-lg bg-slate-50 p-3"><p className="text-xs text-slate-500">LOP days</p><p className="font-bold">{selected.lopDays}</p></div>
-              <div className="rounded-lg bg-emerald-50 p-3"><p className="text-xs text-emerald-600">Net pay</p><p className="font-bold text-emerald-700">{fmtMoney(selected.netPay)}</p></div>
-            </div>
-            <table className="w-full">
-              <thead><tr className="border-b"><th className="th">Component</th><th className="th text-right">Amount</th></tr></thead>
-              <tbody className="divide-y divide-slate-50">
-                {selected.componentsJson?.lines?.map((l, i) => (
-                  <tr key={i}>
-                    <td className={`td ${l.type === "DEDUCTION" ? "text-red-600" : ""}`}>{l.name}</td>
-                    <td className={`td text-right font-medium ${l.type === "DEDUCTION" ? "text-red-600" : ""}`}>{l.type === "DEDUCTION" ? "-" : ""}{fmtMoney(l.amount)}</td>
+            <div className="print-area space-y-4">
+              <div className="grid grid-cols-3 gap-3 text-center">
+                <div className="rounded-lg bg-slate-50 p-3"><p className="text-xs text-slate-500">Paid days</p><p className="font-bold">{selected.paidDays}</p></div>
+                <div className="rounded-lg bg-slate-50 p-3"><p className="text-xs text-slate-500">LOP days</p><p className="font-bold">{selected.lopDays}</p></div>
+                <div className="rounded-lg bg-emerald-50 p-3"><p className="text-xs text-emerald-600">Net pay</p><p className="font-bold text-emerald-700">{fmtMoney(selected.netPay)}</p></div>
+              </div>
+              <p className="hidden print:block"><b>NupurHRMS</b> · Payslip for {month} · {selected.employee.firstName} {selected.employee.lastName} ({selected.employee.employeeCode})</p>
+              <table className="w-full">
+                <thead><tr className="border-b"><th className="th">Component</th><th className="th text-right">Amount</th></tr></thead>
+                <tbody className="divide-y divide-slate-50">
+                  {selected.componentsJson?.lines?.map((l, i) => (
+                    <tr key={i}>
+                      <td className={`td ${l.type === "DEDUCTION" ? "text-red-600" : ""}`}>{l.name}</td>
+                      <td className={`td text-right font-medium ${l.type === "DEDUCTION" ? "text-red-600" : ""}`}>{l.type === "DEDUCTION" ? "-" : ""}{fmtMoney(l.amount)}</td>
+                    </tr>
+                  ))}
+                  <tr className="border-t-2 border-slate-200">
+                    <td className="td font-bold">Net pay</td>
+                    <td className="td text-right font-bold">{fmtMoney(selected.netPay)}</td>
                   </tr>
-                ))}
-                <tr className="border-t-2 border-slate-200">
-                  <td className="td font-bold">Net pay</td>
-                  <td className="td text-right font-bold">{fmtMoney(selected.netPay)}</td>
-                </tr>
-              </tbody>
-            </table>
-            <p className="text-[11px] text-slate-400">Generated {fmtDate(new Date())} · statutory deductions as per company payroll rules</p>
+                </tbody>
+              </table>
+              <p className="text-[11px] text-slate-400">Generated {fmtDate(new Date())} · statutory deductions as per company payroll rules</p>
+            </div>
+            <div className="flex justify-end print:hidden">
+              <button className="btn-secondary" onClick={printPayslip}><Printer size={14} /> Print / Save PDF</button>
+            </div>
           </div>
         )}
       </Modal>
