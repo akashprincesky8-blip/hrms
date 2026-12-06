@@ -1,0 +1,42 @@
+import { z } from "zod";
+import { db } from "@/lib/db";
+import { handle, requireAuth, jsonError } from "@/lib/api";
+
+export const GET = handle(async () => {
+  const session = await requireAuth();
+  const departments = await db.department.findMany({
+    where: { companyId: session.companyId },
+    include: { _count: { select: { employees: true } } },
+    orderBy: { name: "asc" },
+  });
+  const designations = await db.designation.findMany({
+    where: { companyId: session.companyId },
+    orderBy: { level: "asc" },
+  });
+  return Response.json({ departments, designations });
+});
+
+const createSchema = z.object({
+  name: z.string().min(1),
+  code: z.string().min(1),
+  kind: z.enum(["DEPARTMENT", "DESIGNATION"]).default("DEPARTMENT"),
+  level: z.number().int().optional(),
+});
+
+export const POST = handle(async (req: Request) => {
+  const session = await requireAuth(["ADMIN", "HR"]);
+  const parsed = createSchema.safeParse(await req.json().catch(() => null));
+  if (!parsed.success) return jsonError("Invalid data");
+
+  const d = parsed.data;
+  if (d.kind === "DEPARTMENT") {
+    const dept = await db.department.create({
+      data: { companyId: session.companyId, name: d.name, code: d.code.toUpperCase() },
+    });
+    return Response.json({ department: dept }, { status: 201 });
+  }
+  const desig = await db.designation.create({
+    data: { companyId: session.companyId, title: d.name, level: d.level ?? 1 },
+  });
+  return Response.json({ designation: desig }, { status: 201 });
+});
