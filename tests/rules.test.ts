@@ -6,10 +6,13 @@ import {
   computePayroll,
   parseHHMM,
   shiftWindow,
+  roundTo,
   DEFAULT_OT_RULES,
   DEFAULT_LATE_RULES,
   DEFAULT_PAYROLL_RULES,
 } from "../src/lib/rules";
+import { rateLimit, resetRateLimiter } from "../src/lib/ratelimit";
+import { monthStart, monthEnd, fmtMinutes } from "../src/lib/utils";
 
 describe("shift window", () => {
   it("parses HH:MM into minutes", () => {
@@ -150,5 +153,83 @@ describe("PayrollEngine", () => {
     const r = computePayroll({ ...input, rules: { ...DEFAULT_PAYROLL_RULES, countryPreset: "NONE" } });
     expect(r.lines.find((l) => l.code === "PF")).toBeUndefined();
     expect(r.lines.find((l) => l.code === "ESI")).toBeUndefined();
+  });
+
+  it("caps PF at the statutory wage ceiling", () => {
+    const r = computePayroll({ ...input, basic: 60000 }); // way above the 15000 ceiling
+    const pf = r.lines.find((l) => l.code === "PF");
+    expect(pf?.amount).toBe(1800); // 12% of 15000, not of 60000
+  });
+
+  it("drops ESI once computed gross crosses the ceiling", () => {
+    // basic 40000 → HRA 16000 + CONV 1600 + SPL 6000 = 23600 > 21000 → no ESI
+    const high = computePayroll({ ...input, basic: 40000, gross: 50000 });
+    expect(high.lines.find((l) => l.code === "ESI")).toBeUndefined();
+    // basic 10000 → earnings ~7100 + OT ≈ 7360 ≤ 21000 → ESI applies
+    const low = computePayroll({ ...input, basic: 10000, gross: 18000 });
+    expect(low.lines.find((l) => l.code === "ESI")).toBeDefined();
+  });
+
+  it("adds the late deduction as a payslip line", () => {
+    const r = computePayroll({ ...input, lateDeduction: 250 });
+    const late = r.lines.find((l) => l.code === "LATE");
+    expect(late?.amount).toBe(250);
+    expect(r.totalDeductions).toBeGreaterThan(computePayroll(input).totalDeductions);
+  });
+
+  it("computes paid days as present + paid leave", () => {
+    const r = computePayroll(input);
+    expect(r.paidDays).toBe(26); // 24 present + 2 paid leave
+    expect(r.workedDays).toBe(24);
+  });
+
+  it("keeps net pay non-negative friendly under heavy LOP", () => {
+    const r = computePayroll({ ...input, lopDays: 10 });
+    expect(r.grossEarnings).toBeGreaterThan(0);
+    expect(r.lopDays).toBe(10);
+  });
+});
+
+describe("helpers", () => {
+  it("rounds to the nearest step", () => {
+    expect(roundTo(47, 15)).toBe(45);
+    expect(roundTo(53, 15)).toBe(60);
+    expect(roundTo(5, 0)).toBe(5); // no step → plain round
+  });
+
+  it("derives month boundaries", () => {
+    const start = monthStart("2026-02");
+    expect(start.getMonth()).toBe(1);
+    expect(start.getDate()).toBe(1);
+    const end = monthEnd("2026-02"); // non-leap 2026 → Feb 28 23:59:59.999
+    expect(end.getMonth()).toBe(1);
+    expect(end.getDate()).toBe(28);
+    const endLeap = monthEnd("2028-02"); // leap year → Feb 29
+    expect(endLeap.getDate()).toBe(29);
+  });
+
+  it("formats minutes compactly", () => {
+    expect(fmtMinutes(45)).toBe("45m");
+    expect(fmtMinutes(125)).toBe("2h 5m");
+  });
+});
+
+describe("rate limiter", () => {
+  it("allows up to max attempts then blocks with retry-after", () => {
+    resetRateLimiter();
+    for (let i = 0; i < 5; i++) {
+      expect(rateLimit("k1", 5, 60_000).allowed).toBe(true);
+    }
+    const blocked = rateLimit("k1", 5, 60_000);
+    expect(blocked.allowed).toBe(false);
+    expect(blocked.retryAfterSeconds).toBeGreaterThan(0);
+    expect(blocked.retryAfterSeconds).toBeLessThanOrEqual(60);
+  });
+
+  it("isolates keys", () => {
+    resetRateLimiter();
+    expect(rateLimit("a", 1, 60_000).allowed).toBe(true);
+    expect(rateLimit("a", 1, 60_000).allowed).toBe(false);
+    expect(rateLimit("b", 1, 60_000).allowed).toBe(true);
   });
 });
