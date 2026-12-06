@@ -38,6 +38,7 @@ export const GET = handle(async () => {
     requests,
     pending: isApprover ? requests.filter((r) => r.status === "PENDING") : [],
     isApprover,
+    viewerEmployeeId: session.employeeId,
     year,
   });
 });
