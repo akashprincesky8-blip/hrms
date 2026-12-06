@@ -35,10 +35,11 @@ Most HR software is built for offices first and factories later. **NupurHRMS sta
 | **Shifts & roster** | Shift types (incl. overnight), roster assignments with history, shift-aware attendance computation, shift swap data model |
 | **Leave** | Leave types (CL/EL/SL/Comp-off…), yearly balances with carry-forward, apply → approve flow, attendance auto-marked ON_LEAVE |
 | **Payroll** | Monthly payroll run: salary structure components, OT pay at the applied multiplier, late-arrival deductions, LOP, India statutory deductions (PF, ESI, PT, TDS estimate) or global mode, payslip viewer |
-| **Employees** | Full master data: org (departments, designations, locations), statutory IDs (PAN/UAN/PF/ESI), bank details, employment types, login accounts |
+| **Employees** | Full master data: org (departments, designations, locations), statutory IDs (PAN/UAN/PF/ESI), bank details, employment types, login accounts, profile viewer, status management with soft-exit (history preserved), CSV export |
 | **Reports** | Attendance summary, late-arrival analysis, overtime analysis — per employee, per month, CSV export |
-| **Dashboard** | Today's present / late / leave / absent counts, 14-day attendance trend, OT hours, pending approvals, announcements |
-| **Platform** | Role-based access (Admin / HR / Manager / Employee), JWT sessions in httpOnly cookies, audit-log data model, multi-company data model, Docker + CI |
+| **Dashboard** | Today's present / late / leave / absent counts, 14-day attendance trend, OT hours, pending approvals with one-click review, announcements, next holiday |
+| **Admin console** | Settings for company profile, week-off, OT engine, late engine; manage departments, designations, holiday calendar and dashboard announcements; payslip print / save-as-PDF; payroll & employee CSV export |
+| **Platform** | Role-based access (Admin / HR / Manager / Employee), JWT sessions in httpOnly cookies, login rate limiting (10 attempts / 5 min), route-level error boundary + 404, audit-log data model, multi-company data model, Docker + CI |
 
 ## Quick start
 
