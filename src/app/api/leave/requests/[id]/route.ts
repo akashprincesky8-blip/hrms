@@ -10,7 +10,7 @@ const reviewSchema = z.object({
 });
 
 export const PATCH = handle<Ctx>(async (req, ctx) => {
-  const session = await requireAuth(["ADMIN", "HR", "MANAGER"]);
+  const session = await requireAuth();
   const { id } = await ctx.params;
   const parsed = reviewSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError("Invalid review");
@@ -19,6 +19,15 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   const request = await db.leaveRequest.findUnique({ where: { id } });
   if (!request) return jsonError("Leave request not found", 404);
   if (request.status !== "PENDING") return jsonError("This request was already reviewed");
+
+  const isApprover = ["ADMIN", "HR", "MANAGER"].includes(session.role);
+  const isOwner = session.employeeId && request.employeeId === session.employeeId;
+
+  // Approvers may approve/reject/cancel; employees may only cancel their own pending request.
+  if (!isApprover) {
+    if (!isOwner) return jsonError("You do not have permission for this action", 403);
+    if (status !== "CANCELLED") return jsonError("You can only cancel your own request", 403);
+  }
 
   const updated = await db.leaveRequest.update({
     where: { id },
