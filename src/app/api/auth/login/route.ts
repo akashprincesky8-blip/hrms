@@ -4,15 +4,29 @@ import bcrypt from "bcryptjs";
 import { db } from "@/lib/db";
 import { signSession, SESSION_COOKIE } from "@/lib/auth";
 import { handle, jsonError } from "@/lib/api";
+import { rateLimit, clientIp } from "@/lib/ratelimit";
 
 const bodySchema = z.object({
   email: z.string().email(),
   password: z.string().min(1),
 });
 
+const LOGIN_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
+const LOGIN_MAX_ATTEMPTS = 10; // per email+IP inside the window
+
 export const POST = handle(async (req: Request) => {
   const body = bodySchema.safeParse(await req.json().catch(() => null));
   if (!body.success) return jsonError("Email and password are required");
+
+  // Brute-force protection: 10 failed-capable attempts per email+IP / 5 min
+  const key = `login:${body.data.email.toLowerCase()}|${clientIp(req)}`;
+  const limit = rateLimit(key, LOGIN_MAX_ATTEMPTS, LOGIN_WINDOW_MS);
+  if (!limit.allowed) {
+    return Response.json(
+      { error: `Too many sign-in attempts. Try again in ${limit.retryAfterSeconds}s.` },
+      { status: 429, headers: { "Retry-After": String(limit.retryAfterSeconds) } }
+    );
+  }
 
   const user = await db.user.findUnique({
     where: { email: body.data.email.toLowerCase() },
