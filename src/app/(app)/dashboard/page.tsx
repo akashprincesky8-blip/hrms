@@ -115,13 +115,13 @@ export default function DashboardPage() {
 
           {data.role !== "EMPLOYEE" && (
             <Card title="Pending approvals">
-              <div className="flex items-center gap-3">
+              <Link href="/leave" className="flex items-center gap-3">
                 <span className="rounded-xl bg-amber-50 p-3 text-amber-600"><CheckCircle2 size={22} /></span>
                 <div>
                   <p className="text-2xl font-bold text-slate-800">{data.pendingApprovals}</p>
-                  <p className="text-xs text-slate-500">leave, regularization & OT requests</p>
+                  <p className="text-xs text-slate-500">leave, regularization & OT requests — review now →</p>
                 </div>
-              </div>
+              </Link>
             </Card>
           )}
 
