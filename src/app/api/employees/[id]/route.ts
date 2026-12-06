@@ -53,19 +53,56 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   if (!parsed.success) return jsonError("Invalid data");
 
   const d = parsed.data;
-  const employee = await db.employee.update({
+  const existing = await db.employee.findUnique({
     where: { id, companyId: session.companyId },
+    include: { user: true },
+  });
+  if (!existing) return jsonError("Employee not found", 404);
+
+  const employee = await db.employee.update({
+    where: { id },
     data: {
       ...d,
       dateOfBirth: d.dateOfBirth ? new Date(d.dateOfBirth) : undefined,
     },
   });
+
+  // Keep the login in sync with employment status: exiting deactivates,
+  // re-activating restores it (HR can flip status back from the UI).
+  if (existing.userId && d.status && d.status !== existing.status) {
+    await db.user.update({
+      where: { id: existing.userId },
+      data: { isActive: d.status !== "EXITED" },
+    });
+  }
+
   return Response.json({ employee });
 });
 
 export const DELETE = handle<Ctx>(async (_req, ctx) => {
   const session = await requireAuth(["ADMIN"]);
   const { id } = await ctx.params;
-  await db.employee.delete({ where: { id, companyId: session.companyId } });
-  return Response.json({ ok: true });
+
+  const employee = await db.employee.findUnique({
+    where: { id, companyId: session.companyId },
+    include: { user: true },
+  });
+  if (!employee) return jsonError("Employee not found", 404);
+  if (employee.status === "EXITED") return jsonError("This employee has already exited");
+
+  /**
+   * Soft exit — never hard-delete: attendance, leave, payroll and OT history
+   * must survive for statutory compliance. Deactivate the login as well.
+   */
+  const [updated] = await db.$transaction([
+    db.employee.update({
+      where: { id },
+      data: { status: "EXITED" },
+    }),
+    ...(employee.userId
+      ? [db.user.update({ where: { id: employee.userId }, data: { isActive: false } })]
+      : []),
+  ]);
+
+  return Response.json({ employee: updated });
 });
