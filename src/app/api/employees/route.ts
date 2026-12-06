@@ -39,14 +39,19 @@ export const GET = handle(async (req: Request) => {
   return Response.json({ employees });
 });
 
+/** Accepts "YYYY-MM-DD" and rejects garbage before it reaches Prisma (which would 500). */
+const isoDate = z
+  .string()
+  .refine((s) => !Number.isNaN(new Date(s).getTime()), { message: "Invalid date" });
+
 const createSchema = z.object({
   firstName: z.string().min(1),
   lastName: z.string().min(1),
   email: z.string().email(),
   phone: z.string().optional(),
   employeeCode: z.string().min(1),
-  dateOfJoining: z.string(),
-  dateOfBirth: z.string().optional(),
+  dateOfJoining: isoDate,
+  dateOfBirth: isoDate.optional(),
   gender: z.enum(["MALE", "FEMALE", "OTHER"]).optional(),
   departmentId: z.string().optional(),
   designationId: z.string().optional(),
