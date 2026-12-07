@@ -18,6 +18,7 @@ import {
   DEFAULT_LATE_RULES,
   type SalaryComponent,
 } from "../src/lib/rules";
+import { computeTotals, DEFAULT_BILLING } from "../src/lib/billing";
 
 const db = new PrismaClient();
 
@@ -409,7 +410,135 @@ async function main() {
     data: { companyId: company.id, title: "Overtime drive for export orders", body: "Shift B and C may see planned OT this week — requests go through your supervisor.", audience: "ALL" },
   });
 
+  // ---------- Billing & Tally demo data ----------
+  // Company GST settings live in CompanySettings.billingJson (editable in Settings).
+  await db.companySettings.update({
+    where: { companyId: company.id },
+    data: {
+      billingJson: {
+        companyGstin: "27AAECN1234F1ZQ",
+        companyStateCode: "27",
+        companyAddress: "Plot 14, MIDC Phase 2, Bhosari, Pune 411026",
+        companyBank: "HDFC Bank a/c 50200xxxx21, IFSC HDFC0000123",
+        invoicePrefix: DEFAULT_BILLING.invoicePrefix,
+        tallyEndpoint: DEFAULT_BILLING.tallyEndpoint,
+        tallyVersion: DEFAULT_BILLING.tallyVersion,
+        salesLedger: DEFAULT_BILLING.salesLedger,
+        cgstLedger: DEFAULT_BILLING.cgstLedger,
+        sgstLedger: DEFAULT_BILLING.sgstLedger,
+        igstLedger: DEFAULT_BILLING.igstLedger,
+        roundOffLedger: DEFAULT_BILLING.roundOffLedger,
+        defaultGstRate: 18,
+        termsText: "Payment due within 15 days of invoice date. Interest @18% p.a. on delayed payments.",
+      },
+    },
+  });
+
+  const clients: Record<string, string> = {};
+  const clientDefs = [
+    ["ACME-IND", "Acme Industries Pvt Ltd", "27AABCA1234B1Z5", "Maharashtra", "CUSTOMER"],
+    ["SUNRISE-ENGG", "Sunrise Engineering Works", "29AACCS9876D1Z2", "Karnataka", "CUSTOMER"],
+    ["MANTRA-SUPPLY", "Mantra Tooling Supplies", "27AAFCM5678E1Z9", "Maharashtra", "VENDOR"],
+  ] as const;
+  for (const [code, name, gstin, state, type] of clientDefs) {
+    const c = await db.client.create({
+      data: {
+        companyId: company.id,
+        code,
+        name,
+        type,
+        gstin,
+        state,
+        city: state === "Maharashtra" ? "Pune" : "Bengaluru",
+        addressLine1: code === "ACME-IND" ? "Survey 210, Chakan MIDC, Pune 410501" : code === "SUNRISE-ENGG" ? "Peenya Industrial Area, Bengaluru 560058" : "Bhosari, Pune 411026",
+        pincode: code === "SUNRISE-ENGG" ? "560058" : "411026",
+        contactPerson: code === "ACME-IND" ? "Rohit Deshpande" : code === "SUNRISE-ENGG" ? "Anitha Rao" : "Farhan Shaikh",
+        phone: "+91 98" + String(rand(10000000, 99999999)),
+        isActive: true,
+      },
+    });
+    clients[code] = c.id;
+  }
+
+  // Sample invoices: one paid+synced, one issued (pending Tally sync), one draft.
+  const invoiceDefs: {
+    code: string;
+    daysAgo: number;
+    status: string;
+    paid: number;
+    notes: string;
+    lines: { description: string; hsnCode: string; qty: number; rate: number; gstRate: number }[];
+  }[] = [
+    {
+      code: "ACME-IND",
+      daysAgo: 40,
+      status: "PAID",
+      paid: 0, // computed below
+      notes: "Manpower supply — previous month",
+      lines: [
+        { description: "Manpower supply — 12 operators x 26 days", hsnCode: "998514", qty: 312, rate: 450, gstRate: 18 },
+        { description: "Supervisor deployment", hsnCode: "998514", qty: 26, rate: 1200, gstRate: 18 },
+      ],
+    },
+    {
+      code: "SUNRISE-ENGG",
+      daysAgo: 6,
+      status: "ISSUED",
+      paid: 0,
+      notes: "Contract staffing — current month (inter-state, IGST)",
+      lines: [
+        { description: "Contract staffing — 8 fitters x 24 days", hsnCode: "998514", qty: 192, rate: 520, gstRate: 18 },
+        { description: "Safety induction for new batch", hsnCode: "998547", qty: 1, rate: 7500, gstRate: 18 },
+      ],
+    },
+    {
+      code: "ACME-IND",
+      daysAgo: 0,
+      status: "DRAFT",
+      paid: 0,
+      notes: "Draft — review before issuing",
+      lines: [{ description: "Manpower supply — estimated hours", hsnCode: "998514", qty: 160, rate: 480, gstRate: 18 }],
+    },
+  ];
+
+  let invSeq = 0;
+  for (const def of invoiceDefs) {
+    const date = addDays(new Date(), -def.daysAgo);
+    const totals = computeTotals(def.lines, { companyStateCode: "27", clientStateCode: def.code === "SUNRISE-ENGG" ? "29" : "27" });
+    invSeq += 1;
+    const fy = date.getFullYear();
+    const number = `INV-${fy}-${String(invSeq).padStart(4, "0")}`;
+    const paid = def.status === "PAID" ? totals.total : def.paid;
+    await db.invoice.create({
+      data: {
+        companyId: company.id,
+        clientId: clients[def.code],
+        number,
+        date,
+        dueDate: addDays(date, 15),
+        status: def.status as never,
+        subtotal: totals.subtotal,
+        discount: totals.discount,
+        cgst: totals.cgst,
+        sgst: totals.sgst,
+        igst: totals.igst,
+        roundOff: totals.roundOff,
+        total: totals.total,
+        amountPaid: paid,
+        notes: def.notes,
+        termsText: "Payment due within 15 days of invoice date.",
+        tallySyncedAt: def.status === "PAID" ? addDays(date, 1) : null,
+        tallySyncVersion: def.status === "PAID" ? DEFAULT_BILLING.tallyVersion : null,
+        lines: { create: def.lines.map((l, i) => ({ description: l.description, hsnCode: l.hsnCode, qty: l.qty, rate: l.rate, gstRate: l.gstRate, amount: totals.lineAmounts[i] })) },
+      },
+    });
+  }
+
   console.log("✅ Seed complete:");
+  console.log(`   • ${employees.length} employees (12 login accounts)`);
+  console.log("   • 3 billing clients, 3 sample invoices (paid+synced / issued / draft)");
+  console.log(`   • 30 days attendance, ${lateMarksTotal} late marks, ${otLogsTotal} overtime logs`);
+  console.log("   • Sign in: admin@nupurhrms.dev / Admin@123 · hr@nupurhrms.dev / Hr@123 · worker1@nupurhrms.dev / Worker@123");
   console.log(`   • ${employees.length} employees (12 login accounts)`);
   console.log(`   • 30 days attendance, ${lateMarksTotal} late marks, ${otLogsTotal} overtime logs`);
   console.log("   • Sign in: admin@nupurhrms.dev / Admin@123 · hr@nupurhrms.dev / Hr@123 · worker1@nupurhrms.dev / Worker@123");
