@@ -56,8 +56,9 @@ export default function LoginForm() {
 
         <form onSubmit={submit} className="space-y-4 rounded-2xl bg-white p-6 shadow-xl">
           <div>
-            <label className="mb-1 block text-xs font-medium text-slate-600">Email</label>
+            <label htmlFor="login-email" className="mb-1 block text-xs font-medium text-slate-600">Email</label>
             <input
+              id="login-email"
               type="email"
               required
               value={email}
@@ -68,9 +69,10 @@ export default function LoginForm() {
             />
           </div>
           <div>
-            <label className="mb-1 block text-xs font-medium text-slate-600">Password</label>
+            <label htmlFor="login-password" className="mb-1 block text-xs font-medium text-slate-600">Password</label>
             <div className="relative">
               <input
+                id="login-password"
                 type={showPassword ? "text" : "password"}
                 required
                 value={password}
