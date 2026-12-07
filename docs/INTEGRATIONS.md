@@ -1,0 +1,112 @@
+# Tally ERP Integration & GST Invoicing
+
+NupurHRMS can bill clients with GST-compliant invoices and move those sales
+into Tally — either as downloadable XML you import manually, or as a direct
+push to Tally's XML/HTTP server. The formats follow the public Tally XML
+connector conventions (`ENVELOPE → IMPORTDATA → REQUESTDATA → TALLYMESSAGE`),
+work with **Tally Prime 2.0/2.1** and **Tally.ERP 9**, and only carry data
+that exists in NupurHRMS's own tables.
+
+> Nothing here files a GST return or posts to a government portal. Exports
+> are review files, not automatic submissions. An HTTP 200 from Tally is not
+> proof of import — always confirm inside Tally.
+
+## 1. Configure the company (once)
+
+Admin → **Settings → Billing & Tally** (or `CompanySettings.billingJson`):
+
+| Field | Used for |
+|---|---|
+| Company GSTIN | Invoice PDF header + Tally voucher context; its first 2 digits set the home state code if none is set |
+| Company state code | Decides CGST+SGST (same state) vs IGST (different state) |
+| Company address / bank | Invoice PDF header/footer |
+| Invoice prefix | `INV-2026-27-0001` style numbering (Indian financial year) |
+| Tally endpoint | XML server URL, normally `http://localhost:9000` or `http://<tally-machine>:9000` |
+| Tally version | `prime2.1` (default), `prime2.0`, `erp9` (switches the XML namespace) |
+| Sales / CGST / SGST / IGST / Round Off ledgers | Ledger names written into imported vouchers — **they must already exist in the Tally company** |
+| Default GST rate | Pre-selected rate on new invoice lines |
+| Invoice terms | Footer text on the PDF |
+
+Optional env fallbacks for self-hosters: `TALLY_ENDPOINT`, `COMPANY_GSTIN`,
+`COMPANY_STATE_CODE`, `COMPANY_ADDRESS`.
+
+## 2. Workflow
+
+1. **Add clients** — Invoices & Tally → Clients. The short `code` becomes the
+   Tally ledger name (`ACME-IND`), GSTIN's first 2 digits drive the tax split.
+2. **Create an invoice** — pick the client, add lines (description, HSN/SAC,
+   qty, rate, GST %). Totals are computed server-side: header discount is
+   allocated proportionally, CGST+SGST split intra-state tax, IGST for
+   inter-state, grand total rounded to the rupee with the difference as
+   round-off. Invoices start as **DRAFT** → **Issue** → **Mark paid** /
+   **Cancel**. Download the PDF (GST tax invoice layout with amount in words).
+3. **Get the data into Tally** — either:
+   - **Export XML** (`Masters XML` / `Vouchers XML` buttons) and use Tally's
+     Gateway → Import Data; or
+   - **Push** (`Push N pending voucher(s)`) to POST the XML straight to the
+     Tally XML server. Successfully pushed invoices are stamped
+     (`tallySyncedAt`) and skipped by later pushes — pushing the same voucher
+     twice creates duplicates in Tally because imports are not idempotent.
+
+## 3. What the Tally XML contains
+
+- **Masters** (`?type=masters`): one `LEDGER` per active client —
+  `Sundry Debtors` for customers, `Sundry Creditors` for vendors, with
+  address, state, pincode, GSTIN and PAN.
+- **Vouchers** (`?type=vouchers&from=YYYY-MM-DD&to=YYYY-MM-DD`): one Sales
+  `VOUCHER` per issued invoice. Inventory lines carry the taxable
+  (net-of-discount) value; the party ledger is **debited** the rounded gross
+  total; Sales + CGST/SGST/IGST + Round Off are **credited** the balancing
+  amounts — so every voucher balances to the paisa. Dates are `YYYYMMDD`.
+
+Caps that keep exports safe: 92 days per voucher request, 500 invoices,
+100 lines per invoice, 5 MB XML, 500 master rows. Oversized requests return
+413 rather than truncated downloads.
+
+## 4. Enabling the Tally XML server
+
+Tally Prime: open the company → press the hotkey for **Connect** (or
+F1 → Settings → Connectivity → Client/Server configuration) → set
+**Client/Server configuration = Server** and the port (default `9000`) →
+restart Tally so the XML listener is up. The HRMS status card shows whether
+the port is reachable.
+
+## 5. Safety model (server-side)
+
+The sync endpoint is an SSRF-capable outbound POST, so it is hardened:
+
+- Only **http/https**, no credentials in the URL, no redirects, no
+  environment proxies.
+- Literal hosts must be **loopback or RFC1918/RFC4193 private** addresses;
+  hostnames must resolve **exclusively** to private addresses (link-local /
+  cloud metadata is always rejected).
+- The port must match the configured Tally port (default 9000).
+- DNS is resolved once and the socket is **pinned** to the validated address,
+  closing DNS-rebinding holes.
+- Replies containing Tally `LINEERROR` or non-zero `ERRORS` are surfaced as
+  failures even when the HTTP status is 200.
+- Every export/sync/status check writes a `TallySyncLog` row shown in the UI.
+
+## 6. API summary
+
+| Endpoint | Role | Purpose |
+|---|---|---|
+| `GET/POST /api/clients` | ADMIN, HR (GET: +MANAGER) | List / create ledger masters |
+| `PATCH/DELETE /api/clients/:id` | ADMIN, HR | Update; delete is blocked when invoices exist (deactivates instead) |
+| `GET/POST /api/invoices` | ADMIN, HR (GET: +MANAGER) | List (filters: status, client, date range) / create with server-computed totals |
+| `GET/PATCH/DELETE /api/invoices/:id` | ADMIN, HR (GET: +MANAGER) | Detail / status & payment transitions / delete drafts only |
+| `GET /api/invoices/:id/pdf` | ADMIN, HR, MANAGER | GST tax invoice PDF |
+| `GET /api/tally/status` | ADMIN, HR | TCP reachability + config + recent logs |
+| `GET /api/tally/export` | ADMIN, HR | XML download (`type=masters\|vouchers`, `version=…`) |
+| `POST /api/tally/sync` | ADMIN, HR | Direct push `{from, to, endpoint?, version?}` |
+
+## 7. Tests
+
+```bash
+npm test            # includes tests/billing.test.ts
+```
+
+Covered: GST splitting and rounding, discount allocation, financial-year
+numbering, amount-in-words, XML envelope/ledger/voucher structure and
+escaping, round-off direction, Tally error-reply detection, and the SSRF
+endpoint guards (private-LAN allow-list, credential/port/scheme rejection).
