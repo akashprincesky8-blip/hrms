@@ -12,6 +12,8 @@
     "start": "next start",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:e2e": "playwright test",
+    "test:e2e:ui": "playwright test --ui",
     "db:push": "prisma db push",
     "db:migrate": "prisma migrate dev",
     "db:seed": "tsx prisma/seed.ts",
@@ -23,13 +25,17 @@
     "jose": "^5.9.6",
     "lucide-react": "^0.469.0",
     "next": "^15.5.0",
+    "pdfkit": "^0.21.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
+    "z-ai-web-dev-sdk": "^0.0.18",
     "zod": "^3.24.1"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
     "@types/bcryptjs": "^2.4.6",
     "@types/node": "^22.10.5",
+    "@types/pdfkit": "^0.17.7",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "autoprefixer": "^10.4.20",
@@ -43,5 +49,13 @@
   },
   "engines": {
     "node": ">=18.18.0"
+  },
+  "allowScripts": {
+    "@embedded-postgres/linux-x64@19.0.0-beta.20": true,
+    "@prisma/client@6.19.3": true,
+    "@prisma/engines@6.19.3": true,
+    "esbuild@0.28.2": true,
+    "esbuild@0.21.5": true,
+    "prisma@6.19.3": true
   }
 }
