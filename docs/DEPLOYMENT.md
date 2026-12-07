@@ -39,6 +39,56 @@ docker compose exec app npx prisma db seed    # optional demo data
 | --- | --- | --- |
 | `DATABASE_URL` | yes | PostgreSQL connection string |
 | `SESSION_SECRET` | yes (prod) | JWT signing secret for session cookies |
+| `ZAI_API_KEY` / SDK config | no | GLM credentials for the Nupur AI features (optional; without them AI buttons show a friendly 503) |
+| `TALLY_ENDPOINT` | no | Default Tally XML/HTTP server (`http://localhost:9000`); per-company value in Settings usually wins |
+| `COMPANY_GSTIN`, `COMPANY_STATE_CODE`, `COMPANY_ADDRESS` | no | Optional env fallbacks for the billing identity |
+
+## 4b. Continuous Integration (GitHub Actions)
+
+GitHub loads workflows only from `.github/workflows/`, so create `ci.yml` in the
+GitHub UI (or locally if your tooling allows that path) with:
+
+```yaml
+name: CI
+on:
+  push: { branches: [main] }
+  pull_request: { branches: [main] }
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: postgresql://nupurhrms:nupurhrms@localhost:5432/nupurhrms
+      SESSION_SECRET: ci-secret-not-for-production
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: nupurhrms
+          POSTGRES_PASSWORD: nupurhrms
+          POSTGRES_DB: nupurhrms
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: npm }
+      - run: npm ci || npm install
+      - run: npx playwright install --with-deps chromium
+      - run: npx prisma db push
+      - run: npx prisma db seed || npx tsx prisma/seed.ts
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: npm run test:e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with: { name: playwright-report, path: test-results/, retention-days: 7 }
+```
+
+The E2E job boots the zero-setup demo server itself (embedded PostgreSQL is
+only needed locally; in CI the service container supplies the real database).
 
 ## 5. Production checklist
 
