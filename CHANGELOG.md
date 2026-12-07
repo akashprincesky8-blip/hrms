@@ -4,6 +4,86 @@ All notable changes to NupurHRMS are documented here. Format based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 semver-ish with `0.x` while the product is in MVP.
 
+## [0.4.0] — Invoices, Tally ERP integration & test automation
+
+### Added
+
+- **Billing data model** — `Client`, `Invoice`, `InvoiceLine`, `TallySyncLog`
+  Prisma models plus per-company billing settings (`CompanySettings.billingJson`).
+- **GST invoicing** — server-computed totals: proportional discount allocation,
+  CGST+SGST for intra-state vs IGST for inter-state (decided from GSTIN state
+  codes), rupee round-off, `PREFIX-FY-0001` financial-year numbering, strict
+  status transitions (DRAFT → ISSUED → PARTIALLY_PAID/PAID/CANCELLED).
+- **Invoice PDF** — GST tax-invoice layout (pdfkit) with both GSTINs, place of
+  supply, tax break-up, round-off and amount in Indian words.
+- **Tally ERP integration** (shaped after the public Tally XML connectors) —
+  ledger master + sales-voucher XML exports (`erp9` / `prime2.0` / `prime2.1`
+  namespaces), direct push to the Tally XML/HTTP server, connection status card
+  and sync log in the UI. Pushed invoices are stamped and skipped to avoid
+  duplicate vouchers (imports are not idempotent).
+- **SSRF-safe Tally sync** — private-LAN-only targets on the configured port,
+  one-shot DNS resolution with socket pinning, no redirects/proxies/credentials,
+  5 MB XML cap, 92-day voucher window, `LINEERROR`/`ERRORS` reply detection,
+  every export/sync/status written to `TallySyncLog`.
+- **Invoices & Tally page** — three tabs (Invoices / Clients / Tally sync) with
+  invoice lifecycle actions, client ledger management and export buttons;
+  Settings gained a Billing & Tally card (GSTIN, ledgers, endpoint, version).
+- **Playwright E2E suite** — 34 tests across auth flows, all 10 pages, the
+  invoice→Tally workflow (client + invoice creation, PDF download, XML export
+  envelope, SSRF rejection), API authz smoke and employee-role RBAC, with a
+  storage-state setup project so the sign-in rate limiter is not tripped
+  (`npm run test:e2e`).
+- **62 unit tests** — billing math, numbering, amount-in-words, XML builders,
+  Tally error detection and SSRF endpoint guards (`tests/billing.test.ts`).
+- **Docs** — `docs/INTEGRATIONS.md` covers the full Tally setup, workflow,
+  XML shapes and safety model.
+
+### Fixed
+
+- `downloadCsv` in `src/lib/client.ts` was syntactically broken and silently
+  masked by the TypeScript incremental cache — fixed and verified with a clean
+  (cache-free) typecheck.
+- Login form labels were not programmatically associated with their inputs
+  (screen-reader / automation a11y bug) — now `htmlFor` + `id` linked.
+- `pdfkit` is loaded outside the bundler (`serverExternalPackages`) so invoice
+  PDFs render on the server.
+
+### Security
+
+- CSP, `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy` and
+  `Permissions-Policy` headers on every route; production CSP drops `unsafe-eval`.
+
+## [0.3.0] — Nupur AI (GLM-powered features)
+
+### Added
+
+- **Nupur AI assistant** — floating chat on every page, grounded in a
+  role-scoped live data snapshot (own attendance/leave for employees;
+  headcount, today's attendance, pending approvals, OT hours, departments
+  and announcements for approvers). English / Hindi / Hinglish.
+- **`POST /api/ai/assistant`** — validated, rate-limited (10/min) chat
+  endpoint; system prompt carries only data the caller's role may see.
+- **Announcement writer** — Admin/HR type key points + tone
+  (formal / friendly / urgent / celebratory) and Nupur AI drafts a polished
+  title + body into the publish form; publishing stays manual.
+- **`POST /api/ai/announcement`** — drafts return strict JSON, validated and
+  length-clamped before reaching the UI (5/min).
+- **Report insights** — "AI Insights" on the Reports page turns the monthly
+  attendance / late / overtime table into a narrative analysis (summary,
+  trends, 3 recommendations, watch-outs) computed from server-side verified
+  rows (`POST /api/ai/insights`, 6/min).
+- **`src/lib/ai.ts`** — shared GLM client (single instance, 45–60 s timeouts,
+  503 mapping), history trimming, JSON extraction and prompt builders,
+  covered by 12 new unit tests (`tests/ai.test.ts`; suite now 37 tests).
+- **`src/lib/reports.ts`** — monthly report aggregation extracted from the
+  reports route so the table, CSV export and AI insights share one code path.
+
+### Notes
+
+- AI runs through `z-ai-web-dev-sdk` (backend only) and degrades gracefully:
+  without configured GLM credentials every other feature works unchanged and
+  AI endpoints answer with a friendly 503 message.
+
 ## [0.2.0] — Hardening & admin console
 
 ### Added
