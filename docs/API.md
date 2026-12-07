@@ -72,6 +72,41 @@ Roles required are shown per endpoint; "any" = any authenticated role.
 | --- | --- | --- | --- |
 | GET | `/api/reports?month=YYYY-MM&type=attendance\|late\|overtime` | ADMIN, HR, MANAGER | Per-employee monthly rows (CSV-ready) |
 
+## AI (Nupur AI — GLM-powered)
+
+All AI endpoints return `503` with a friendly message when the GLM service is unreachable or credentials are not configured, and `429` with `Retry-After` when the per-user rate limit trips.
+
+| Method | Endpoint | Roles | Body | Notes |
+| --- | --- | --- | --- | --- |
+| POST | `/api/ai/assistant` | any | `{ messages: [{ role: "user" \| "assistant", content ≤1200 }] }` (1–24, trimmed server-side to last 12) | Chat grounded in a role-scoped live snapshot: employees get their own attendance, leave balances and worked hours; approvers also get headcount, today's counts, pending approvals, OT hours, departments and announcements. Rate limit 10/min. Returns `{ reply }` |
+| POST | `/api/ai/announcement` | ADMIN, HR | `{ points (10–800 chars), tone: "formal" \| "friendly" \| "urgent" \| "celebratory" }` | Drafts `{ draft: { title, body } }` for the publish form; publishing stays manual. Rate limit 5/min |
+| POST | `/api/ai/insights` | ADMIN, HR, MANAGER | `{ month: "YYYY-MM", type: "attendance" \| "late" \| "overtime" }` | Recomputes report rows server-side (same engine as the Reports table) and returns `{ insights, rowCount }`. Rate limit 6/min |
+
+## Invoices & Billing (GST)
+
+| Method | Endpoint | Roles | Body / Query | Notes |
+| --- | --- | --- | --- | --- |
+| GET | `/api/clients` | ADMIN, HR, MANAGER | `?type=CUSTOMER\|VENDOR&q=` | Ledger masters (max 500) |
+| POST | `/api/clients` | ADMIN, HR | `{ code, name, type?, gstin?, pan?, address… }` | `code` becomes the Tally ledger name; unique per company; GSTIN structure-validated |
+| PATCH | `/api/clients/:id` | ADMIN, HR | partial client | GSTIN normalised to uppercase |
+| DELETE | `/api/clients/:id` | ADMIN, HR | — | Blocked when invoices exist → deactivates instead, preserving ledger history |
+| GET | `/api/invoices` | ADMIN, HR, MANAGER | `?status&clientId&from&to` | Includes client summary; max 200 rows |
+| POST | `/api/invoices` | ADMIN, HR | `{ clientId, date, dueDate?, discount?, notes?, lines[{description, hsnCode?, qty, rate, gstRate}] }` (1–100 lines) | Totals always computed server-side (discount allocation, CGST/SGST vs IGST, round-off); numbering `PREFIX-FY-0001`; created as DRAFT. Returns 201 `{ invoice }` |
+| GET | `/api/invoices/:id` | ADMIN, HR, MANAGER | — | Full invoice with client + lines |
+| PATCH | `/api/invoices/:id` | ADMIN, HR | `{ status?, amountPaid?, notes?, dueDate? }` | Guarded transitions: DRAFT→ISSUED/CANCELLED, ISSUED→PARTIALLY_PAID/PAID/CANCELLED; amountPaid ≥ total auto-sets PAID |
+| DELETE | `/api/invoices/:id` | ADMIN, HR | — | DRAFT only |
+| GET | `/api/invoices/:id/pdf` | ADMIN, HR, MANAGER | — | GST tax-invoice PDF (`application/pdf`) |
+
+## Tally ERP
+
+| Method | Endpoint | Roles | Body / Query | Notes |
+| --- | --- | --- | --- | --- |
+| GET | `/api/tally/status` | ADMIN, HR | — | TCP reachability of the configured endpoint, effective ledger config, pending-sync count, last 5 sync-log rows (also logs the check) |
+| GET | `/api/tally/export` | ADMIN, HR | `?type=masters\|vouchers&version=erp9\|prime2.0\|prime2.1[&from&to]` | Full Import Data XML envelope (download + manual import). Vouchers require `from`/`to`, capped at 92 days / 500 invoices / 100 lines / 5 MB |
+| POST | `/api/tally/sync` | ADMIN, HR | `{ from, to, endpoint?, version? }` | Builds vouchers from issued invoices not yet synced and POSTs them to the Tally XML server. Private-LAN-only targets, pinned DNS, no redirects; marks synced invoices; non-idempotent by design |
+
+`413` is returned when export caps are exceeded; `502` when Tally replies with `LINEERROR`/`ERRORS`; `400` when the endpoint fails the SSRF guard.
+
 ## Dashboard & Settings
 
 | Method | Endpoint | Roles | Notes |
