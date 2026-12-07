@@ -2,8 +2,37 @@
 const nextConfig = {
   output: "standalone",
   reactStrictMode: true,
+  // Keep runtime-resolving packages outside the bundler: the AI SDK reads its
+  // config file at runtime; pdfkit/fontkit load AFM font metrics from disk.
+  serverExternalPackages: ["z-ai-web-dev-sdk", "pdfkit", "fontkit", "linebreak", "png-js"],
   async headers() {
+    const isDev = process.env.NODE_ENV !== "production";
+    // Pragmatic CSP: Next.js needs inline scripts and inline styles; strict
+    // per-request nonces would break the PWA registration and dev tooling.
+    const csp = [
+      "default-src 'self'",
+      `script-src 'self' 'unsafe-inline'${isDev ? " 'unsafe-eval'" : ""}`,
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data: blob:",
+      "font-src 'self' data:",
+      "connect-src 'self'",
+      "object-src 'none'",
+      "base-uri 'self'",
+      "form-action 'self'",
+      "frame-ancestors 'none'",
+    ].join("; ");
     return [
+      {
+        // Apply the security headers to every route (pages + APIs).
+        source: "/:path*",
+        headers: [
+          { key: "Content-Security-Policy", value: csp },
+          { key: "X-Frame-Options", value: "DENY" },
+          { key: "X-Content-Type-Options", value: "nosniff" },
+          { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+          { key: "Permissions-Policy", value: "camera=(), microphone=(), payment=(), geolocation=(self)" },
+        ],
+      },
       {
         source: "/sw.js",
         headers: [
