@@ -11,7 +11,7 @@ export const GET = handle(async () => {
     include: { locations: true, settings: true },
   });
   const settings = await getCompanySettings(session.companyId);
-  return Response.json({ company, settings, viewer: { role: session.role } });
+  return Response.json({ company, settings, billing: company?.settings?.billingJson ?? {}, viewer: { role: session.role } });
 });
 
 const otRulesSchema = z.object({
@@ -39,11 +39,29 @@ const lateRulesSchema = z.object({
   allowRegularization: z.boolean(),
 });
 
+const billingSchema = z.object({
+  companyGstin: z.string().max(15).optional(),
+  companyStateCode: z.string().max(2).optional(),
+  companyAddress: z.string().max(300).optional(),
+  companyBank: z.string().max(200).optional(),
+  invoicePrefix: z.string().max(10).optional(),
+  tallyEndpoint: z.string().max(200).optional(),
+  tallyVersion: z.enum(["erp9", "prime2.0", "prime2.1"]).optional(),
+  salesLedger: z.string().max(80).optional(),
+  cgstLedger: z.string().max(80).optional(),
+  sgstLedger: z.string().max(80).optional(),
+  igstLedger: z.string().max(80).optional(),
+  roundOffLedger: z.string().max(80).optional(),
+  defaultGstRate: z.union([z.literal(0), z.literal(5), z.literal(12), z.literal(18), z.literal(28)]).optional(),
+  termsText: z.string().max(1000).optional(),
+});
+
 const patchSchema = z.object({
   name: z.string().min(1).optional(),
   weekOffDay: z.number().int().min(0).max(6).optional(),
   otRules: otRulesSchema.optional(),
   lateRules: lateRulesSchema.optional(),
+  billing: billingSchema.optional(),
 });
 
 export const PATCH = handle(async (req: Request) => {
@@ -64,11 +82,13 @@ export const PATCH = handle(async (req: Request) => {
       lateRuleJson: { ...DEFAULT_LATE_RULES, ...(d.lateRules ?? {}) },
       payrollJson: {},
       weekOffDays: d.weekOffDay ?? 0,
+      ...(d.billing ? { billingJson: d.billing } : {}),
     },
     update: {
       ...(d.otRules ? { otRuleJson: d.otRules } : {}),
       ...(d.lateRules ? { lateRuleJson: d.lateRules } : {}),
       ...(d.weekOffDay !== undefined ? { weekOffDays: d.weekOffDay } : {}),
+      ...(d.billing ? { billingJson: d.billing } : {}),
     },
   });
 
