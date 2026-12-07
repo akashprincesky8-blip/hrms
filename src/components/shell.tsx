@@ -11,6 +11,7 @@ import {
   CalendarRange,
   CalendarDays,
   Banknote,
+  Receipt,
   FileBarChart,
   Settings,
   LogOut,
@@ -20,6 +21,7 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { PwaRegister } from "./pwa-register";
+import { AiAssistant } from "./ai-assistant";
 
 export interface SessionUser {
   name: string;
@@ -35,6 +37,7 @@ const NAV = [
   { href: "/shifts", label: "Shifts", icon: CalendarRange, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   { href: "/leave", label: "Leave", icon: CalendarDays, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   { href: "/payroll", label: "Payroll", icon: Banknote, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { href: "/invoices", label: "Invoices & Tally", icon: Receipt, roles: ["ADMIN", "HR", "MANAGER"] },
   { href: "/employees", label: "Employees", icon: Users, roles: ["ADMIN", "HR", "MANAGER"] },
   { href: "/reports", label: "Reports", icon: FileBarChart, roles: ["ADMIN", "HR", "MANAGER"] },
   { href: "/settings", label: "Settings", icon: Settings, roles: ["ADMIN"] },
@@ -146,6 +149,7 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
           </button>
         </header>
         <main className="mx-auto max-w-6xl p-4 md:p-6">{children}</main>
+        <AiAssistant role={user.role} />
       </div>
     </div>
   );
