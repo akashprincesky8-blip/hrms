@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Save, Plus, Trash2, Building2, Cake, Megaphone, BadgeCheck } from "lucide-react";
+import { Save, Plus, Trash2, Building2, Cake, Megaphone, BadgeCheck, Sparkles } from "lucide-react";
 import { api, patch, post, del } from "@/lib/client";
 import { Card, Spinner, Field, Badge, Modal, EmptyState } from "@/components/ui";
 import { fmtDate } from "@/lib/utils";
@@ -22,11 +22,19 @@ interface Designation { id: string; title: string; level: number }
 interface Holiday { id: string; name: string; date: string; isPaid: boolean; region: string | null }
 interface Announcement { id: string; title: string; body: string; publishedAt: string }
 
+interface Billing {
+  companyGstin?: string; companyStateCode?: string; companyAddress?: string; companyBank?: string;
+  invoicePrefix?: string; tallyEndpoint?: string; tallyVersion?: string;
+  salesLedger?: string; cgstLedger?: string; sgstLedger?: string; igstLedger?: string;
+  roundOffLedger?: string; defaultGstRate?: number; termsText?: string;
+}
+
 export default function SettingsPage() {
   const [companyName, setCompanyName] = useState("");
   const [weekOffDay, setWeekOffDay] = useState(0);
   const [ot, setOt] = useState<OtRules | null>(null);
   const [late, setLate] = useState<LateRules | null>(null);
+  const [billing, setBilling] = useState<Billing>({});
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
@@ -46,18 +54,23 @@ export default function SettingsPage() {
   const [announceOpen, setAnnounceOpen] = useState(false);
   const [announceForm, setAnnounceForm] = useState({ title: "", body: "" });
   const [modalMsg, setModalMsg] = useState<string | null>(null);
+  const [aiPoints, setAiPoints] = useState("");
+  const [aiTone, setAiTone] = useState("formal");
+  const [aiBusy, setAiBusy] = useState(false);
 
   const load = useCallback(async () => {
     try {
       const data = await api<{
         company: { name: string; settings?: { weekOffDays: number } };
         settings: { otRules: OtRules; lateRules: LateRules };
+        billing: Billing;
         viewer: { role: string };
       }>("/api/settings");
       setCompanyName(data.company.name);
       setWeekOffDay(data.company.settings?.weekOffDays ?? 0);
       setOt(data.settings.otRules);
       setLate(data.settings.lateRules);
+      setBilling(data.billing ?? {});
       setIsEditor(["ADMIN", "HR"].includes(data.viewer.role));
 
       const [org, hol, ann] = await Promise.all([
@@ -84,7 +97,7 @@ export default function SettingsPage() {
     setSaving(true);
     setMsg(null);
     try {
-      await patch("/api/settings", { name: companyName, weekOffDay, otRules: ot, lateRules: late });
+      await patch("/api/settings", { name: companyName, weekOffDay, otRules: ot, lateRules: late, billing });
       setMsg("Settings saved. Rule engines apply to all new punches immediately.");
     } catch (e) {
       setMsg(e instanceof Error ? e.message : "Failed to save");
@@ -144,6 +157,21 @@ export default function SettingsPage() {
     } catch (e) {
       setMsg(e instanceof Error ? e.message : "Failed to remove");
     }
+  }
+
+  async function generateDraft() {
+    setAiBusy(true);
+    setModalMsg(null);
+    try {
+      const data = await post<{ draft: { title: string; body: string } }>("/api/ai/announcement", {
+        points: aiPoints,
+        tone: aiTone,
+      });
+      setAnnounceForm({ title: data.draft.title, body: data.draft.body });
+    } catch (e) {
+      setModalMsg(e instanceof Error ? e.message : "AI draft failed");
+    }
+    setAiBusy(false);
   }
 
   if (loading || !ot || !late) return <Spinner />;
@@ -219,6 +247,68 @@ export default function SettingsPage() {
           </label>
         </div>
       </Card>
+
+      {/* ---- Billing & Tally ERP ---- */}
+      {isEditor && (
+        <Card
+          title="Billing & Tally ERP"
+          subtitle="Company identity for GST invoices, plus the Tally XML server and ledger names used by the sync"
+        >
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            <Field label="Company GSTIN" hint="printed on invoices and exported to Tally">
+              <input className="input" value={billing.companyGstin ?? ""} onChange={(e) => setBilling({ ...billing, companyGstin: e.target.value.toUpperCase() })} placeholder="27ABCDE1234F1Z5" maxLength={15} />
+            </Field>
+            <Field label="Company state code" hint="2-digit GST state code (27 = Maharashtra)">
+              <input className="input" value={billing.companyStateCode ?? ""} onChange={(e) => setBilling({ ...billing, companyStateCode: e.target.value.replace(/\D/g, "").slice(0, 2) })} placeholder="27" maxLength={2} />
+            </Field>
+            <Field label="Invoice prefix" hint="PREFIX-FY-0001 numbering">
+              <input className="input" value={billing.invoicePrefix ?? ""} onChange={(e) => setBilling({ ...billing, invoicePrefix: e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, "") })} placeholder="INV" maxLength={10} />
+            </Field>
+            <Field label="Company address" hint="invoice PDF header">
+              <input className="input" value={billing.companyAddress ?? ""} onChange={(e) => setBilling({ ...billing, companyAddress: e.target.value })} placeholder="Plot 14, MIDC Phase 2, Pune 411026" />
+            </Field>
+            <Field label="Bank details" hint="printed on the invoice PDF">
+              <input className="input" value={billing.companyBank ?? ""} onChange={(e) => setBilling({ ...billing, companyBank: e.target.value })} placeholder="HDFC a/c 50100xxxx21, IFSC HDFC0001234" />
+            </Field>
+            <Field label="Tally endpoint" hint="XML/HTTP server: http://localhost:9000 or a LAN IP">
+              <input className="input" value={billing.tallyEndpoint ?? ""} onChange={(e) => setBilling({ ...billing, tallyEndpoint: e.target.value })} placeholder="http://localhost:9000" />
+            </Field>
+            <Field label="Tally version">
+              <select className="input" value={billing.tallyVersion ?? "prime2.1"} onChange={(e) => setBilling({ ...billing, tallyVersion: e.target.value as Billing["tallyVersion"] })}>
+                <option value="prime2.1">Tally Prime 2.1</option>
+                <option value="prime2.0">Tally Prime 2.0</option>
+                <option value="erp9">Tally.ERP 9</option>
+              </select>
+            </Field>
+            <Field label="Sales ledger" hint="must exist in the Tally company">
+              <input className="input" value={billing.salesLedger ?? ""} onChange={(e) => setBilling({ ...billing, salesLedger: e.target.value })} placeholder="Sales" />
+            </Field>
+            <Field label="Round-off ledger">
+              <input className="input" value={billing.roundOffLedger ?? ""} onChange={(e) => setBilling({ ...billing, roundOffLedger: e.target.value })} placeholder="Round Off" />
+            </Field>
+            <Field label="Tax ledgers" hint="CGST / SGST / IGST ledger names in Tally">
+              <div className="grid grid-cols-3 gap-1.5">
+                <input aria-label="CGST ledger" className="input" value={billing.cgstLedger ?? ""} onChange={(e) => setBilling({ ...billing, cgstLedger: e.target.value })} placeholder="CGST" />
+                <input aria-label="SGST ledger" className="input" value={billing.sgstLedger ?? ""} onChange={(e) => setBilling({ ...billing, sgstLedger: e.target.value })} placeholder="SGST" />
+                <input aria-label="IGST ledger" className="input" value={billing.igstLedger ?? ""} onChange={(e) => setBilling({ ...billing, igstLedger: e.target.value })} placeholder="IGST" />
+              </div>
+            </Field>
+            <Field label="Default GST rate">
+              <select className="input" value={billing.defaultGstRate ?? 18} onChange={(e) => setBilling({ ...billing, defaultGstRate: Number(e.target.value) as Billing["defaultGstRate"] })}>
+                {[0, 5, 12, 18, 28].map((r) => <option key={r} value={r}>{r}%</option>)}
+              </select>
+            </Field>
+            <Field label="Invoice terms" hint="footer of the invoice PDF">
+              <input className="input" value={billing.termsText ?? ""} onChange={(e) => setBilling({ ...billing, termsText: e.target.value })} placeholder="Payment due within 15 days." />
+            </Field>
+          </div>
+          <p className="mt-3 rounded-md bg-slate-50 px-3 py-2 text-[11px] leading-relaxed text-slate-500">
+            Tally sync is restricted to private LAN addresses (loopback / RFC1918) on the configured port, so the HRMS server cannot be
+            tricked into calling internal cloud services. After each push, confirm the import result inside Tally — an HTTP 200 alone does
+            not prove the voucher landed. Pushing the same voucher twice creates duplicates; synced invoices are stamped and skipped.
+          </p>
+        </Card>
+      )}
 
       {/* ---- Organization: departments & designations ---- */}
       {isEditor && (
@@ -373,6 +463,33 @@ export default function SettingsPage() {
       {/* Announcement modal */}
       <Modal open={announceOpen} onClose={() => setAnnounceOpen(false)} title="New announcement">
         <div className="space-y-3">
+          {/* AI draft helper — fills the fields below; publishing stays manual */}
+          <div className="rounded-xl border border-brand-100 bg-brand-50/60 p-3">
+            <p className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-brand-700">
+              <Sparkles size={13} /> Draft with Nupur AI
+            </p>
+            <textarea
+              className="input !bg-white text-xs"
+              rows={2}
+              value={aiPoints}
+              onChange={(e) => setAiPoints(e.target.value)}
+              placeholder="Key points, e.g. Office closed 20–22 Oct for Diwali; on-call roster on Slack; enjoy the break!"
+              maxLength={800}
+              aria-label="Key points for AI announcement draft"
+            />
+            <div className="mt-2 flex items-center gap-2">
+              <select className="input !w-32 !py-1.5 text-xs" value={aiTone} onChange={(e) => setAiTone(e.target.value)} aria-label="Announcement tone">
+                <option value="formal">Formal</option>
+                <option value="friendly">Friendly</option>
+                <option value="urgent">Urgent</option>
+                <option value="celebratory">Celebratory</option>
+              </select>
+              <button className="btn-primary !px-3 !py-1.5 text-xs" onClick={generateDraft} disabled={aiBusy || aiPoints.trim().length < 10}>
+                {aiBusy ? "Writing…" : "Generate draft"}
+              </button>
+              <span className="text-[10px] text-slate-400">fills the fields below — you stay in control</span>
+            </div>
+          </div>
           <Field label="Title"><input className="input" value={announceForm.title} onChange={(e) => setAnnounceForm({ ...announceForm, title: e.target.value })} placeholder="Diwali break: 20–22 Oct" /></Field>
           <Field label="Body"><textarea className="input" rows={4} value={announceForm.body} onChange={(e) => setAnnounceForm({ ...announceForm, body: e.target.value })} placeholder="Share details your team should know..." /></Field>
           {modalMsg && <p className="text-xs text-red-600">{modalMsg}</p>}
