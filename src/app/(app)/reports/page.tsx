@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Download } from "lucide-react";
+import { Download, Sparkles } from "lucide-react";
 import { api, downloadCsv } from "@/lib/client";
 import { Card, Spinner, EmptyState } from "@/components/ui";
 import { currentMonth } from "@/lib/utils";
@@ -18,9 +18,12 @@ export default function ReportsPage() {
   const [rows, setRows] = useState<Record<string, unknown>[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [insights, setInsights] = useState<string | null>(null);
+  const [aiBusy, setAiBusy] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
+    setInsights(null); // stale analysis from another month/type is worse than none
     try {
       const data = await api<{ rows: Record<string, unknown>[] }>(`/api/reports?month=${month}&type=${type}`);
       setRows(data.rows);
@@ -35,6 +38,21 @@ export default function ReportsPage() {
     load();
   }, [load]);
 
+  async function generateInsights() {
+    setAiBusy(true);
+    setError(null);
+    try {
+      const data = await api<{ insights: string }>("/api/ai/insights", {
+        method: "POST",
+        body: JSON.stringify({ month, type }),
+      });
+      setInsights(data.insights);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "AI insights failed");
+    }
+    setAiBusy(false);
+  }
+
   const columns = rows.length > 0 ? Object.keys(rows[0]).filter((k) => k !== "byType") : [];
 
   return (
@@ -46,6 +64,9 @@ export default function ReportsPage() {
         </div>
         <div className="flex gap-2">
           <input type="month" value={month} onChange={(e) => setMonth(e.target.value)} className="input w-44" />
+          <button className="btn-primary" onClick={generateInsights} disabled={aiBusy || loading || rows.length === 0}>
+            <Sparkles size={15} /> {aiBusy ? "Analysing…" : "AI Insights"}
+          </button>
           <button className="btn-secondary" onClick={() => downloadCsv(`${type}-${month}.csv`, rows)} disabled={rows.length === 0}>
             <Download size={15} /> Export CSV
           </button>
@@ -67,6 +88,24 @@ export default function ReportsPage() {
       </div>
 
       {error && <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600">{error}</p>}
+
+      {insights && (
+        <Card
+          title="AI insights"
+          subtitle={`Generated from this month's verified report data — review before acting`}
+          action={
+            <button className="btn-secondary !px-3 !py-1.5" onClick={generateInsights} disabled={aiBusy}>
+              <Sparkles size={13} /> Regenerate
+            </button>
+          }
+        >
+          {aiBusy ? (
+            <Spinner />
+          ) : (
+            <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-slate-700">{insights}</pre>
+          )}
+        </Card>
+      )}
 
       <Card>
         {loading ? (
