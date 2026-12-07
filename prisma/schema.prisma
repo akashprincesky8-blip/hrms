@@ -125,6 +125,19 @@ enum AnnouncementAudience {
   LOCATION
 }
 
+enum ClientType {
+  CUSTOMER
+  VENDOR
+}
+
+enum InvoiceStatus {
+  DRAFT
+  ISSUED
+  PARTIALLY_PAID
+  PAID
+  CANCELLED
+}
+
 // ---------- Tenancy & identity ----------
 
 model Company {
@@ -160,6 +173,9 @@ model Company {
   contractors      Contractor[]
   safetyIncidents  SafetyIncident[]
   auditLogs        AuditLog[]
+  clients          Client[]
+  invoices         Invoice[]
+  tallySyncLogs    TallySyncLog[]
 }
 
 model CompanySettings {
@@ -173,6 +189,12 @@ model CompanySettings {
   lateRuleJson Json // LateRules (grace period, late-mark policy, deductions)
   payrollJson  Json // PayrollRules (statutory components, working days, rates)
   weekOffDays  Int  @default(0) // ISO weekday number for the default week-off (0 = Sunday)
+
+  // Billing & Tally configuration (see docs/INTEGRATIONS.md):
+  // { companyGstin, companyStateCode, companyAddress, invoicePrefix,
+  //   tallyEndpoint, tallyVersion, salesLedger, cgstLedger, sgstLedger,
+  //   igstLedger, roundOffLedger, defaultGstRate, termsText }
+  billingJson Json?
 
   updatedAt DateTime @updatedAt
 }
@@ -196,15 +218,15 @@ model User {
 // ---------- Organization ----------
 
 model Department {
-  id                 String       @id @default(cuid())
+  id                 String         @id @default(cuid())
   companyId          String
-  company            Company      @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  company            Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
   name               String
   code               String
   headEmployeeId     String?
   parentDepartmentId String?
-  parentDepartment   Department?  @relation("DeptTree", fields: [parentDepartmentId], references: [id], onDelete: SetNull)
-  subDepartments     Department[] @relation("DeptTree")
+  parentDepartment   Department?    @relation("DeptTree", fields: [parentDepartmentId], references: [id], onDelete: SetNull)
+  subDepartments     Department[]   @relation("DeptTree")
   employees          Employee[]
   announcements      Announcement[]
 
@@ -240,15 +262,15 @@ model Location {
 }
 
 model Employee {
-  id            String         @id @default(cuid())
+  id            String    @id @default(cuid())
   companyId     String
-  company       Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  company       Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
   employeeCode  String
-  user          User?          @relation("UserEmployee", fields: [userId], references: [id], onDelete: SetNull)
-  userId        String?        @unique
+  user          User?     @relation("UserEmployee", fields: [userId], references: [id], onDelete: SetNull)
+  userId        String?   @unique
   firstName     String
   lastName      String
-  email         String         @unique
+  email         String    @unique
   phone         String?
   gender        Gender?
   dateOfBirth   DateTime?
@@ -257,14 +279,14 @@ model Employee {
   address       String?
 
   departmentId  String?
-  department    Department?    @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+  department    Department?  @relation(fields: [departmentId], references: [id], onDelete: SetNull)
   designationId String?
-  designation   Designation?   @relation(fields: [designationId], references: [id], onDelete: SetNull)
+  designation   Designation? @relation(fields: [designationId], references: [id], onDelete: SetNull)
   locationId    String?
-  location      Location?      @relation(fields: [locationId], references: [id], onDelete: SetNull)
+  location      Location?    @relation(fields: [locationId], references: [id], onDelete: SetNull)
   managerId     String?
-  manager       Employee?      @relation("EmpManager", fields: [managerId], references: [id], onDelete: SetNull)
-  reports       Employee[]     @relation("EmpManager")
+  manager       Employee?    @relation("EmpManager", fields: [managerId], references: [id], onDelete: SetNull)
+  reports       Employee[]   @relation("EmpManager")
 
   employmentType EmploymentType @default(PERMANENT)
   status         EmployeeStatus @default(ACTIVE)
@@ -272,7 +294,7 @@ model Employee {
   defaultShift   ShiftType?     @relation(fields: [defaultShiftId], references: [id], onDelete: SetNull)
 
   // Compensation
-  baseSalary Decimal @db.Decimal(12, 2) @default(0) // monthly gross baseline
+  baseSalary Decimal         @default(0) @db.Decimal(12, 2) // monthly gross baseline
   salary     EmployeeSalary?
 
   // Statutory identity (India-first fields, reusable worldwide)
@@ -287,8 +309,8 @@ model Employee {
   attendance        AttendanceRecord[]
   overtimeLogs      OvertimeLog[]
   shiftAssignments  ShiftAssignment[]
-  shiftSwapsAsked   ShiftSwapRequest[] @relation("SwapRequester")
-  shiftSwapsFor     ShiftSwapRequest[] @relation("SwapTarget")
+  shiftSwapsAsked   ShiftSwapRequest[]      @relation("SwapRequester")
+  shiftSwapsFor     ShiftSwapRequest[]      @relation("SwapTarget")
   regularizations   RegularizationRequest[]
   leaveBalances     LeaveBalance[]
   leaveRequests     LeaveRequest[]          @relation("LeaveRequester")
@@ -366,22 +388,22 @@ model ShiftSwapRequest {
 // ---------- Attendance ----------
 
 model AttendanceRecord {
-  id                String           @id @default(cuid())
-  companyId         String
-  company           Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  employeeId        String
-  employee          Employee         @relation(fields: [employeeId], references: [id], onDelete: Cascade)
-  date              DateTime         @db.Date
-  shiftTypeId       String?
-  shiftType         ShiftType?       @relation(fields: [shiftTypeId], references: [id], onDelete: SetNull)
+  id          String     @id @default(cuid())
+  companyId   String
+  company     Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  employeeId  String
+  employee    Employee   @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  date        DateTime   @db.Date
+  shiftTypeId String?
+  shiftType   ShiftType? @relation(fields: [shiftTypeId], references: [id], onDelete: SetNull)
 
-  checkInAt         DateTime?
-  checkOutAt        DateTime?
-  checkInGeoLat     Float?
-  checkInGeoLng     Float?
-  checkOutGeoLat    Float?
-  checkOutGeoLng    Float?
-  source            AttendanceSource @default(PWA)
+  checkInAt      DateTime?
+  checkOutAt     DateTime?
+  checkInGeoLat  Float?
+  checkInGeoLng  Float?
+  checkOutGeoLat Float?
+  checkOutGeoLng Float?
+  source         AttendanceSource @default(PWA)
 
   status            AttendanceStatus @default(ABSENT)
   lateMinutes       Int              @default(0)
@@ -389,13 +411,13 @@ model AttendanceRecord {
   workedMinutes     Int              @default(0)
 
   // Auto-computed overtime (minutes beyond shift as per OT rules)
-  otMinutes         Int              @default(0)
+  otMinutes Int @default(0)
 
-  isRegularized     Boolean          @default(false)
-  notes             String?
+  isRegularized Boolean @default(false)
+  notes         String?
 
-  createdAt         DateTime         @default(now())
-  updatedAt         DateTime         @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   @@unique([employeeId, date])
   @@index([companyId, date])
@@ -433,14 +455,14 @@ model Holiday {
 // ---------- Overtime ----------
 
 model OvertimeLog {
-  id             String         @id @default(cuid())
-  companyId      String
-  company        Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  employeeId     String
-  employee       Employee       @relation(fields: [employeeId], references: [id], onDelete: Cascade)
-  date           DateTime       @db.Date
-  shiftTypeId    String?
-  shiftType      ShiftType?     @relation(fields: [shiftTypeId], references: [id], onDelete: SetNull)
+  id          String     @id @default(cuid())
+  companyId   String
+  company     Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  employeeId  String
+  employee    Employee   @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  date        DateTime   @db.Date
+  shiftTypeId String?
+  shiftType   ShiftType? @relation(fields: [shiftTypeId], references: [id], onDelete: SetNull)
 
   otType         OvertimeType   @default(WEEKDAY)
   plannedMinutes Int?
@@ -463,18 +485,18 @@ model OvertimeLog {
 // ---------- Leave ----------
 
 model LeaveType {
-  id               String        @id @default(cuid())
+  id               String  @id @default(cuid())
   companyId        String
-  company          Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  name             String        // Casual Leave, Earned/Privilege Leave, Sick Leave, Comp-off...
+  company          Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name             String // Casual Leave, Earned/Privilege Leave, Sick Leave, Comp-off...
   code             String
-  annualQuota      Decimal       @default(12) @db.Decimal(5, 1)
-  accrualPerMonth  Decimal       @default(0) @db.Decimal(5, 1)
-  isCarryForward   Boolean       @default(false)
-  maxCarryForward  Decimal       @default(0) @db.Decimal(5, 1)
-  isEncashable     Boolean       @default(false)
-  requiresDocument Boolean       @default(false)
-  isPaid           Boolean       @default(true)
+  annualQuota      Decimal @default(12) @db.Decimal(5, 1)
+  accrualPerMonth  Decimal @default(0) @db.Decimal(5, 1)
+  isCarryForward   Boolean @default(false)
+  maxCarryForward  Decimal @default(0) @db.Decimal(5, 1)
+  isEncashable     Boolean @default(false)
+  requiresDocument Boolean @default(false)
+  isPaid           Boolean @default(true)
 
   balances LeaveBalance[]
   requests LeaveRequest[]
@@ -522,14 +544,14 @@ model LeaveRequest {
 // ---------- Payroll ----------
 
 model SalaryStructure {
-  id             String   @id @default(cuid())
+  id             String  @id @default(cuid())
   companyId      String
-  company        Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  company        Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
   name           String
-  currency       String   @default("INR")
+  currency       String  @default("INR")
   // [{ code, name, calcType: FIXED | PERCENT_OF_BASIC, value, type: EARNING | DEDUCTION }]
   componentsJson Json
-  isDefault      Boolean  @default(false)
+  isDefault      Boolean @default(false)
 
   employees EmployeeSalary[]
 
@@ -563,20 +585,20 @@ model PayrollRun {
 }
 
 model Payslip {
-  id              String     @id @default(cuid())
-  payrollRunId    String
-  payrollRun      PayrollRun @relation(fields: [payrollRunId], references: [id], onDelete: Cascade)
-  employeeId      String
-  employee        Employee   @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  id           String     @id @default(cuid())
+  payrollRunId String
+  payrollRun   PayrollRun @relation(fields: [payrollRunId], references: [id], onDelete: Cascade)
+  employeeId   String
+  employee     Employee   @relation(fields: [employeeId], references: [id], onDelete: Cascade)
 
-  workedDays      Decimal    @db.Decimal(5, 2)
-  paidDays        Decimal    @db.Decimal(5, 2)
-  lopDays         Decimal    @db.Decimal(5, 2)
-  grossEarnings   Decimal    @db.Decimal(12, 2)
-  otPay           Decimal    @default(0) @db.Decimal(12, 2)
-  lateDeduction   Decimal    @default(0) @db.Decimal(12, 2)
-  totalDeductions Decimal    @db.Decimal(12, 2)
-  netPay          Decimal    @db.Decimal(12, 2)
+  workedDays      Decimal @db.Decimal(5, 2)
+  paidDays        Decimal @db.Decimal(5, 2)
+  lopDays         Decimal @db.Decimal(5, 2)
+  grossEarnings   Decimal @db.Decimal(12, 2)
+  otPay           Decimal @default(0) @db.Decimal(12, 2)
+  lateDeduction   Decimal @default(0) @db.Decimal(12, 2)
+  totalDeductions Decimal @db.Decimal(12, 2)
+  netPay          Decimal @db.Decimal(12, 2)
   componentsJson  Json
 
   overtimeLogs OvertimeLog[]
@@ -587,15 +609,15 @@ model Payslip {
 // ---------- Recruitment (module: roadmap phase 2) ----------
 
 model JobOpening {
-  id           String           @id @default(cuid())
+  id           String   @id @default(cuid())
   companyId    String
-  company      Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  company      Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
   title        String
   description  String?
   departmentId String?
-  openings     Int              @default(1)
-  isOpen       Boolean          @default(true)
-  postedAt     DateTime         @default(now())
+  openings     Int      @default(1)
+  isOpen       Boolean  @default(true)
+  postedAt     DateTime @default(now())
 
   applications JobApplication[]
 }
@@ -629,29 +651,29 @@ model Goal {
 }
 
 model Appraisal {
-  id            String    @id @default(cuid())
+  id            String   @id @default(cuid())
   employeeId    String
   cycleName     String
-  periodFrom    DateTime  @db.Date
-  periodTo      DateTime  @db.Date
-  selfRating    Decimal?  @db.Decimal(4, 2)
-  managerRating Decimal?  @db.Decimal(4, 2)
-  finalRating   Decimal?  @db.Decimal(4, 2)
+  periodFrom    DateTime @db.Date
+  periodTo      DateTime @db.Date
+  selfRating    Decimal? @db.Decimal(4, 2)
+  managerRating Decimal? @db.Decimal(4, 2)
+  finalRating   Decimal? @db.Decimal(4, 2)
   strengths     String?
   improvements  String?
-  status        String    @default("DRAFT")
-  createdAt     DateTime  @default(now())
+  status        String   @default("DRAFT")
+  createdAt     DateTime @default(now())
 }
 
 // ---------- Skills & training (module: roadmap phase 2) ----------
 
 model Skill {
-  id          String          @id @default(cuid())
+  id          String  @id @default(cuid())
   companyId   String
-  company     Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  company     Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
   name        String
-  category    String          @default("GENERAL") // MACHINE_OPS | SAFETY | QUALITY | IT | SOFT | GENERAL
-  targetLevel Int             @default(3) // 1-5 for skill-matrix gap analysis
+  category    String  @default("GENERAL") // MACHINE_OPS | SAFETY | QUALITY | IT | SOFT | GENERAL
+  targetLevel Int     @default(3) // 1-5 for skill-matrix gap analysis
 
   employeeSkills EmployeeSkill[]
 
@@ -673,15 +695,15 @@ model EmployeeSkill {
 }
 
 model TrainingProgram {
-  id          String               @id @default(cuid())
+  id          String   @id @default(cuid())
   companyId   String
-  company     Company              @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  company     Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
   title       String
-  category    String               @default("GENERAL")
+  category    String   @default("GENERAL")
   description String?
-  durationHrs Int                  @default(1)
-  isMandatory Boolean              @default(false) // e.g. safety induction for the plant
-  createdAt   DateTime             @default(now())
+  durationHrs Int      @default(1)
+  isMandatory Boolean  @default(false) // e.g. safety induction for the plant
+  createdAt   DateTime @default(now())
 
   assignments TrainingAssignment[]
 }
@@ -841,4 +863,105 @@ model AuditLog {
   entityId  String?
   metaJson  Json?
   createdAt DateTime @default(now())
+}
+
+// ---------- Billing, invoicing & Tally ERP integration ----------
+// Clients are the parties billed on invoices; they map 1:1 to Tally
+// ledger masters (Sundry Debtors for CUSTOMER, Sundry Creditors for VENDOR).
+
+model Client {
+  id            String     @id @default(cuid())
+  companyId     String
+  company       Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  code          String // ledger name in Tally (unique, no spaces recommended)
+  name          String
+  type          ClientType @default(CUSTOMER)
+  gstin         String?
+  pan           String?
+  addressLine1  String?
+  addressLine2  String?
+  city          String?
+  state         String?
+  pincode       String?
+  country       String     @default("India")
+  contactPerson String?
+  phone         String?
+  email         String?
+  isActive      Boolean    @default(true)
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+
+  invoices Invoice[]
+
+  @@unique([companyId, code])
+  @@index([companyId, type])
+}
+
+// Sales invoice with GST break-up. Totals are computed server-side in
+// lib/billing.ts; lines carry the pre-discount amounts and the header holds
+// the discount, tax split and round-off so Tally vouchers always balance.
+model Invoice {
+  id        String        @id @default(cuid())
+  companyId String
+  company   Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  clientId  String
+  client    Client        @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  number    String // e.g. INV-2026-0001 (unique per company)
+  date      DateTime      @db.Date
+  dueDate   DateTime?     @db.Date
+  status    InvoiceStatus @default(DRAFT)
+
+  subtotal   Decimal @db.Decimal(12, 2)
+  discount   Decimal @default(0) @db.Decimal(12, 2)
+  cgst       Decimal @default(0) @db.Decimal(12, 2)
+  sgst       Decimal @default(0) @db.Decimal(12, 2)
+  igst       Decimal @default(0) @db.Decimal(12, 2)
+  roundOff   Decimal @default(0) @db.Decimal(12, 2)
+  total      Decimal @db.Decimal(12, 2)
+  amountPaid Decimal @default(0) @db.Decimal(12, 2)
+
+  notes            String?
+  termsText        String?
+  createdById      String?
+  tallySyncedAt    DateTime?
+  tallySyncVersion String?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  lines InvoiceLine[]
+
+  @@unique([companyId, number])
+  @@index([companyId, status])
+  @@index([companyId, date])
+}
+
+model InvoiceLine {
+  id          String  @id @default(cuid())
+  invoiceId   String
+  invoice     Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  description String
+  hsnCode     String? // SAC/HSN code, e.g. 998514 for manpower supply
+  qty         Decimal @default(1) @db.Decimal(10, 3)
+  rate        Decimal @db.Decimal(12, 2)
+  gstRate     Decimal @default(18) @db.Decimal(5, 2)
+  amount      Decimal @db.Decimal(12, 2)
+
+  @@index([invoiceId])
+}
+
+// One row per push/export so the operator can audit what reached Tally.
+model TallySyncLog {
+  id            String   @id @default(cuid())
+  companyId     String
+  company       Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  endpoint      String
+  version       String   @default("prime2.1")
+  kind          String // SYNC | EXPORT_MASTERS | EXPORT_VOUCHERS | STATUS
+  status        String // SUCCESS | ERROR
+  voucherCount  Int      @default(0)
+  message       String?
+  initiatedById String?
+  createdAt     DateTime @default(now())
+
+  @@index([companyId, createdAt])
 }
