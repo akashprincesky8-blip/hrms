@@ -4,7 +4,7 @@
 
 **A modern, installable (PWA) HR platform built for every industry — office, retail, services and the factory floor.**
 
-Geo-fenced attendance · Manufacturing-grade overtime engine · Late-arrival policy engine · Shifts & roster · Leave · Payroll · Reports
+Geo-fenced attendance · Manufacturing-grade overtime engine · Late-arrival policy engine · Shifts & roster · Leave · Payroll · Reports · **Nupur AI (GLM-powered)**
 
 [![CI](https://github.com/akashprincesky8-blip/hrms/actions/workflows/ci.yml/badge.svg)](./.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
@@ -35,11 +35,34 @@ Most HR software is built for offices first and factories later. **NupurHRMS sta
 | **Shifts & roster** | Shift types (incl. overnight), roster assignments with history, shift-aware attendance computation, shift swap data model |
 | **Leave** | Leave types (CL/EL/SL/Comp-off…), yearly balances with carry-forward, apply → approve flow, attendance auto-marked ON_LEAVE |
 | **Payroll** | Monthly payroll run: salary structure components, OT pay at the applied multiplier, late-arrival deductions, LOP, India statutory deductions (PF, ESI, PT, TDS estimate) or global mode, payslip viewer |
+| **Invoices & Tally** | GST sales invoicing with server-computed totals (proportional discount allocation, CGST+SGST vs IGST by GSTIN state, rupee round-off), GST tax-invoice PDF with amount in words, client ledger masters, Tally Prime 2.0/2.1 + ERP 9 XML exports and direct push to the Tally XML/HTTP server with SSRF-safe connection handling (see [docs/INTEGRATIONS.md](./docs/INTEGRATIONS.md)) |
 | **Employees** | Full master data: org (departments, designations, locations), statutory IDs (PAN/UAN/PF/ESI), bank details, employment types, login accounts, profile viewer, status management with soft-exit (history preserved), CSV export |
 | **Reports** | Attendance summary, late-arrival analysis, overtime analysis — per employee, per month, CSV export |
 | **Dashboard** | Today's present / late / leave / absent counts, 14-day attendance trend, OT hours, pending approvals with one-click review, announcements, next holiday |
 | **Admin console** | Settings for company profile, week-off, OT engine, late engine; manage departments, designations, holiday calendar and dashboard announcements; payslip print / save-as-PDF; payroll & employee CSV export |
 | **Platform** | Role-based access (Admin / HR / Manager / Employee), JWT sessions in httpOnly cookies, login rate limiting (10 attempts / 5 min), route-level error boundary + 404, audit-log data model, multi-company data model, Docker + CI |
+| **Nupur AI** | GLM-powered assistant grounded in your live HRMS data — in-app HR chat, announcement drafting, report insights (see below) |
+
+## Nupur AI — your HR brain 🤖
+
+NupurHRMS ships an AI layer powered by **GLM** (via the `z-ai-web-dev-sdk`, backend-only). The design principle: **the model never guesses — it answers from data the server pulls out of your own database**, scoped to the caller's role.
+
+| Feature | Who | Where | What it does |
+| --- | --- | --- | --- |
+| **Nupur AI assistant** | Everyone | Floating chat on every page | Ask questions in English, Hindi or Hinglish. Employees get answers from their own attendance, leave balances and worked hours; Admin / HR / Managers also get company-wide headcount, today's attendance, pending approvals, OT hours, departments and announcements. Unrelated questions are politely redirected. |
+| **Announcement writer** | Admin / HR | Settings → Announcements → New | Type rough key points, pick a tone (formal / friendly / urgent / celebratory), and Nupur AI drafts a polished title + body into the form. **Publishing stays manual** — a human always signs off what goes to every dashboard. |
+| **Report insights** | Admin / HR / Manager | Reports page | One click turns the monthly attendance / late / overtime table into a narrative: summary with real numbers, notable trends, three specific recommendations and next-month watch-outs. Rows are recomputed server-side with the same rule engine the table uses, so the AI only sees verified figures. |
+
+**Guardrails built in**
+
+- Role-scoped data snapshots — an employee's chat can never see another employee's data.
+- Per-user rate limits (assistant 10/min, announcements 5/min, insights 6/min) with `429` + `Retry-After`.
+- 45–60s hard timeouts, structured-JSON validation for drafts, graceful 503 messages when the AI service is unavailable.
+- Zod-validated payloads on every endpoint; answers are capped (~120 words) and instructed to never invent numbers.
+
+**Enabling the AI features**
+
+The AI layer is optional — everything else works without it. To enable it, provide GLM API credentials to the server (the SDK picks them up from its config — see `z-ai-web-dev-sdk` docs for `ZAI.create()` configuration). If no credentials are configured, the AI buttons show a friendly "temporarily unavailable" message instead of breaking the app.
 
 ## Quick start
 
@@ -123,8 +146,11 @@ The engines are pure functions ([`src/lib/rules.ts`](./src/lib/rules.ts)) covere
 - **Prisma 6** + **PostgreSQL** — 35+ models covering the full HRMS vision
 - **Tailwind CSS** + lucide-react — clean, responsive UI
 - **jose** (JWT sessions) + **bcryptjs** + **Zod** — secure auth & validation
+- **GLM** via `z-ai-web-dev-sdk` (server-side only) — the Nupur AI assistant, announcement writer and report insights
 - **PWA** — web manifest, service worker (offline shell, smart caching), install prompts
-- **Vitest** — unit tests for the rule engines; **GitHub Actions** CI
+- **Vitest** — 62 unit tests for the rule engines, billing math, Tally XML builders and SSRF guards (`npm test`)
+- **Playwright** — 34 E2E tests: auth flows, every page, the invoice → Tally workflow, API authz and RBAC (`npm run test:e2e`, zero-setup via the demo webServer)
+- **GitHub Actions** CI
 
 ## Project structure
 
@@ -134,8 +160,10 @@ The engines are pure functions ([`src/lib/rules.ts`](./src/lib/rules.ts)) covere
 ├── scripts/demo.mjs          # zero-setup demo (embedded PostgreSQL)
 ├── src/lib/rules.ts          # Overtime / LateArrival / Payroll engines
 ├── src/lib/attendance.ts     # shift resolution, punch computation, geo-fence
+├── src/lib/ai.ts             # Nupur AI helper: shared GLM client, timeouts, prompt builders
+├── src/lib/reports.ts        # shared monthly report aggregation (Reports page + AI insights)
 ├── src/app/api/**            # REST route handlers (auth, employees, attendance,
-│                             #   overtime, shifts, leave, payroll, reports…)
+│                             #   overtime, shifts, leave, payroll, reports, ai/**…)
 ├── src/app/(app)/**          # dashboard + module pages (role-aware shell)
 ├── src/components/**         # UI kit, app shell, PWA registration
 ├── public/                   # PWA manifest, service worker, icons
@@ -145,7 +173,7 @@ The engines are pure functions ([`src/lib/rules.ts`](./src/lib/rules.ts)) covere
 
 ## Module matrix
 
-- ✅ **Implemented (MVP)** — Auth & RBAC, Employees, Attendance (late + geo), Overtime engine, Shifts & roster, Leave, Payroll, Reports, Dashboard, Settings & rule engines, PWA
+- ✅ **Implemented (MVP)** — Auth & RBAC, Employees, Attendance (late + geo), Overtime engine, Shifts & roster, Leave, Payroll, **Invoices & Tally ERP integration**, Reports, Dashboard, Settings & rule engines, PWA
 - 🔜 **On the roadmap** (data model already in `schema.prisma`) — Recruitment, Performance (goals/KRA/appraisals), Skills matrix & training, Expense claims, Asset management, Contractor labour compliance, Safety (incidents/PPE), Announcements & notifications, Documents with expiry alerts, Multi-company UI, Hindi localization, biometric device sync, WhatsApp notifications, offline punch queue
 
 Full details: [docs/MODULES.md](./docs/MODULES.md) · Phased plan: [docs/ROADMAP.md](./docs/ROADMAP.md)
@@ -159,6 +187,7 @@ Full details: [docs/MODULES.md](./docs/MODULES.md) · Phased plan: [docs/ROADMAP
 | [docs/ROADMAP.md](./docs/ROADMAP.md) | Phased delivery plan with acceptance criteria |
 | [docs/API.md](./docs/API.md) | REST endpoint reference |
 | [docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md) | Demo, Docker, Vercel, self-host, production checklist |
+| [docs/INTEGRATIONS.md](./docs/INTEGRATIONS.md) | Tally ERP connection, GST invoicing workflow, XML formats, safety model |
 | [CONTRIBUTING.md](./CONTRIBUTING.md) | Dev setup and conventions |
 
 ## License
