@@ -2,16 +2,18 @@ import { z } from "zod";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
 import { getCompanySettings } from "@/lib/attendance";
-import { monthStart, monthEnd, currentMonth } from "@/lib/utils";
+import { monthStart, monthEnd, currentMonth, parseDateOnly } from "@/lib/utils";
+import { dateOnlySchema, validMonth } from "@/lib/validation";
 
 /** GET: my OT logs + policy + (for approvers) the pending queue. */
 export const GET = handle(async (req: Request) => {
   const session = await requireAuth();
   const url = new URL(req.url);
-  const month = url.searchParams.get("month") || currentMonth();
+  const settings = await getCompanySettings(session.companyId);
+  const month = url.searchParams.get("month") || currentMonth(new Date(), settings.timezone);
+  if (!validMonth(month)) return jsonError("month must be a valid YYYY-MM value");
   const isApprover = ["ADMIN", "HR", "MANAGER"].includes(session.role);
 
-  const settings = await getCompanySettings(session.companyId);
   const employeeScope = isApprover
     ? { companyId: session.companyId }
     : { employeeId: session.employeeId ?? "" };
@@ -54,7 +56,7 @@ export const GET = handle(async (req: Request) => {
 });
 
 const createSchema = z.object({
-  date: z.string(),
+  date: dateOnlySchema,
   plannedMinutes: z.number().int().min(15).max(12 * 60),
   reason: z.string().min(3),
 });
@@ -67,7 +69,7 @@ export const POST = handle(async (req: Request) => {
   if (!parsed.success) return jsonError("Invalid overtime request");
 
   const d = parsed.data;
-  const date = new Date(`${d.date}T00:00:00`);
+  const date = parseDateOnly(d.date)!;
 
   const existing = await db.overtimeLog.findUnique({
     where: { employeeId_date: { employeeId: session.employeeId, date } },

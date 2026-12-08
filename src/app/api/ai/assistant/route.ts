@@ -1,14 +1,16 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
-import { rateLimit, clientIp } from "@/lib/ratelimit";
+import { clientIp } from "@/lib/ratelimit";
+import { sharedRateLimit } from "@/lib/ratelimit-server";
 import {
   aiComplete,
   assistantSystemPrompt,
   trimHistory,
   type AiChatMessage,
 } from "@/lib/ai";
-import { todayISO } from "@/lib/utils";
+import { dateOnlyInTimeZone, monthStart, todayISO } from "@/lib/utils";
+import { getCompanySettings } from "@/lib/attendance";
 
 /**
  * POST /api/ai/assistant — Nupur AI chat, grounded in role-scoped company data.
@@ -33,24 +35,28 @@ async function buildFacts(
   role: string,
   companyId: string,
   employeeId: string | undefined,
-  companyName: string
+  companyName: string,
+  timezone: string,
+  weekOffDay: number
 ): Promise<string[]> {
   const now = new Date();
-  const dateOnly = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const monthStartDate = new Date(now.getFullYear(), now.getMonth(), 1);
+  const dateOnly = dateOnlyInTimeZone(now, timezone);
+  const monthStartDate = monthStart(dateOnly.toISOString().slice(0, 7));
   const facts: string[] = [`Company name: ${companyName}`];
 
   if (isApprover(role)) {
-    const [headcount, todayRecords] = await Promise.all([
-      db.employee.count({ where: { companyId, status: "ACTIVE" } }),
-      db.attendanceRecord.findMany({ where: { companyId, date: dateOnly }, select: { status: true } }),
+    const [headcount, todayRecords, holidayCount] = await Promise.all([
+      db.employee.count({ where: { companyId, status: { in: ["ACTIVE", "ON_LEAVE"] } } }),
+      db.attendanceRecord.findMany({ where: { companyId, date: dateOnly }, select: { employeeId: true, status: true } }),
+      db.holiday.count({ where: { companyId, date: dateOnly } }),
     ]);
     const count = (s: string) => todayRecords.filter((r) => r.status === s).length;
     const present = todayRecords.filter((r) => ["PRESENT", "LATE", "HALF_DAY"].includes(r.status)).length;
 
     facts.push(`Active employees: ${headcount}`);
+    const missing = holidayCount || dateOnly.getUTCDay() === weekOffDay ? 0 : Math.max(0, headcount - new Set(todayRecords.map((record) => record.employeeId)).size);
     facts.push(
-      `Today's attendance: ${present} present, ${count("LATE")} late, ${count("ON_LEAVE")} on leave, ${count("ABSENT")} absent`
+      `Today's attendance: ${present} present, ${count("LATE")} late, ${count("ON_LEAVE")} on leave, ${count("ABSENT") + missing} absent or not punched in`
     );
 
     const otMonth = await db.overtimeLog.aggregate({
@@ -63,7 +69,7 @@ async function buildFacts(
     const pendingRegularizations = await db.regularizationRequest.count({
       where: { employee: { companyId }, status: "PENDING" },
     });
-    const pendingOt = await db.overtimeLog.count({ where: { companyId, status: { in: ["PENDING"] as never } } });
+    const pendingOt = await db.overtimeLog.count({ where: { companyId, status: { in: ["PENDING", "AUTO_DRAFT"] as never } } });
     facts.push(`Pending approvals: ${pendingLeaves} leave, ${pendingRegularizations} regularization, ${pendingOt} overtime requests`);
 
     const departments = await db.department.findMany({
@@ -103,7 +109,7 @@ async function buildFacts(
     facts.push(`My pending leave requests: ${myPending}`);
 
     if (employeeId) {
-      const year = now.getFullYear();
+      const year = dateOnly.getUTCFullYear();
       const balances = await db.leaveBalance.findMany({
         where: { employeeId, year },
         include: { leaveType: { select: { name: true } } },
@@ -133,7 +139,7 @@ async function buildFacts(
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth();
 
-  const limit = rateLimit(`ai-assist:${session.sub}:${clientIp(req)}`, 10, 60_000);
+  const limit = await sharedRateLimit(`ai-assist:${session.sub}:${clientIp(req)}`, 10, 60_000);
   if (!limit.allowed) {
     return Response.json(
       { error: `Too many AI requests — try again in ${limit.retryAfterSeconds}s` },
@@ -147,14 +153,17 @@ export const POST = handle(async (req: Request) => {
   const last = history[history.length - 1];
   if (!last || last.role !== "user") return jsonError("The last message must be from you");
 
-  const company = await db.company.findUnique({ where: { id: session.companyId }, select: { name: true } });
-  const facts = await buildFacts(session.role, session.companyId, session.employeeId, company?.name ?? "your company");
+  const [company, settings] = await Promise.all([
+    db.company.findUnique({ where: { id: session.companyId }, select: { name: true } }),
+    getCompanySettings(session.companyId),
+  ]);
+  const facts = await buildFacts(session.role, session.companyId, session.employeeId, company?.name ?? "your company", settings.timezone, settings.weekOffDay);
 
   const reply = await aiComplete({
     system: assistantSystemPrompt({
       role: session.role,
       companyName: company?.name ?? "your company",
-      today: todayISO(),
+      today: todayISO(new Date(), settings.timezone),
       facts,
     }),
     messages: history,

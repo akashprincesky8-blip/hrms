@@ -1,11 +1,16 @@
 import { db } from "@/lib/db";
 import { handle, requireAuth } from "@/lib/api";
-import { monthStart, monthEnd, currentMonth } from "@/lib/utils";
+import { currentMonth } from "@/lib/utils";
+import { validMonth } from "@/lib/validation";
+import { getCompanySettings } from "@/lib/attendance";
+import { jsonError } from "@/lib/api";
 
 export const GET = handle(async (req: Request) => {
   const session = await requireAuth();
   const url = new URL(req.url);
-  const month = url.searchParams.get("month") || currentMonth();
+  const settings = await getCompanySettings(session.companyId);
+  const month = url.searchParams.get("month") || currentMonth(new Date(), settings.timezone);
+  if (!validMonth(month)) return jsonError("month must be a valid YYYY-MM value");
   const isApprover = ["ADMIN", "HR", "MANAGER"].includes(session.role);
 
   const runs = await db.payrollRun.findMany({

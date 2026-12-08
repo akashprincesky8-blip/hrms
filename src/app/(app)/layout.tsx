@@ -1,9 +1,9 @@
 import { redirect } from "next/navigation";
-import { getSession } from "@/lib/auth";
+import { getFreshSession } from "@/lib/auth";
 import { AppShell } from "@/components/shell";
 
 export default async function AppLayout({ children }: { children: React.ReactNode }) {
-  const session = await getSession();
+  const session = await getFreshSession();
   if (!session) redirect("/login");
 
   return (

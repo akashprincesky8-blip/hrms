@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Timer, Plus, Check, X, ShieldAlert } from "lucide-react";
+import { Timer, Plus, Check, X } from "lucide-react";
 import { api, post, patch } from "@/lib/client";
 import { Card, Badge, Spinner, Modal, Field, EmptyState, statusTone } from "@/components/ui";
 import { fmtDate, fmtMinutes, currentMonth, todayISO } from "@/lib/utils";

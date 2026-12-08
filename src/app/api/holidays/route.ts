@@ -1,19 +1,23 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
+import { dateOnlySchema } from "@/lib/validation";
+import { currentMonth, parseDateOnly } from "@/lib/utils";
+import { getCompanySettings } from "@/lib/attendance";
 
 /** Company holiday calendar — feeds the OT/late engines and the dashboard. */
 
 export const GET = handle(async (req: Request) => {
   const session = await requireAuth();
   const yearParam = new URL(req.url).searchParams.get("year");
-  const year = yearParam ? Number(yearParam) : new Date().getFullYear();
+  const settings = await getCompanySettings(session.companyId);
+  const year = yearParam ? Number(yearParam) : Number(currentMonth(new Date(), settings.timezone).slice(0, 4));
   if (Number.isNaN(year) || year < 2000 || year > 2100) return jsonError("Invalid year");
 
   const holidays = await db.holiday.findMany({
     where: {
       companyId: session.companyId,
-      date: { gte: new Date(year, 0, 1), lte: new Date(year, 11, 31, 23, 59, 59) },
+      date: { gte: new Date(Date.UTC(year, 0, 1)), lte: new Date(Date.UTC(year, 11, 31, 23, 59, 59)) },
     },
     orderBy: { date: "asc" },
   });
@@ -22,9 +26,7 @@ export const GET = handle(async (req: Request) => {
 
 const createSchema = z.object({
   name: z.string().min(1).max(120),
-  date: z
-    .string()
-    .refine((s) => !Number.isNaN(new Date(s).getTime()), { message: "Invalid date" }),
+  date: dateOnlySchema,
   region: z.string().max(80).optional(),
   isPaid: z.boolean().default(true),
 });
@@ -35,8 +37,7 @@ export const POST = handle(async (req: Request) => {
   if (!parsed.success) return jsonError(parsed.error.issues[0]?.message || "Invalid holiday");
 
   const d = parsed.data;
-  const date = new Date(d.date);
-  date.setHours(12, 0, 0, 0); // noon avoids timezone edge flips for @db.Date
+  const date = parseDateOnly(d.date)!;
 
   const existing = await db.holiday.findUnique({
     where: { companyId_date: { companyId: session.companyId, date } },

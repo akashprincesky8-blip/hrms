@@ -1,91 +1,74 @@
 import { db } from "@/lib/db";
 import { handle, requireAuth } from "@/lib/api";
-import { isHoliday } from "@/lib/attendance";
+import { getCompanySettings, isHoliday } from "@/lib/attendance";
+import { addCalendarDays, dateOnlyInTimeZone, monthStart } from "@/lib/utils";
 
 export const GET = handle(async () => {
   const session = await requireAuth();
-  const now = new Date();
-  const dateOnly = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+  const settings = await getCompanySettings(session.companyId);
+  const dateOnly = dateOnlyInTimeZone(new Date(), settings.timezone);
+  const month = monthStart(dateOnly.toISOString().slice(0, 7));
   const isApprover = ["ADMIN", "HR", "MANAGER"].includes(session.role);
+  const holidayToday = await isHoliday(session.companyId, dateOnly);
+  const weekOffToday = dateOnly.getUTCDay() === settings.weekOffDay;
 
-  // Today's snapshot (company-wide for approvers, personal for employees)
-  const todayWhere = isApprover
-    ? { companyId: session.companyId, date: dateOnly }
-    : { employeeId: session.employeeId ?? "", date: dateOnly };
-  const todayRecords = await db.attendanceRecord.findMany({ where: todayWhere, select: { status: true } });
+  const [todayRecords, eligibleCount] = await Promise.all([
+    db.attendanceRecord.findMany({
+      where: isApprover ? { companyId: session.companyId, date: dateOnly } : { employeeId: session.employeeId ?? "", date: dateOnly },
+      select: { employeeId: true, status: true },
+    }),
+    isApprover ? db.employee.count({
+      where: {
+        companyId: session.companyId, status: { in: ["ACTIVE", "ON_LEAVE"] }, dateOfJoining: { lte: dateOnly },
+        OR: [{ dateOfLeaving: null }, { dateOfLeaving: { gte: dateOnly } }],
+      },
+    }) : Promise.resolve(session.employeeId ? 1 : 0),
+  ]);
+  const presentToday = todayRecords.filter((record) => ["PRESENT", "LATE", "HALF_DAY"].includes(record.status)).length;
+  const lateToday = todayRecords.filter((record) => record.status === "LATE").length;
+  const onLeaveToday = todayRecords.filter((record) => record.status === "ON_LEAVE").length;
+  const explicitAbsent = todayRecords.filter((record) => record.status === "ABSENT").length;
+  const recordedEmployees = new Set(todayRecords.map((record) => record.employeeId)).size;
+  const absentToday = holidayToday || weekOffToday ? explicitAbsent : explicitAbsent + Math.max(0, eligibleCount - recordedEmployees);
 
-  const presentToday = todayRecords.filter((r) => ["PRESENT", "LATE", "HALF_DAY"].includes(r.status)).length;
-  const lateToday = todayRecords.filter((r) => r.status === "LATE").length;
-  const onLeaveToday = todayRecords.filter((r) => r.status === "ON_LEAVE").length;
-  const absentToday = todayRecords.filter((r) => r.status === "ABSENT").length;
-
-  // OT hours this month
   const otMonth = await db.overtimeLog.aggregate({
-    where: {
-      companyId: session.companyId,
-      date: { gte: monthStart },
-      status: { in: ["AUTO_DRAFT", "APPROVED", "PAID"] as never },
-    },
+    where: { companyId: session.companyId, date: { gte: month }, status: { in: ["AUTO_DRAFT", "APPROVED", "PAID"] as never } },
     _sum: { actualMinutes: true },
   });
 
-  // 14-day trend: present % and late count
-  const trendStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 13);
-  const trendRecords = await db.attendanceRecord.findMany({
+  const trendStart = addCalendarDays(dateOnly, -13);
+  const trendGroups = await db.attendanceRecord.groupBy({
+    by: ["date", "status"],
     where: { companyId: session.companyId, date: { gte: trendStart, lte: dateOnly } },
-    select: { date: true, status: true },
+    _count: { _all: true },
   });
   const trend: { date: string; presentPct: number; late: number }[] = [];
   for (let i = 0; i < 14; i++) {
-    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 13 + i);
-    const dayRecords = trendRecords.filter((r) => r.date.toDateString() === d.toDateString());
-    const total = dayRecords.length;
-    const present = dayRecords.filter((r) => ["PRESENT", "LATE", "HALF_DAY"].includes(r.status)).length;
-    trend.push({
-      date: `${d.getDate()}/${d.getMonth() + 1}`,
-      presentPct: total > 0 ? Math.round((present / total) * 100) : 0,
-      late: dayRecords.filter((r) => r.status === "LATE").length,
-    });
+    const day = addCalendarDays(trendStart, i);
+    const groups = trendGroups.filter((group) => group.date.getTime() === day.getTime());
+    const total = groups.reduce((sum, group) => sum + group._count._all, 0);
+    const present = groups.filter((group) => ["PRESENT", "LATE", "HALF_DAY"].includes(group.status))
+      .reduce((sum, group) => sum + group._count._all, 0);
+    const late = groups.find((group) => group.status === "LATE")?._count._all ?? 0;
+    trend.push({ date: `${day.getUTCDate()}/${day.getUTCMonth() + 1}`, presentPct: total ? Math.round(present / total * 100) : 0, late });
   }
 
-  // My today record
-  const myToday = session.employeeId
-    ? await db.attendanceRecord.findUnique({
-        where: { employeeId_date: { employeeId: session.employeeId, date: dateOnly } },
-        include: { shiftType: true },
-      })
-    : null;
-
-  // Pending approvals for this user's role
-  const pendingApprovals = isApprover
-    ? (await db.regularizationRequest.count({ where: { employee: { companyId: session.companyId }, status: "PENDING" } })) +
-      (await db.leaveRequest.count({ where: { employee: { companyId: session.companyId }, status: "PENDING" } })) +
-      (await db.overtimeLog.count({ where: { companyId: session.companyId, status: { in: ["PENDING"] as never } } }))
-    : 0;
-
-  const announcements = await db.announcement.findMany({
-    where: { companyId: session.companyId },
-    orderBy: { publishedAt: "desc" },
-    take: 3,
-  });
-
-  const upcomingHoliday = await db.holiday.findFirst({
-    where: { companyId: session.companyId, date: { gte: dateOnly } },
-    orderBy: { date: "asc" },
-  });
-
-  const isHolidayToday = await isHoliday(session.companyId, dateOnly);
+  const [myToday, pendingRegularizations, pendingLeaves, pendingOt, announcements, upcomingHoliday, notifications] = await Promise.all([
+    session.employeeId ? db.attendanceRecord.findUnique({
+      where: { employeeId_date: { employeeId: session.employeeId, date: dateOnly } }, include: { shiftType: true },
+    }) : Promise.resolve(null),
+    isApprover ? db.regularizationRequest.count({ where: { employee: { companyId: session.companyId }, status: "PENDING" } }) : Promise.resolve(0),
+    isApprover ? db.leaveRequest.count({ where: { employee: { companyId: session.companyId }, status: "PENDING" } }) : Promise.resolve(0),
+    isApprover ? db.overtimeLog.count({ where: { companyId: session.companyId, status: { in: ["PENDING", "AUTO_DRAFT"] as never } } }) : Promise.resolve(0),
+    db.announcement.findMany({ where: { companyId: session.companyId }, orderBy: { publishedAt: "desc" }, take: 3 }),
+    db.holiday.findFirst({ where: { companyId: session.companyId, date: { gte: dateOnly } }, orderBy: { date: "asc" } }),
+    db.notification.findMany({ where: { userId: session.sub, isRead: false }, orderBy: { createdAt: "desc" }, take: 5 }),
+  ]);
 
   return Response.json({
-    today: { presentToday, lateToday, onLeaveToday, absentToday, isHolidayToday },
+    today: { presentToday, lateToday, onLeaveToday, absentToday, isHolidayToday: holidayToday },
     otMonthHours: Math.round(((otMonth._sum.actualMinutes ?? 0) / 60) * 10) / 10,
-    trend,
-    myToday,
-    pendingApprovals,
-    announcements,
-    upcomingHoliday,
-    role: session.role,
-    name: session.name,
+    trend, myToday, pendingApprovals: pendingRegularizations + pendingLeaves + pendingOt,
+    announcements, upcomingHoliday, notifications, role: session.role, name: session.name,
   });
 });

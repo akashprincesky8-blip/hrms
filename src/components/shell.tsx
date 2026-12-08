@@ -62,6 +62,8 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
 
   async function logout() {
     await fetch("/api/auth/logout", { method: "POST" });
+    navigator.serviceWorker?.controller?.postMessage({ type: "PURGE_PRIVATE_DATA" });
+    if ("caches" in window) await caches.keys().then((keys) => Promise.all(keys.map((key) => caches.delete(key))));
     router.replace("/login");
     router.refresh();
   }

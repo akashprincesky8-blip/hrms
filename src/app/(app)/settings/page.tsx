@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Save, Plus, Trash2, Building2, Cake, Megaphone, BadgeCheck, Sparkles } from "lucide-react";
 import { api, patch, post, del } from "@/lib/client";
-import { Card, Spinner, Field, Badge, Modal, EmptyState } from "@/components/ui";
+import { Card, Spinner, Field, Modal, EmptyState } from "@/components/ui";
 import { fmtDate } from "@/lib/utils";
 
 interface OtRules {
@@ -17,10 +17,17 @@ interface LateRules {
   deductionType: string; perMinuteAmount: number; lateMarkAmount: number;
   escalationAfterCount: number; allowRegularization: boolean;
 }
+interface PayrollRules {
+  workingDaysPerMonth: number; hoursPerDay: number; countryPreset: "IN" | "NONE";
+  pfWageCeiling: number; pfEmployeeRate: number; esiGrossCeiling: number; esiEmployeeRate: number;
+  ptAnnualSlabs: { from: number; to: number; monthly: number }[];
+  tdsSlabs: { upto: number; rate: number }[]; standardDeduction: number;
+}
 interface Dept { id: string; name: string; code: string; _count: { employees: number } }
 interface Designation { id: string; title: string; level: number }
 interface Holiday { id: string; name: string; date: string; isPaid: boolean; region: string | null }
 interface Announcement { id: string; title: string; body: string; publishedAt: string }
+interface AppUser { id: string; email: string; role: string; isActive: boolean; mustChangePassword: boolean; employee?: { firstName: string; lastName: string; employeeCode: string } | null }
 
 interface Billing {
   companyGstin?: string; companyStateCode?: string; companyAddress?: string; companyBank?: string;
@@ -32,8 +39,11 @@ interface Billing {
 export default function SettingsPage() {
   const [companyName, setCompanyName] = useState("");
   const [weekOffDay, setWeekOffDay] = useState(0);
+  const [timezone, setTimezone] = useState("Asia/Kolkata");
+  const [enforceGeoFence, setEnforceGeoFence] = useState(false);
   const [ot, setOt] = useState<OtRules | null>(null);
   const [late, setLate] = useState<LateRules | null>(null);
+  const [payroll, setPayroll] = useState<PayrollRules | null>(null);
   const [billing, setBilling] = useState<Billing>({});
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -45,6 +55,8 @@ export default function SettingsPage() {
   const [holidays, setHolidays] = useState<Holiday[]>([]);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
   const [isEditor, setIsEditor] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [users, setUsers] = useState<AppUser[]>([]);
 
   // New-item modals
   const [orgModal, setOrgModal] = useState<"DEPARTMENT" | "DESIGNATION" | null>(null);
@@ -61,17 +73,21 @@ export default function SettingsPage() {
   const load = useCallback(async () => {
     try {
       const data = await api<{
-        company: { name: string; settings?: { weekOffDays: number } };
-        settings: { otRules: OtRules; lateRules: LateRules };
+        company: { name: string; timezone: string; settings?: { weekOffDays: number; enforceGeoFence: boolean } };
+        settings: { otRules: OtRules; lateRules: LateRules; payrollRules: PayrollRules; enforceGeoFence: boolean };
         billing: Billing;
         viewer: { role: string };
       }>("/api/settings");
       setCompanyName(data.company.name);
       setWeekOffDay(data.company.settings?.weekOffDays ?? 0);
+      setTimezone(data.company.timezone || "Asia/Kolkata");
+      setEnforceGeoFence(data.settings.enforceGeoFence);
       setOt(data.settings.otRules);
       setLate(data.settings.lateRules);
+      setPayroll(data.settings.payrollRules);
       setBilling(data.billing ?? {});
       setIsEditor(["ADMIN", "HR"].includes(data.viewer.role));
+      setIsAdmin(data.viewer.role === "ADMIN");
 
       const [org, hol, ann] = await Promise.all([
         api<{ departments: Dept[]; designations: Designation[] }>("/api/departments"),
@@ -82,6 +98,10 @@ export default function SettingsPage() {
       setDesignations(org.designations);
       setHolidays(hol.holidays);
       setAnnouncements(ann.announcements);
+      if (data.viewer.role === "ADMIN") {
+        const userData = await api<{ users: AppUser[] }>("/api/users");
+        setUsers(userData.users);
+      }
       setMsg(null);
     } catch (e) {
       setMsg(e instanceof Error ? e.message : "Failed to load");
@@ -97,7 +117,7 @@ export default function SettingsPage() {
     setSaving(true);
     setMsg(null);
     try {
-      await patch("/api/settings", { name: companyName, weekOffDay, otRules: ot, lateRules: late, billing });
+      await patch("/api/settings", { name: companyName, timezone, enforceGeoFence, weekOffDay, otRules: ot, lateRules: late, payrollRules: payroll, billing });
       setMsg("Settings saved. Rule engines apply to all new punches immediately.");
     } catch (e) {
       setMsg(e instanceof Error ? e.message : "Failed to save");
@@ -174,7 +194,17 @@ export default function SettingsPage() {
     setAiBusy(false);
   }
 
-  if (loading || !ot || !late) return <Spinner />;
+  if (loading || !ot || !late || !payroll) return <Spinner />;
+
+  async function updateUser(userId: string, change: { role?: string; isActive?: boolean; resetPassword?: boolean }) {
+    try {
+      const result = await patch<{ user: AppUser; temporaryPassword?: string }>("/api/users", { userId, ...change });
+      setUsers((current) => current.map((user) => user.id === userId ? { ...user, ...result.user } : user));
+      if (result.temporaryPassword) window.alert(`Temporary password (shown once): ${result.temporaryPassword}\nThe user must change it at next sign-in.`);
+    } catch (error) {
+      setMsg(error instanceof Error ? error.message : "Could not update user");
+    }
+  }
 
   const num = (label: string, value: number, onChange: (v: number) => void, step = 1, hint?: string) => (
     <Field label={label} hint={hint}>
@@ -197,6 +227,7 @@ export default function SettingsPage() {
       <Card title="Company">
         <div className="grid gap-3 sm:grid-cols-2">
           <Field label="Company name"><input className="input" value={companyName} onChange={(e) => setCompanyName(e.target.value)} /></Field>
+          <Field label="Company timezone" hint="IANA name used for attendance day boundaries"><input className="input" value={timezone} onChange={(e) => setTimezone(e.target.value)} placeholder="Asia/Kolkata" /></Field>
           <Field label="Default week-off day">
             <select className="input" value={weekOffDay} onChange={(e) => setWeekOffDay(Number(e.target.value))}>
               {["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"].map((d, i) => (
@@ -204,6 +235,9 @@ export default function SettingsPage() {
               ))}
             </select>
           </Field>
+          <label className="flex items-center gap-2 text-sm text-slate-600">
+            <input type="checkbox" checked={enforceGeoFence} onChange={(e) => setEnforceGeoFence(e.target.checked)} /> Reject punches outside an assigned location geo-fence
+          </label>
         </div>
       </Card>
 
@@ -246,6 +280,21 @@ export default function SettingsPage() {
             <input type="checkbox" checked={late.allowRegularization} onChange={(e) => setLate({ ...late, allowRegularization: e.target.checked })} /> Allow regularization requests
           </label>
         </div>
+      </Card>
+
+
+      <Card title="Payroll engine" subtitle="Monthly rates and statutory policy used by every new payroll run">
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {num("Working days per month", payroll.workingDaysPerMonth, (v) => setPayroll({ ...payroll, workingDaysPerMonth: v }), 1)}
+          {num("Hours per day", payroll.hoursPerDay, (v) => setPayroll({ ...payroll, hoursPerDay: v }), 0.5)}
+          <Field label="Statutory preset"><select className="input" value={payroll.countryPreset} onChange={(e) => setPayroll({ ...payroll, countryPreset: e.target.value as PayrollRules["countryPreset"] })}><option value="IN">India</option><option value="NONE">None / global</option></select></Field>
+          {num("PF wage ceiling", payroll.pfWageCeiling, (v) => setPayroll({ ...payroll, pfWageCeiling: v }), 100)}
+          {num("Employee PF rate (%)", payroll.pfEmployeeRate, (v) => setPayroll({ ...payroll, pfEmployeeRate: v }), 0.1)}
+          {num("ESI gross ceiling", payroll.esiGrossCeiling, (v) => setPayroll({ ...payroll, esiGrossCeiling: v }), 100)}
+          {num("Employee ESI rate (%)", payroll.esiEmployeeRate, (v) => setPayroll({ ...payroll, esiEmployeeRate: v }), 0.05)}
+          {num("Standard deduction", payroll.standardDeduction, (v) => setPayroll({ ...payroll, standardDeduction: v }), 1000)}
+        </div>
+        <p className="mt-3 text-xs text-slate-500">Professional-tax and TDS slabs are retained in the validated payroll policy API; use the India defaults unless your tax administrator supplies updated slabs.</p>
       </Card>
 
       {/* ---- Billing & Tally ERP ---- */}
@@ -307,6 +356,27 @@ export default function SettingsPage() {
             tricked into calling internal cloud services. After each push, confirm the import result inside Tally — an HTTP 200 alone does
             not prove the voucher landed. Pushing the same voucher twice creates duplicates; synced invoices are stamped and skipped.
           </p>
+        </Card>
+      )}
+
+
+      {isAdmin && (
+        <Card title="User access" subtitle="Roles and account status are re-checked on every request">
+          <div className="divide-y divide-slate-100">
+            {users.map((user) => (
+              <div key={user.id} className="flex flex-wrap items-center gap-3 py-2.5 text-sm">
+                <div className="min-w-0 flex-1">
+                  <p className="font-medium text-slate-700">{user.employee ? `${user.employee.firstName} ${user.employee.lastName}` : user.email}</p>
+                  <p className="text-xs text-slate-400">{user.email}{user.mustChangePassword ? " · password change required" : ""}</p>
+                </div>
+                <select className="input !w-36" value={user.role} onChange={(e) => updateUser(user.id, { role: e.target.value })}>
+                  {["ADMIN", "HR", "MANAGER", "EMPLOYEE"].map((role) => <option key={role}>{role}</option>)}
+                </select>
+                <label className="flex items-center gap-1.5 text-xs text-slate-600"><input type="checkbox" checked={user.isActive} onChange={(e) => updateUser(user.id, { isActive: e.target.checked })} /> Active</label>
+                <button className="btn-secondary !px-2.5 !py-1.5" onClick={() => updateUser(user.id, { resetPassword: true })}>Reset password</button>
+              </div>
+            ))}
+          </div>
         </Card>
       )}
 

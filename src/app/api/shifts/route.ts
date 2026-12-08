@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
+import { dateOnlySchema } from "@/lib/validation";
+import { parseDateOnly } from "@/lib/utils";
 
 /** Shift types + current roster in one payload. */
 export const GET = handle(async () => {
@@ -45,7 +47,7 @@ const assignSchema = z.object({
   action: z.literal("assign"),
   employeeId: z.string().min(1),
   shiftTypeId: z.string().min(1),
-  startDate: z.string(),
+  startDate: dateOnlySchema,
 });
 
 const bodySchema = z.union([createSchema, assignSchema]);
@@ -74,16 +76,22 @@ export const POST = handle(async (req: Request) => {
     return Response.json({ shiftType }, { status: 201 });
   }
 
-  // action === "assign": close previous open assignment, create the new one
+  // action === "assign": both employee and shift must belong to this company.
+  const [employee, shift] = await Promise.all([
+    db.employee.findFirst({ where: { id: d.employeeId, companyId: session.companyId }, select: { id: true } }),
+    db.shiftType.findFirst({ where: { id: d.shiftTypeId, companyId: session.companyId }, select: { id: true } }),
+  ]);
+  if (!employee || !shift) return jsonError("Employee or shift not found", 404);
+  const startDate = parseDateOnly(d.startDate)!;
   await db.shiftAssignment.updateMany({
-    where: { employeeId: d.employeeId, endDate: null },
-    data: { endDate: new Date(d.startDate) },
+    where: { employeeId: d.employeeId, employee: { companyId: session.companyId }, endDate: null },
+    data: { endDate: startDate },
   });
   const assignment = await db.shiftAssignment.create({
     data: {
       employeeId: d.employeeId,
       shiftTypeId: d.shiftTypeId,
-      startDate: new Date(d.startDate),
+      startDate,
     },
     include: { shiftType: true, employee: { select: { firstName: true, lastName: true } } },
   });

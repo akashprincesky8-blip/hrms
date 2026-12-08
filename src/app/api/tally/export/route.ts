@@ -1,6 +1,7 @@
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
 import { getBillingConfig } from "@/lib/billing-server";
+import { parseDateOnly } from "@/lib/utils";
 import {
   envelope,
   ledgerXml,
@@ -56,11 +57,9 @@ export const GET = handle(async (req: Request) => {
     const from = url.searchParams.get("from");
     const to = url.searchParams.get("to");
     if (!from || !to) return jsonError("Voucher exports require both from and to dates (YYYY-MM-DD)");
-    const dateRx = /^\d{4}-\d{2}-\d{2}$/;
-    if (!dateRx.test(from) || !dateRx.test(to)) return jsonError("Dates must be YYYY-MM-DD");
-    const fromDay = new Date(`${from}T00:00:00.000Z`);
-    const toDay = new Date(`${to}T00:00:00.000Z`);
-    if (Number.isNaN(fromDay.getTime()) || Number.isNaN(toDay.getTime())) return jsonError("Invalid dates");
+    const fromDay = parseDateOnly(from);
+    const toDay = parseDateOnly(to);
+    if (!fromDay || !toDay) return jsonError("Dates must be valid YYYY-MM-DD values");
     if (toDay < fromDay) return jsonError("The to date must be on or after the from date");
     const days = (toDay.getTime() - fromDay.getTime()) / 86_400_000 + 1;
     if (days > MAX_VOUCHER_DAYS) {

@@ -1,10 +1,7 @@
 /**
- * NupurHRMS — lightweight in-memory rate limiter.
- *
- * Sliding-window counter keyed by arbitrary strings (e.g. "email|ip").
- * Good enough for a single-node deployment and for protecting the
- * login endpoint from credential stuffing. For multi-node setups,
- * swap the Map for a shared store (Redis) — the interface stays the same.
+ * Lightweight synchronous sliding-window primitive used by unit tests.
+ * Production routes use `sharedRateLimit` from ratelimit-server.ts, backed by
+ * PostgreSQL so limits remain consistent across replicas and restarts.
  */
 
 interface Bucket {
@@ -63,9 +60,14 @@ export function resetRateLimiter() {
   lastSweep = 0;
 }
 
-/** Extract a best-effort client IP from proxy headers (for limiter keys). */
+/**
+ * Use proxy headers only when the deployment explicitly trusts its edge proxy.
+ * Otherwise a direct client could forge X-Forwarded-For to evade per-IP limits;
+ * callers still remain limited by their account/email portion of the key.
+ */
 export function clientIp(req: Request): string {
+  if (process.env.TRUST_PROXY_HEADERS !== "true") return "untrusted-proxy";
   const fwd = req.headers.get("x-forwarded-for");
   if (fwd) return fwd.split(",")[0].trim();
-  return req.headers.get("x-real-ip") ?? "local";
+  return req.headers.get("x-real-ip")?.trim() || "unknown-proxy-client";
 }

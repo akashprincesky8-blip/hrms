@@ -5,16 +5,24 @@ import {
   computeLateArrival,
   computeOvertime,
   isWeekOff,
+  minutesSinceMidnight,
   shiftWindow,
+  DEFAULT_LATE_RULES,
+  DEFAULT_OT_RULES,
+  DEFAULT_PAYROLL_RULES,
   type LateRules,
   type OvertimeRules,
+  type PayrollRules,
 } from "./rules";
-import { minutesBetween } from "./utils";
+import { minutesBetween, monthStart, weekStart } from "./utils";
 
 export interface ResolvedSettings {
   otRules: OvertimeRules;
   lateRules: LateRules;
+  payrollRules: PayrollRules;
   weekOffDay: number;
+  timezone: string;
+  enforceGeoFence: boolean;
 }
 
 function asRules<T>(value: unknown, fallback: T): T {
@@ -23,57 +31,52 @@ function asRules<T>(value: unknown, fallback: T): T {
 }
 
 export async function getCompanySettings(companyId: string): Promise<ResolvedSettings> {
-  const settings = await db.companySettings.findUnique({ where: { companyId } });
+  const company = await db.company.findUnique({
+    where: { id: companyId },
+    include: { settings: true },
+  });
+  const settings = company?.settings;
+  const countryPreset = company?.country === "IN" ? "IN" : "NONE";
   return {
-    otRules: asRules<OvertimeRules>(settings?.otRuleJson, {
-      enabled: true,
-      minMinutesPerBlock: 30,
-      roundingMinutes: 15,
-      weekdayMultiplier: 1.5,
-      weekOffMultiplier: 2,
-      holidayMultiplier: 2,
-      nightShiftExtra: 0.1,
-      dailyCapHours: 4,
-      weeklyCapHours: 14,
-      monthlyCapHours: 50,
-      requirePreApproval: false,
-      autoDetectFromAttendance: true,
-    }),
-    lateRules: asRules<LateRules>(settings?.lateRuleJson, {
-      graceMinutes: 10,
-      lateMarksBeforeHalfDay: 3,
-      deductionType: "NONE",
-      perMinuteAmount: 0,
-      lateMarkAmount: 100,
-      escalationAfterCount: 5,
-      allowRegularization: true,
-    }),
+    otRules: asRules<OvertimeRules>(settings?.otRuleJson, DEFAULT_OT_RULES),
+    lateRules: asRules<LateRules>(settings?.lateRuleJson, DEFAULT_LATE_RULES),
+    payrollRules: asRules<PayrollRules>(settings?.payrollJson, { ...DEFAULT_PAYROLL_RULES, countryPreset }),
     weekOffDay: settings?.weekOffDays ?? 0,
+    timezone: company?.timezone || "Asia/Kolkata",
+    enforceGeoFence: settings?.enforceGeoFence ?? false,
   };
 }
 
 export async function isHoliday(companyId: string, date: Date): Promise<boolean> {
-  const start = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+  const day = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
   const holiday = await db.holiday.findUnique({
-    where: { companyId_date: { companyId, date: start } },
+    where: { companyId_date: { companyId, date: day } },
   });
   return !!holiday;
 }
 
-/** Resolve the effective shift for an employee on a date: roster → default → company first shift. */
+/** Resolve the effective shift for an employee on a calendar date: roster → default → company first shift. */
 export async function resolveShift(companyId: string, employeeId: string, date: Date): Promise<ShiftType | null> {
-  const dayStart = new Date(date.getFullYear(), date.getMonth(), date.getDate());
-  const dayEnd = new Date(date.getFullYear(), date.getMonth(), date.getDate(), 23, 59, 59);
+  const dayStart = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+  const dayEnd = new Date(dayStart.getTime() + 86_399_999);
 
   const assignment = await db.shiftAssignment.findFirst({
-    where: { employeeId, startDate: { lte: dayEnd }, OR: [{ endDate: null }, { endDate: { gte: dayStart } }] },
+    where: {
+      employeeId,
+      employee: { companyId },
+      startDate: { lte: dayEnd },
+      OR: [{ endDate: null }, { endDate: { gte: dayStart } }],
+    },
     orderBy: { startDate: "desc" },
     include: { shiftType: true },
   });
-  if (assignment) return assignment.shiftType;
+  if (assignment?.shiftType.companyId === companyId) return assignment.shiftType;
 
-  const employee = await db.employee.findUnique({ where: { id: employeeId }, include: { defaultShift: true } });
-  if (employee?.defaultShift) return employee.defaultShift;
+  const employee = await db.employee.findFirst({
+    where: { id: employeeId, companyId },
+    include: { defaultShift: true },
+  });
+  if (employee?.defaultShift?.companyId === companyId) return employee.defaultShift;
 
   return db.shiftType.findFirst({ where: { companyId }, orderBy: { code: "asc" } });
 }
@@ -90,10 +93,7 @@ export interface PunchComputation {
   notes: string | null;
 }
 
-/**
- * Compute the full attendance picture for a check-in / check-out pair.
- * Used by check-out and by regularization approvals so both paths stay consistent.
- */
+/** Compute attendance consistently for live punches and regularization approvals. */
 export async function computePunchPair(opts: {
   companyId: string;
   employeeId: string;
@@ -106,25 +106,54 @@ export async function computePunchPair(opts: {
 }): Promise<PunchComputation> {
   const { settings, shift } = opts;
   const holiday = await isHoliday(opts.companyId, opts.date);
-  const weekOff = shift ? isWeekOff(opts.date, settings.weekOffDay) && shift.workingDays < 7 : isWeekOff(opts.date, settings.weekOffDay);
-
+  const weekOff = isWeekOff(opts.date, settings.weekOffDay) && (!shift || shift.workingDays < 7);
   const workedMinutes = minutesBetween(opts.checkInAt, opts.checkOutAt);
 
-  // Late arrival
-  const win = shift ? shiftWindow(shift.startTime, shift.endTime) : { start: 9 * 60, scheduledMinutes: 8 * 60 + 30 };
-  const late = computeLateArrival(win.start, opts.checkInAt, settings.lateRules, opts.existingLateCountThisMonth);
+  const win = shift
+    ? shiftWindow(shift.startTime, shift.endTime, shift.breakMinutes)
+    : { start: 9 * 60, end: 17 * 60 + 30, scheduledMinutes: 8 * 60 + 30 };
+  const late = computeLateArrival(
+    win.start,
+    opts.checkInAt,
+    settings.lateRules,
+    opts.existingLateCountThisMonth,
+    settings.timezone,
+  );
 
-  // Early leave
   let earlyLeaveMinutes = 0;
   if (shift) {
-    const expectedEndMin = win.start + win.scheduledMinutes;
-    const outMinutes = opts.checkOutAt.getHours() * 60 + opts.checkOutAt.getMinutes();
-    // account for overnight shifts
-    const outAdj = outMinutes < win.start ? outMinutes + 24 * 60 : outMinutes;
-    earlyLeaveMinutes = Math.max(0, expectedEndMin - outAdj);
+    const outMinutes = minutesSinceMidnight(opts.checkOutAt, settings.timezone);
+    const outAdjusted = outMinutes < win.start ? outMinutes + 24 * 60 : outMinutes;
+    earlyLeaveMinutes = Math.max(0, win.end - outAdjusted);
   }
 
-  // Overtime
+  // Caps need prior paid/payable usage, not just the current punch.
+  const payableStatuses = settings.otRules.requirePreApproval
+    ? ["APPROVED", "PAID"]
+    : ["AUTO_DRAFT", "APPROVED", "PAID"];
+  const week = weekStart(opts.date);
+  const month = monthStart(opts.date.toISOString().slice(0, 7));
+  const [weekUsage, monthUsage] = await Promise.all([
+    db.overtimeLog.aggregate({
+      where: {
+        employeeId: opts.employeeId,
+        companyId: opts.companyId,
+        date: { gte: week, lt: opts.date },
+        status: { in: payableStatuses as never },
+      },
+      _sum: { actualMinutes: true },
+    }),
+    db.overtimeLog.aggregate({
+      where: {
+        employeeId: opts.employeeId,
+        companyId: opts.companyId,
+        date: { gte: month, lt: opts.date },
+        status: { in: payableStatuses as never },
+      },
+      _sum: { actualMinutes: true },
+    }),
+  ]);
+
   const ot = computeOvertime({
     shiftStart: win.start,
     scheduledMinutes: win.scheduledMinutes,
@@ -134,20 +163,19 @@ export async function computePunchPair(opts: {
     isWeekOff: weekOff,
     isNightShift: !!shift?.isNightShift,
     rules: settings.otRules,
+    otMinutesUsedWeek: weekUsage._sum.actualMinutes ?? 0,
+    otMinutesUsedMonth: monthUsage._sum.actualMinutes ?? 0,
   });
 
-  // Status
   let status: PunchComputation["status"] = late.isLate ? "LATE" : "PRESENT";
-  if (shift) {
-    const halfThreshold = Math.round(win.scheduledMinutes / 2);
-    if (workedMinutes > 0 && workedMinutes < halfThreshold) status = "HALF_DAY";
-  }
+  if (shift && workedMinutes > 0 && workedMinutes < Math.round(win.scheduledMinutes / 2)) status = "HALF_DAY";
   if (holiday) status = "HOLIDAY";
   else if (weekOff) status = "WEEK_OFF";
 
   const notes: string[] = [];
   if (holiday) notes.push("Worked on holiday");
   if (weekOff) notes.push("Worked on week-off");
+  if (ot.capped) notes.push("Overtime limited by the configured daily, weekly, or monthly cap");
   if (late.isEscalation) notes.push(`Late-mark escalation: ${opts.existingLateCountThisMonth + 1} this month`);
 
   return {
@@ -163,24 +191,46 @@ export async function computePunchPair(opts: {
   };
 }
 
-/** Monthly late aggregation for one employee (used by payroll + reports). */
-export async function monthlyLateSummary(employeeId: string, monthStart: Date, monthEnd: Date, rules: LateRules, dailyRate: number) {
+export async function monthlyLateSummary(employeeId: string, start: Date, end: Date, rules: LateRules, dailyRate: number) {
   const records = await db.attendanceRecord.findMany({
-    where: { employeeId, date: { gte: monthStart, lte: monthEnd } },
+    where: { employeeId, date: { gte: start, lte: end } },
     select: { lateMinutes: true, status: true },
   });
-  const effective = records.map((r) => Math.max(0, r.lateMinutes - rules.graceMinutes));
-  const summary = aggregateLateMonth(effective, rules, dailyRate);
-  return { ...summary, records };
+  const effective = records.map((record) => Math.max(0, record.lateMinutes - rules.graceMinutes));
+  return { ...aggregateLateMonth(effective, rules, dailyRate), records };
 }
 
-/** Geo-fence check: returns distance in meters if coordinates are available, else null. */
 export function distanceMeters(lat1: number, lng1: number, lat2: number, lng2: number): number {
   const R = 6371000;
-  const toRad = (v: number) => (v * Math.PI) / 180;
+  const toRad = (value: number) => (value * Math.PI) / 180;
   const dLat = toRad(lat2 - lat1);
   const dLng = toRad(lng2 - lng1);
-  const a =
-    Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  const a = Math.sin(dLat / 2) ** 2
+    + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
   return Math.round(R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+}
+
+/** Coordinates are device attestations, not tamper-proof proof of presence. */
+export async function checkPunchGeoFence(
+  companyId: string,
+  employeeId: string,
+  lat: number | undefined,
+  lng: number | undefined,
+  enforce: boolean,
+): Promise<{ allowed: boolean; note: string | null; error?: string }> {
+  const employee = await db.employee.findFirst({
+    where: { id: employeeId, companyId },
+    include: { location: true },
+  });
+  const location = employee?.location;
+  if (!location || location.geoLat == null || location.geoLng == null) return { allowed: true, note: null };
+  if (lat == null || lng == null) {
+    return enforce
+      ? { allowed: false, note: null, error: "Location is required to punch at your assigned site" }
+      : { allowed: true, note: "Device location was not supplied" };
+  }
+  const distance = distanceMeters(lat, lng, location.geoLat, location.geoLng);
+  if (distance <= location.geoFenceRadiusM) return { allowed: true, note: null };
+  const message = `Punched ${distance}m outside the geo-fence of ${location.name}`;
+  return enforce ? { allowed: false, note: message, error: message } : { allowed: true, note: message };
 }

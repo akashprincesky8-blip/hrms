@@ -18,17 +18,8 @@ function ensureEmbeddedPostgres() {
   try {
     return require("embedded-postgres").default;
   } catch {
-    console.log("\n📦 Installing embedded-postgres (one-time, ~40 MB)...\n");
-    spawnSync("npm", ["i", "-D", "embedded-postgres", "--no-audit", "--no-fund"], {
-      stdio: "inherit",
-      cwd: root,
-    });
-    try {
-      return require("embedded-postgres").default;
-    } catch {
-      console.error("Could not install embedded-postgres. Set DATABASE_URL manually instead.");
-      process.exit(1);
-    }
+    console.error("embedded-postgres is missing. Run npm ci before npm run demo.");
+    process.exit(1);
   }
 }
 
@@ -59,8 +50,9 @@ async function main() {
   process.env.DATABASE_URL = "postgresql://nupurhrms:nupurhrms@localhost:55432/nupurhrms?schema=public";
   process.env.SESSION_SECRET ||= "demo-secret-not-for-production";
 
-  console.log("📋 Pushing Prisma schema...");
-  spawnSync("npx", ["prisma", "db", "push", "--skip-generate"], { stdio: "inherit", cwd: root, env: process.env });
+  console.log("📋 Applying database migrations...");
+  const migrate = spawnSync("npx", ["prisma", "migrate", "deploy"], { stdio: "inherit", cwd: root, env: process.env });
+  if (migrate.status !== 0) process.exit(migrate.status ?? 1);
 
   // PWA icons (reproducible, no binary assets in git)
   const iconsDir = path.join(root, "public", "icons");
@@ -70,7 +62,7 @@ async function main() {
 
   console.log("🌱 Seeding demo data...");
   const seed = spawnSync("npx", ["tsx", "prisma/seed.ts"], { stdio: "inherit", cwd: root, env: process.env });
-  if (seed.status !== 0 && !fs.existsSync(path.join(root, ".embedded-pg"))) {
+  if (seed.status !== 0) {
     process.exit(seed.status ?? 1);
   }
 

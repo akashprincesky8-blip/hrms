@@ -1,19 +1,24 @@
-/* NupurHRMS service worker — offline shell + smart caching */
-const CACHE = "nupurhrms-v2";
-const PRECACHE = ["/", "/login", "/manifest.json", "/icons/icon-192.png", "/icons/icon-512.png"];
+/* NupurHRMS service worker — static assets only; authenticated HTML is never persisted. */
+const STATIC_CACHE = "nupurhrms-static-v3";
+const PRECACHE = ["/manifest.json", "/icons/icon-192.png", "/icons/icon-512.png"];
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(
-    caches.open(CACHE).then((cache) => cache.addAll(PRECACHE)).then(() => self.skipWaiting())
-  );
+  event.waitUntil(caches.open(STATIC_CACHE).then((cache) => cache.addAll(PRECACHE)).then(() => self.skipWaiting()));
 });
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))
-    ).then(() => self.clients.claim())
+    caches.keys().then((keys) => Promise.all(keys.filter((key) => key !== STATIC_CACHE).map((key) => caches.delete(key))))
+      .then(() => self.clients.claim())
   );
+});
+
+self.addEventListener("message", (event) => {
+  if (event.data?.type === "PURGE_PRIVATE_DATA") {
+    // Older versions cached authenticated navigations. Remove every cache on logout,
+    // then recreate only the public static precache on the next install/load.
+    event.waitUntil(caches.keys().then((keys) => Promise.all(keys.map((key) => caches.delete(key)))));
+  }
 });
 
 self.addEventListener("fetch", (event) => {
@@ -22,45 +27,29 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  // API: network-first (HR data must be fresh), graceful offline response
   if (url.pathname.startsWith("/api/")) {
-    event.respondWith(
-      fetch(request).catch(() =>
-        new Response(JSON.stringify({ error: "You are offline. Reconnect to sync." }), {
-          status: 503,
-          headers: { "Content-Type": "application/json" },
-        })
-      )
-    );
+    event.respondWith(fetch(request).catch(() => new Response(
+      JSON.stringify({ error: "You are offline. Reconnect to sync." }),
+      { status: 503, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } },
+    )));
     return;
   }
 
-  // Navigations: network-first with cache fallback
+  // Never cache page navigations: they may contain salary or employee data.
   if (request.mode === "navigate") {
-    event.respondWith(
-      fetch(request)
-        .then((res) => {
-          const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put(request, copy));
-          return res;
-        })
-        .catch(() => caches.match(request).then((hit) => hit || caches.match("/")))
-    );
+    event.respondWith(fetch(request).catch(() => new Response(
+      "You are offline. Reconnect to view NupurHRMS securely.",
+      { status: 503, headers: { "Content-Type": "text/plain", "Cache-Control": "no-store" } },
+    )));
     return;
   }
 
-  // Static assets (Next.js builds, icons): cache-first
-  if (url.pathname.startsWith("/_next/") || url.pathname.startsWith("/icons/")) {
-    event.respondWith(
-      caches.match(request).then(
-        (hit) =>
-          hit ||
-          fetch(request).then((res) => {
-            const copy = res.clone();
-            caches.open(CACHE).then((c) => c.put(request, copy));
-            return res;
-          })
-      )
-    );
+  if (url.pathname.startsWith("/_next/") || url.pathname.startsWith("/icons/") || url.pathname === "/manifest.json") {
+    event.respondWith(caches.match(request).then((hit) => hit || fetch(request).then((response) => {
+      if (response.ok && !response.headers.get("Cache-Control")?.includes("no-store")) {
+        caches.open(STATIC_CACHE).then((cache) => cache.put(request, response.clone()));
+      }
+      return response;
+    })));
   }
 });

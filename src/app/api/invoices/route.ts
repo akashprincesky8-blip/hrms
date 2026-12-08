@@ -1,128 +1,99 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
-import { computeTotals, nextInvoiceNumber, GST_RATES, isValidGstin } from "@/lib/billing";
+import { computeTotals, nextInvoiceNumber, isValidGstin, stateCodeFromGstin } from "@/lib/billing";
 import { getBillingConfig } from "@/lib/billing-server";
-import { stateCodeFromGstin } from "@/lib/billing";
+import { dateOnlySchema } from "@/lib/validation";
+import { parseDateOnly } from "@/lib/utils";
+import { writeAudit } from "@/lib/audit";
 
 const MAX_LINES = 100;
 
-/** GET: list invoices with optional filters. */
 export const GET = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR", "MANAGER"]);
   const url = new URL(req.url);
   const status = url.searchParams.get("status");
   const clientId = url.searchParams.get("clientId");
-  const from = url.searchParams.get("from");
-  const to = url.searchParams.get("to");
-
-  const dateFilter = (v: string | null, bound: "gte" | "lte") => {
-    if (!v || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return {};
-    const d = new Date(`${v}T00:00:00.000Z`);
-    if (Number.isNaN(d.getTime())) return {};
-    return { [bound]: d };
-  };
-  if (from && !/^\d{4}-\d{2}-\d{2}$/.test(from)) return jsonError("from must be YYYY-MM-DD");
-  if (to && !/^\d{4}-\d{2}-\d{2}$/.test(to)) return jsonError("to must be YYYY-MM-DD");
+  const fromValue = url.searchParams.get("from");
+  const toValue = url.searchParams.get("to");
+  const from = fromValue ? parseDateOnly(fromValue) : null;
+  const to = toValue ? parseDateOnly(toValue) : null;
+  if (fromValue && !from) return jsonError("from must be a valid YYYY-MM-DD date");
+  if (toValue && !to) return jsonError("to must be a valid YYYY-MM-DD date");
 
   const invoices = await db.invoice.findMany({
     where: {
       companyId: session.companyId,
       ...(status && ["DRAFT", "ISSUED", "PARTIALLY_PAID", "PAID", "CANCELLED"].includes(status) ? { status: status as never } : {}),
       ...(clientId ? { clientId } : {}),
-      ...(from || to ? { date: { ...dateFilter(from, "gte"), ...dateFilter(to, "lte") } } : {}),
+      ...(from || to ? { date: { ...(from ? { gte: from } : {}), ...(to ? { lte: to } : {}) } } : {}),
     },
     include: { client: { select: { code: true, name: true, gstin: true, state: true } } },
-    orderBy: [{ date: "desc" }, { createdAt: "desc" }],
-    take: 200,
+    orderBy: [{ date: "desc" }, { createdAt: "desc" }], take: 200,
   });
   return Response.json({ invoices });
 });
 
 const lineSchema = z.object({
-  description: z.string().min(1).max(200),
-  hsnCode: z.string().max(20).optional().nullable(),
-  qty: z.number().positive().max(100000),
-  rate: z.number().nonnegative(),
+  description: z.string().min(1).max(200), hsnCode: z.string().max(20).optional().nullable(),
+  qty: z.number().positive().max(100000), rate: z.number().nonnegative(),
   gstRate: z.union([z.literal(0), z.literal(5), z.literal(12), z.literal(18), z.literal(28)]),
 });
-
 const createSchema = z.object({
-  clientId: z.string().min(1),
-  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().nullable(),
-  discount: z.number().nonnegative().optional(),
-  notes: z.string().max(500).optional().nullable(),
+  clientId: z.string().min(1), date: dateOnlySchema, dueDate: dateOnlySchema.optional().nullable(),
+  discount: z.number().nonnegative().optional(), notes: z.string().max(500).optional().nullable(),
   lines: z.array(lineSchema).min(1).max(MAX_LINES),
 });
 
-/**
- * POST: create an invoice. Totals (GST split, round-off) are always computed
- * server-side; the client-supplied numbers are ignored. The invoice starts
- * as DRAFT — issue/mark-paid/cancel happen via PATCH.
- */
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR"]);
   const parsed = createSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(parsed.error.issues[0]?.message || "Invalid invoice data");
   const input = parsed.data;
-
-  const client = await db.client.findUnique({ where: { id: input.clientId } });
-  if (!client || client.companyId !== session.companyId) return jsonError("Client not found", 404);
+  const client = await db.client.findFirst({ where: { id: input.clientId, companyId: session.companyId } });
+  if (!client) return jsonError("Client not found", 404);
   if (client.gstin && !isValidGstin(client.gstin)) return jsonError("Client GSTIN is invalid");
 
   const billing = await getBillingConfig(session.companyId);
-  const totals = computeTotals(
-    input.lines.map((l) => ({ description: l.description, qty: l.qty, rate: l.rate, gstRate: l.gstRate })),
-    {
-      discount: input.discount,
-      companyStateCode: billing.companyStateCode ?? stateCodeFromGstin(billing.companyGstin),
-      clientStateCode: stateCodeFromGstin(client.gstin),
-    },
-  );
-
-  const date = new Date(`${input.date}T00:00:00.000Z`);
-  if (Number.isNaN(date.getTime())) return jsonError("Invalid invoice date");
-
-  // Reserve the next number atomically enough for a demo-scale app: check
-  // existing numbers, then rely on the (companyId, number) unique index.
-  const existing = await db.invoice.findMany({
-    where: { companyId: session.companyId },
-    select: { number: true },
+  const totals = computeTotals(input.lines.map((line) => ({
+    description: line.description, qty: line.qty, rate: line.rate, gstRate: line.gstRate,
+  })), {
+    discount: input.discount,
+    companyStateCode: billing.companyStateCode ?? stateCodeFromGstin(billing.companyGstin),
+    clientStateCode: stateCodeFromGstin(client.gstin),
   });
-  const number = nextInvoiceNumber(date, billing.invoicePrefix, existing.map((i) => i.number));
+  const date = parseDateOnly(input.date)!;
+  const dueDate = input.dueDate ? parseDateOnly(input.dueDate) : null;
+  if (dueDate && dueDate < date) return jsonError("Due date cannot be before the invoice date");
 
-  const invoice = await db.invoice.create({
-    data: {
-      companyId: session.companyId,
-      clientId: client.id,
-      number,
-      date,
-      dueDate: input.dueDate ? new Date(`${input.dueDate}T00:00:00.000Z`) : null,
-      subtotal: totals.subtotal,
-      discount: totals.discount,
-      cgst: totals.cgst,
-      sgst: totals.sgst,
-      igst: totals.igst,
-      roundOff: totals.roundOff,
-      total: totals.total,
-      notes: input.notes ?? null,
-      termsText: billing.termsText ?? null,
-      createdById: session.sub,
-      lines: {
-        create: input.lines.map((l, i) => ({
-          description: l.description,
-          hsnCode: l.hsnCode ?? null,
-          qty: l.qty,
-          rate: l.rate,
-          gstRate: l.gstRate,
-          amount: totals.lineAmounts[i],
-        })),
-      },
-    },
-    include: { client: { select: { code: true, name: true } }, lines: true },
-  });
-
+  let invoice: Awaited<ReturnType<typeof db.invoice.create>> | null = null;
+  for (let attempt = 0; attempt < 4 && !invoice; attempt++) {
+    try {
+      invoice = await db.$transaction(async (tx) => {
+        const existing = await tx.invoice.findMany({ where: { companyId: session.companyId }, select: { number: true } });
+        const number = nextInvoiceNumber(date, billing.invoicePrefix, existing.map((item) => item.number));
+        return tx.invoice.create({
+          data: {
+            companyId: session.companyId, clientId: client.id, number, date, dueDate,
+            subtotal: totals.subtotal, discount: totals.discount, cgst: totals.cgst, sgst: totals.sgst,
+            igst: totals.igst, roundOff: totals.roundOff, total: totals.total,
+            notes: input.notes ?? null, termsText: billing.termsText ?? null, createdById: session.sub,
+            lines: { create: input.lines.map((line, index) => ({
+              description: line.description, hsnCode: line.hsnCode ?? null, qty: line.qty,
+              rate: line.rate, gstRate: line.gstRate, amount: totals.lineAmounts[index],
+            })) },
+          },
+          include: { client: { select: { code: true, name: true } }, lines: true },
+        });
+      }, { isolationLevel: "Serializable" });
+    } catch (error) {
+      const code = typeof error === "object" && error !== null && "code" in error ? String((error as { code: unknown }).code) : undefined;
+      if (code && ["P2002", "P2034"].includes(code) && attempt < 3) continue;
+      throw error;
+    }
+  }
+  if (!invoice) return jsonError("Could not reserve an invoice number; retry the request", 409);
+  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "INVOICE_CREATED", entity: "Invoice", entityId: invoice.id, meta: { number: invoice.number } });
   return Response.json({ invoice, totals: { isInterState: totals.isInterState, taxable: totals.taxable } }, { status: 201 });
 });
 

@@ -1,6 +1,6 @@
 # NupurHRMS — API Reference
 
-All endpoints are JSON over HTTP. Authentication uses the `nupurhrms_session` httpOnly cookie set by `POST /api/auth/login`. Errors return `{ "error": "message" }` with status `400` (validation), `401` (no session), `403` (role), `404` (missing) or `500`.
+All endpoints are JSON over HTTP. Authentication uses the `nupurhrms_session` httpOnly cookie set by `POST /api/auth/login`. Errors return `{ "error": "message" }` with status `400` (validation), `401` (no session), `403` (role), `404` (missing), `409` (conflict) or `500`.
 
 Roles required are shown per endpoint; "any" = any authenticated role.
 
@@ -11,13 +11,16 @@ Roles required are shown per endpoint; "any" = any authenticated role.
 | POST | `/api/auth/login` | — | `{ email, password }` | Sets session cookie, returns user + role. Rate-limited: 10 attempts / 5 min per email+IP → `429` with `Retry-After` |
 | POST | `/api/auth/logout` | any | — | Clears cookie |
 | GET | `/api/auth/me` | any | — | Current user, employee profile, company |
+| POST | `/api/auth/password` | any | `{ currentPassword, newPassword }` | Changes the password and clears the first-login requirement |
+| GET | `/api/users` | ADMIN | — | Company user accounts, current roles and active state |
+| PATCH | `/api/users` | ADMIN | `{ userId, role?, isActive?, resetPassword? }` | Role/account administration; reset returns a one-time random password |
 
 ## Employees
 
 | Method | Endpoint | Roles | Notes |
 | --- | --- | --- | --- |
 | GET | `/api/employees?q=&departmentId=&status=` | ADMIN, HR, MANAGER | Search by name/code/email |
-| POST | `/api/employees` | ADMIN, HR | Full payload; `createLogin: true` provisions a user (default password `NupurHR@123`) |
+| POST | `/api/employees` | ADMIN, HR | Full payload; `createLogin: true` provisions a user and returns a random temporary password once |
 | GET | `/api/employees/:id` | ADMIN, HR, MANAGER | Includes org, salary, login role |
 | PATCH | `/api/employees/:id` | ADMIN, HR | Partial update incl. status, org mapping, salary. Setting status `EXITED` deactivates the linked login; any other status restores it |
 | DELETE | `/api/employees/:id` | ADMIN | **Soft exit**: sets status `EXITED` + deactivates login. Attendance, leave and payroll history are preserved (statutory compliance) |
@@ -28,7 +31,7 @@ Roles required are shown per endpoint; "any" = any authenticated role.
 
 | Method | Endpoint | Roles | Notes |
 | --- | --- | --- | --- |
-| POST | `/api/attendance/check-in` | any (with employee) | `{ lat?, lng? }`; geo-fence validated per location; late computed vs shift + grace |
+| POST | `/api/attendance/check-in` | any (with employee) | `{ lat?, lng? }`; outside/missing coordinates are rejected when enforcement is enabled, otherwise flagged; late computed in the company timezone |
 | POST | `/api/attendance/check-out` | any (with employee) | `{ lat?, lng? }`; computes worked minutes, early leave, status; auto-creates `OvertimeLog` when OT rules detect overtime |
 | GET | `/api/attendance?month=YYYY-MM&employeeId=` | any | Employees see own records; approvers see company-wide or filtered |
 | GET | `/api/attendance/regularize` | any | Own requests; approvers see pending queue |
@@ -126,3 +129,5 @@ All AI endpoints return `503` with a friendly message when the GLM service is un
 - Months are `YYYY-MM` strings; dates are `YYYY-MM-DD`; times `HH:MM` (server-side local timezone of the deployment).
 - All list endpoints cap at 200–500 rows; add pagination params as data grows.
 - IDs are opaque cuids; never guess or reuse.
+
+> Device coordinates are client attestations and can be spoofed on an unmanaged device. Geo-fencing is an operational control, not cryptographic proof of physical presence.

@@ -90,6 +90,7 @@ export function ledgerXml(
   },
   opts: { version?: TallyVersion } = {},
 ): string {
+  void opts; // envelope dialect is currently identical; retained for versioned extensions.
   const parent = String(client.type).toUpperCase() === "VENDOR" ? "Sundry Creditors" : "Sundry Debtors";
   const address = [client.addressLine1, client.addressLine2, client.city, client.state, client.pincode]
     .filter(Boolean)

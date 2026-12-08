@@ -33,7 +33,7 @@ NupurHRMS is a single Next.js application (App Router) that serves both the user
   - HR: employees, payroll runs, approvals, reports.
   - Manager: team records visible company-wide, approval queues (OT, leave, regularization).
   - Employee: own attendance/OT/leave/payslips + punch from PWA.
-- Fresh role and `isActive` are re-read from the database on every request (`getSessionUser`), so deactivating a user is instant.
+- Fresh role and `isActive` are re-read from the database on every request (`getFreshSession` through `requireAuth`), so deactivating a user is instant.
 
 ## 3. The rule engines
 
@@ -43,7 +43,7 @@ All policy math lives in pure functions (`src/lib/rules.ts`) — no database, no
 | --- | --- |
 | **OvertimeEngine** (`computeOvertime`) | OT minutes beyond the scheduled shift → min-block filter → rounding → category multiplier (weekday / week-off / holiday / night) → daily → weekly → monthly caps |
 | **LateArrivalEngine** (`computeLateArrival`, `aggregateLateMonth`) | Late minutes beyond grace → monthly late-mark aggregation → half-day LOP trigger → deduction amount (per-minute / per-mark / half-day) → escalation threshold |
-| **PayrollEngine** (`computePayroll`) | Structure components (fixed / % of basic) → proportional payment vs LOP → OT pay at logged multiplier → statutory deductions (India preset: PF wage ceiling, ESI gross ceiling, PT slabs, TDS estimate with standard deduction; global preset: none) → net pay |
+| **PayrollEngine** (`computePayroll`) | Structure components (fixed / % of basic) → full earnings plus one auditable gross-rate LOP deduction → OT pay at logged multiplier → statutory deductions (India preset: PF wage ceiling, ESI gross ceiling, PT slabs, TDS estimate with standard deduction; global preset: none) → net pay |
 
 Company rules are stored in `CompanySettings.otRuleJson / lateRuleJson / payrollJson` and merged over safe defaults at read time (`getCompanySettings`), so a new company works before it configures anything.
 
@@ -85,7 +85,7 @@ Every business row carries `companyId` and queries scope on the session's compan
 
 ## 7. Security checklist (implemented)
 
-- Passwords hashed with bcrypt (cost 10); never returned by APIs.
+- Passwords are bcrypt-hashed. A random temporary password is returned exactly once to an administrator and must be changed at first sign-in.
 - JWT in httpOnly cookie; no tokens in `localStorage`.
 - Every API route calls `requireAuth(roles?)`; company scoping on every query.
 - Zod validation on all mutating endpoints; unknown fields rejected.
@@ -94,9 +94,9 @@ Every business row carries `companyId` and queries scope on the session's compan
 
 ## 8. Deployment topologies
 
-1. **Zero-setup demo** — `npm run demo` boots an embedded PostgreSQL (port 55432), pushes schema, seeds, and runs the dev server. Ideal for trials and CI-less evaluation.
-2. **Docker Compose** — app container (Next standalone output) + PostgreSQL 16 with healthcheck; schema push + seed run inside the container on first boot.
-3. **Vercel / managed Postgres** — set `DATABASE_URL` + `SESSION_SECRET`, run `prisma db push` (or migrations) once; serverless-friendly because all state lives in Postgres.
+1. **Zero-setup demo** — `npm run demo` boots an embedded PostgreSQL (port 55432), applies migrations, seeds, and runs the dev server. Ideal for trials and CI-less evaluation.
+2. **Docker Compose** — app container (Next standalone output) + PostgreSQL 16 with healthcheck; a one-shot migration service runs before the app; seed is explicitly optional.
+3. **Vercel / managed Postgres** — set `DATABASE_URL` + `SESSION_SECRET`, run `prisma migrate deploy` on each release; serverless-friendly because all state lives in Postgres.
 4. **Self-host** — the Docker image runs anywhere; put any reverse proxy in front.
 
 ## 9. Scaling notes

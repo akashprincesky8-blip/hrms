@@ -2,10 +2,11 @@ import { z } from "zod";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
 import { getCompanySettings } from "@/lib/attendance";
-import { DEFAULT_OT_RULES, DEFAULT_LATE_RULES } from "@/lib/rules";
+import { DEFAULT_OT_RULES, DEFAULT_LATE_RULES, DEFAULT_PAYROLL_RULES } from "@/lib/rules";
+import { writeAudit } from "@/lib/audit";
 
 export const GET = handle(async () => {
-  const session = await requireAuth();
+  const session = await requireAuth(["ADMIN", "HR", "MANAGER"]);
   const company = await db.company.findUnique({
     where: { id: session.companyId },
     include: { locations: true, settings: true },
@@ -39,6 +40,23 @@ const lateRulesSchema = z.object({
   allowRegularization: z.boolean(),
 });
 
+const payrollRulesSchema = z.object({
+  workingDaysPerMonth: z.number().int().min(1).max(31),
+  hoursPerDay: z.number().min(1).max(24),
+  countryPreset: z.enum(["IN", "NONE"]),
+  pfWageCeiling: z.number().min(0),
+  pfEmployeeRate: z.number().min(0).max(100),
+  esiGrossCeiling: z.number().min(0),
+  esiEmployeeRate: z.number().min(0).max(100),
+  ptAnnualSlabs: z.array(z.object({ from: z.number().min(0), to: z.number().positive(), monthly: z.number().min(0) })).max(20),
+  tdsSlabs: z.array(z.object({ upto: z.number().positive(), rate: z.number().min(0).max(100) })).max(20),
+  standardDeduction: z.number().min(0),
+});
+
+const timezoneSchema = z.string().min(1).max(80).refine((value) => {
+  try { new Intl.DateTimeFormat("en", { timeZone: value }).format(); return true; } catch { return false; }
+}, "Invalid IANA timezone");
+
 const billingSchema = z.object({
   companyGstin: z.string().max(15).optional(),
   companyStateCode: z.string().max(2).optional(),
@@ -58,9 +76,12 @@ const billingSchema = z.object({
 
 const patchSchema = z.object({
   name: z.string().min(1).optional(),
+  timezone: timezoneSchema.optional(),
+  enforceGeoFence: z.boolean().optional(),
   weekOffDay: z.number().int().min(0).max(6).optional(),
   otRules: otRulesSchema.optional(),
   lateRules: lateRulesSchema.optional(),
+  payrollRules: payrollRulesSchema.optional(),
   billing: billingSchema.optional(),
 });
 
@@ -70,8 +91,11 @@ export const PATCH = handle(async (req: Request) => {
   if (!parsed.success) return jsonError("Invalid settings");
 
   const d = parsed.data;
-  if (d.name) {
-    await db.company.update({ where: { id: session.companyId }, data: { name: d.name } });
+  if (d.name || d.timezone) {
+    await db.company.update({
+      where: { id: session.companyId },
+      data: { ...(d.name ? { name: d.name } : {}), ...(d.timezone ? { timezone: d.timezone } : {}) },
+    });
   }
 
   await db.companySettings.upsert({
@@ -80,18 +104,22 @@ export const PATCH = handle(async (req: Request) => {
       companyId: session.companyId,
       otRuleJson: { ...DEFAULT_OT_RULES, ...(d.otRules ?? {}) },
       lateRuleJson: { ...DEFAULT_LATE_RULES, ...(d.lateRules ?? {}) },
-      payrollJson: {},
+      payrollJson: { ...DEFAULT_PAYROLL_RULES, ...(d.payrollRules ?? {}) },
+      enforceGeoFence: d.enforceGeoFence ?? false,
       weekOffDays: d.weekOffDay ?? 0,
       ...(d.billing ? { billingJson: d.billing } : {}),
     },
     update: {
       ...(d.otRules ? { otRuleJson: d.otRules } : {}),
       ...(d.lateRules ? { lateRuleJson: d.lateRules } : {}),
+      ...(d.payrollRules ? { payrollJson: d.payrollRules } : {}),
+      ...(d.enforceGeoFence !== undefined ? { enforceGeoFence: d.enforceGeoFence } : {}),
       ...(d.weekOffDay !== undefined ? { weekOffDays: d.weekOffDay } : {}),
       ...(d.billing ? { billingJson: d.billing } : {}),
     },
   });
 
+  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "SETTINGS_UPDATED", entity: "CompanySettings", meta: { fields: Object.keys(d) } });
   const settings = await getCompanySettings(session.companyId);
   return Response.json({ settings });
 });

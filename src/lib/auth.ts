@@ -1,21 +1,19 @@
 import { SignJWT, jwtVerify } from "jose";
 import { cookies } from "next/headers";
 import { db } from "./db";
+import { sessionSecret } from "./session-secret";
 import type { Role } from "@prisma/client";
 
 export const SESSION_COOKIE = "nupurhrms_session";
 
-const secret = new TextEncoder().encode(
-  process.env.SESSION_SECRET || "nupurhrms-dev-secret-change-in-production"
-);
-
 export interface SessionPayload {
-  sub: string; // user id
+  sub: string;
   email: string;
   role: Role;
   companyId: string;
   employeeId?: string;
   name: string;
+  mustChangePassword?: boolean;
 }
 
 export async function signSession(payload: SessionPayload): Promise<string> {
@@ -23,34 +21,41 @@ export async function signSession(payload: SessionPayload): Promise<string> {
     .setProtectedHeader({ alg: "HS256" })
     .setIssuedAt()
     .setExpirationTime("7d")
-    .sign(secret);
+    .sign(sessionSecret());
 }
 
 export async function verifySessionToken(token: string): Promise<SessionPayload | null> {
   try {
-    const { payload } = await jwtVerify(token, secret);
+    const { payload } = await jwtVerify(token, sessionSecret());
     return payload as unknown as SessionPayload;
   } catch {
     return null;
   }
 }
 
-/** Read the session from cookies (server components / route handlers). */
+/** Verify the signed cookie only. Authorization must use getFreshSession/requireAuth. */
 export async function getSession(): Promise<SessionPayload | null> {
   const store = await cookies();
   const token = store.get(SESSION_COOKIE)?.value;
-  if (!token) return null;
-  return verifySessionToken(token);
+  return token ? verifySessionToken(token) : null;
 }
 
-/** Load the fresh user record (checks isActive). */
-export async function getSessionUser() {
-  const session = await getSession();
-  if (!session) return null;
+/** Re-read role, company, employee link and active status on every authorized request. */
+export async function getFreshSession(): Promise<SessionPayload | null> {
+  const claims = await getSession();
+  if (!claims) return null;
   const user = await db.user.findUnique({
-    where: { id: session.sub },
+    where: { id: claims.sub },
     include: { employee: true },
   });
-  if (!user || !user.isActive) return null;
-  return user;
+  if (!user?.isActive) return null;
+  return {
+    sub: user.id,
+    email: user.email,
+    role: user.role,
+    companyId: user.companyId,
+    employeeId: user.employee?.id,
+    name: user.employee ? `${user.employee.firstName} ${user.employee.lastName}` : user.email,
+    mustChangePassword: user.mustChangePassword,
+  };
 }

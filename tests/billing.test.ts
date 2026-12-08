@@ -114,6 +114,10 @@ describe("invoice numbering", () => {
   it("starts at 1 for a fresh financial year", () => {
     expect(nextInvoiceNumber(new Date("2026-12-07"), "INV", ["INV-2025-26-0042"])).toBe("INV-2026-27-0001");
   });
+
+  it("treats regex characters in a configured prefix literally", () => {
+    expect(nextInvoiceNumber(new Date("2026-12-07"), "INV+", ["INV+-2026-27-0007"])).toBe("INV+-2026-27-0008");
+  });
 });
 
 describe("amount in words", () => {

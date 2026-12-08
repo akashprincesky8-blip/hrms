@@ -2,8 +2,8 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { Banknote, Play, FileText, Download, Printer } from "lucide-react";
-import { api, post, downloadCsv } from "@/lib/client";
-import { Card, Badge, Spinner, Modal, Field, EmptyState, statusTone } from "@/components/ui";
+import { api, post, del, downloadCsv } from "@/lib/client";
+import { Card, Badge, Spinner, Modal, EmptyState } from "@/components/ui";
 import { fmtMoney, currentMonth, fmtDate } from "@/lib/utils";
 
 interface Run {
@@ -73,6 +73,12 @@ export default function PayrollPage() {
     setRunning(false);
   }
 
+  async function removeFailedRun(id: string) {
+    if (!window.confirm("Delete this failed payroll run so the month can be retried?")) return;
+    try { await del(`/api/payroll/run?id=${encodeURIComponent(id)}`); await load(); }
+    catch (error) { setError(error instanceof Error ? error.message : "Could not delete run"); }
+  }
+
   function exportCsv() {
     downloadCsv(`payslips-${month}.csv`, payslips.map((p) => ({
       Month: month,
@@ -132,6 +138,7 @@ export default function PayrollPage() {
                 {r.totalsJson?.employees ?? 0} employees · net {fmtMoney(r.totalsJson?.totalNet ?? 0)}
                 {r.totalsJson?.totalOtPay ? ` · OT ${fmtMoney(r.totalsJson.totalOtPay)}` : ""}
               </p>
+              {r.status === "FAILED" && <button className="mt-2 text-xs font-medium text-red-600" onClick={() => removeFailedRun(r.id)}>Delete and retry</button>}
             </Card>
           ))}
         </div>

@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { Clock, Timer, CalendarX, UserX, Sparkles, PartyPopper, CheckCircle2 } from "lucide-react";
+import { Timer, Sparkles, PartyPopper, CheckCircle2 } from "lucide-react";
 import { api } from "@/lib/client";
 import { Card, StatCard, Badge, Spinner, statusTone } from "@/components/ui";
 import { fmtTime, fmtMinutes, fmtDate } from "@/lib/utils";

@@ -20,9 +20,10 @@ describe("shift window", () => {
     expect(parseHHMM("22:30")).toBe(1350);
   });
 
-  it("handles overnight shifts", () => {
+  it("handles overnight shifts and subtracts unpaid breaks", () => {
     const w = shiftWindow("22:00", "06:30");
     expect(w.scheduledMinutes).toBe(510); // 8.5h
+    expect(shiftWindow("09:00", "18:00", 60).scheduledMinutes).toBe(480);
   });
 });
 
@@ -104,10 +105,23 @@ describe("LateArrivalEngine", () => {
   });
 
   it("aggregates a month and triggers half-day LOP", () => {
-    const summary = aggregateLateMonth([15, 0, 20, 12, 0, 18], DEFAULT_LATE_RULES, 1000);
+    const summary = aggregateLateMonth([15, 0, 20, 12, 0, 18], { ...DEFAULT_LATE_RULES, deductionType: "HALF_DAY" }, 1000);
     expect(summary.lateMarks).toBe(4);
     expect(summary.halfDayTriggered).toBe(true); // ≥ 3 marks
     expect(summary.deductionAmount).toBe(500); // half of daily rate
+  });
+
+  it("does not deduct when deduction type is NONE", () => {
+    const summary = aggregateLateMonth([15, 20, 12], { ...DEFAULT_LATE_RULES, deductionType: "NONE" }, 1000);
+    expect(summary.halfDayTriggered).toBe(true);
+    expect(summary.deductionAmount).toBe(0);
+  });
+
+  it("uses the company timezone for late-arrival math", () => {
+    const checkIn = new Date("2026-01-05T03:42:00.000Z"); // 09:12 Asia/Kolkata
+    const result = computeLateArrival(parseHHMM("09:00"), checkIn, DEFAULT_LATE_RULES, 0, "Asia/Kolkata");
+    expect(result.lateMinutes).toBe(12);
+    expect(result.effectiveLateMinutes).toBe(2);
   });
 });
 
@@ -142,11 +156,24 @@ describe("PayrollEngine", () => {
     expect(Math.round(r.netPay)).toBe(Math.round(r.grossEarnings - r.totalDeductions));
   });
 
-  it("applies LOP proportionally", () => {
-    const r = computePayroll({ ...input, lopDays: 1 });
-    const full = computePayroll(input);
-    expect(r.grossEarnings).toBeLessThan(full.grossEarnings);
-    expect(r.lopDays).toBe(1);
+  it("deducts LOP exactly once at the gross daily rate", () => {
+    const globalInput = { ...input, rules: { ...DEFAULT_PAYROLL_RULES, countryPreset: "NONE" as const } };
+    const result = computePayroll({ ...globalInput, lopDays: 1 });
+    const full = computePayroll(globalInput);
+    expect(result.grossEarnings).toBe(full.grossEarnings);
+    expect(result.lines.find((line) => line.code === "LOP")?.amount).toBeCloseTo(input.gross / 26, 2);
+    expect(result.netPay).toBeCloseTo(full.netPay - input.gross / 26, 2);
+    expect(result.lopDays).toBe(1);
+  });
+
+  it("calculates mixed-rate overtime by duration instead of averaging logs", () => {
+    const result = computePayroll({
+      ...input,
+      otMinutes: 180,
+      otBuckets: [{ minutes: 60, multiplier: 1.5 }, { minutes: 120, multiplier: 2 }],
+    });
+    const hourly = input.gross / 26 / 8;
+    expect(result.otPay).toBeCloseTo(hourly * (1 * 1.5 + 2 * 2), 2);
   });
 
   it("skips statutory deductions for global preset", () => {
@@ -199,13 +226,13 @@ describe("helpers", () => {
 
   it("derives month boundaries", () => {
     const start = monthStart("2026-02");
-    expect(start.getMonth()).toBe(1);
-    expect(start.getDate()).toBe(1);
+    expect(start.getUTCMonth()).toBe(1);
+    expect(start.getUTCDate()).toBe(1);
     const end = monthEnd("2026-02"); // non-leap 2026 → Feb 28 23:59:59.999
-    expect(end.getMonth()).toBe(1);
-    expect(end.getDate()).toBe(28);
+    expect(end.getUTCMonth()).toBe(1);
+    expect(end.getUTCDate()).toBe(28);
     const endLeap = monthEnd("2028-02"); // leap year → Feb 29
-    expect(endLeap.getDate()).toBe(29);
+    expect(endLeap.getUTCDate()).toBe(29);
   });
 
   it("formats minutes compactly", () => {

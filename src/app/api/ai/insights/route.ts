@@ -1,9 +1,10 @@
 import { z } from "zod";
 import { handle, requireAuth, jsonError } from "@/lib/api";
-import { rateLimit, clientIp } from "@/lib/ratelimit";
+import { clientIp } from "@/lib/ratelimit";
+import { sharedRateLimit } from "@/lib/ratelimit-server";
 import { aiComplete, buildInsightsPrompt, type InsightType } from "@/lib/ai";
 import { buildReportRows } from "@/lib/reports";
-import { currentMonth } from "@/lib/utils";
+import { monthSchema } from "@/lib/validation";
 
 /**
  * POST /api/ai/insights — narrative analysis of a monthly report.
@@ -12,14 +13,14 @@ import { currentMonth } from "@/lib/utils";
  */
 
 const insightsSchema = z.object({
-  month: z.string().regex(/^\d{4}-\d{2}$/, "Month must be YYYY-MM"),
+  month: monthSchema,
   type: z.enum(["attendance", "late", "overtime"]).default("attendance"),
 });
 
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR", "MANAGER"]);
 
-  const limit = rateLimit(`ai-insights:${session.sub}:${clientIp(req)}`, 6, 60_000);
+  const limit = await sharedRateLimit(`ai-insights:${session.sub}:${clientIp(req)}`, 6, 60_000);
   if (!limit.allowed) {
     return Response.json(
       { error: `Too many AI requests — try again in ${limit.retryAfterSeconds}s` },

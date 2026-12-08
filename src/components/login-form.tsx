@@ -19,8 +19,8 @@ export default function LoginForm() {
     setBusy(true);
     setError(null);
     try {
-      await post("/api/auth/login", { email, password });
-      router.replace("/dashboard");
+      const result = await post<{ user: { mustChangePassword?: boolean } }>("/api/auth/login", { email, password });
+      router.replace(result.user.mustChangePassword ? "/change-password" : "/dashboard");
       router.refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Login failed");
