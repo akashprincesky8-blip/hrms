@@ -180,8 +180,12 @@ function threeDigits(n: number): string {
 export function amountInWordsINR(value: number): string {
   const negative = value < 0;
   const abs = Math.abs(value);
-  const rupees = Math.floor(abs);
-  const paise = Math.round((abs - rupees) * 100);
+  let rupees = Math.floor(abs);
+  let paise = Math.round((abs - rupees) * 100);
+  if (paise === 100) { // e.g. 2.996 rounds the paise up into a whole rupee
+    rupees += 1;
+    paise = 0;
+  }
 
   const parts: string[] = [];
   if (rupees === 0 && paise === 0) return "Zero Rupees Only";

@@ -12,6 +12,22 @@ export const GET = handle(async () => {
     include: { locations: true, settings: true },
   });
   const settings = await getCompanySettings(session.companyId);
+  if (session.role === "MANAGER") {
+    // Managers may view policy settings read-only, but billingJson holds the
+    // bank/GSTIN/Tally endpoint and locations hold precise geo-fence coords.
+    const { locations, settings: companySettings, ...companyRest } = company ?? { locations: [], settings: null };
+    const safeSettings = companySettings ? { ...companySettings, billingJson: {} } : companySettings;
+    return Response.json({
+      company: {
+        ...companyRest,
+        locations: locations.map(({ latitude: _lat, longitude: _lng, ...rest }) => { void _lat; void _lng; return rest; }),
+        settings: safeSettings,
+      },
+      settings,
+      billing: {},
+      viewer: { role: session.role },
+    });
+  }
   return Response.json({ company, settings, billing: company?.settings?.billingJson ?? {}, viewer: { role: session.role } });
 });
 

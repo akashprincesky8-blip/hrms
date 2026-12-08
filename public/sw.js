@@ -1,9 +1,15 @@
 /* NupurHRMS service worker — static assets only; authenticated HTML is never persisted. */
-const STATIC_CACHE = "nupurhrms-static-v3";
+const STATIC_CACHE = "nupurhrms-static-v4";
 const PRECACHE = ["/manifest.json", "/icons/icon-192.png", "/icons/icon-512.png"];
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(STATIC_CACHE).then((cache) => cache.addAll(PRECACHE)).then(() => self.skipWaiting()));
+  // Cache each asset independently: cache.addAll rejects as a whole if one
+  // URL 404s (e.g. icons not generated), which would abort SW installation.
+  event.waitUntil(
+    caches.open(STATIC_CACHE)
+      .then((cache) => Promise.allSettled(PRECACHE.map((url) => cache.add(url))))
+      .then(() => self.skipWaiting()),
+  );
 });
 
 self.addEventListener("activate", (event) => {

@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { handle, requireAuth, jsonError } from "@/lib/api";
-import { getCompanySettings, isHoliday } from "@/lib/attendance";
+import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
+import { getCompanySettings, isDateInLockedPayroll, isHoliday, PAYROLL_LOCKED_MESSAGE } from "@/lib/attendance";
 import { isWeekOff, roundTo } from "@/lib/rules";
 import { monthStart, weekStart } from "@/lib/utils";
 import { writeAudit } from "@/lib/audit";
@@ -39,39 +39,63 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
     otType = "NIGHT";
   }
 
-  let minutes = actualMinutes ?? (log.actualMinutes || log.plannedMinutes || 0);
-  if (status === "APPROVED") {
-    minutes = roundTo(minutes, settings.otRules.roundingMinutes);
-    if (minutes < settings.otRules.minMinutesPerBlock) return jsonError("Approved overtime is below the minimum block");
-    const payable = ["APPROVED", "PAID"] as never[];
-    const [weekUsed, monthUsed] = await Promise.all([
-      db.overtimeLog.aggregate({
-        where: { companyId: session.companyId, employeeId: log.employeeId, id: { not: id }, date: { gte: weekStart(log.date), lte: log.date }, status: { in: payable } },
-        _sum: { actualMinutes: true },
-      }),
-      db.overtimeLog.aggregate({
-        where: { companyId: session.companyId, employeeId: log.employeeId, id: { not: id }, date: { gte: monthStart(log.date.toISOString().slice(0, 7)), lte: log.date }, status: { in: payable } },
-        _sum: { actualMinutes: true },
-      }),
-    ]);
-    minutes = Math.min(
-      minutes,
-      settings.otRules.dailyCapHours * 60,
-      Math.max(0, settings.otRules.weeklyCapHours * 60 - (weekUsed._sum.actualMinutes ?? 0)),
-      Math.max(0, settings.otRules.monthlyCapHours * 60 - (monthUsed._sum.actualMinutes ?? 0)),
-    );
-    if (minutes <= 0) return jsonError("The configured overtime cap has already been reached");
-  }
+  if (await isDateInLockedPayroll(session.companyId, log.date)) return jsonError(PAYROLL_LOCKED_MESSAGE, 409);
 
-  const updated = await db.overtimeLog.update({
-    where: { id },
-    data: {
-      status, approvedById: session.employeeId, approvedAt: new Date(),
-      actualMinutes: status === "APPROVED" ? minutes : log.actualMinutes,
-      multiplier, otType, reason: note ?? log.reason,
-    },
-    include: { employee: { select: { firstName: true, lastName: true } } },
+  // Claim + cap check inside one Serializable transaction so two approvers
+  // cannot both pass the weekly/monthly cap with stale aggregates.
+  const result = await db.$transaction(async (tx) => {
+    const claim = await tx.overtimeLog.updateMany({
+      where: { id, status: { in: ["PENDING", "AUTO_DRAFT"] } },
+      data: { status: "APPROVED", approvedById: session.employeeId, approvedAt: new Date() },
+    });
+    if (claim.count === 0) return { conflict: true as const };
+
+    let approvedMinutes = log.actualMinutes;
+    if (status === "APPROVED") {
+      approvedMinutes = roundTo(actualMinutes ?? (log.actualMinutes || log.plannedMinutes || 0), settings.otRules.roundingMinutes);
+      if (approvedMinutes < settings.otRules.minMinutesPerBlock) throw new Error("OT_MINIMUM");
+      const payable = ["APPROVED", "PAID"] as never[];
+      const [weekUsed, monthUsed] = await Promise.all([
+        tx.overtimeLog.aggregate({
+          where: { companyId: session.companyId, employeeId: log.employeeId, id: { not: id }, date: { gte: weekStart(log.date), lte: log.date }, status: { in: payable } },
+          _sum: { actualMinutes: true },
+        }),
+        tx.overtimeLog.aggregate({
+          where: { companyId: session.companyId, employeeId: log.employeeId, id: { not: id }, date: { gte: monthStart(log.date.toISOString().slice(0, 7)), lte: log.date }, status: { in: payable } },
+          _sum: { actualMinutes: true },
+        }),
+      ]);
+      approvedMinutes = Math.min(
+        approvedMinutes,
+        settings.otRules.dailyCapHours * 60,
+        Math.max(0, settings.otRules.weeklyCapHours * 60 - (weekUsed._sum.actualMinutes ?? 0)),
+        Math.max(0, settings.otRules.monthlyCapHours * 60 - (monthUsed._sum.actualMinutes ?? 0)),
+      );
+      if (approvedMinutes <= 0) throw new Error("OT_CAP");
+    }
+
+    const updatedLog = await tx.overtimeLog.update({
+      where: { id },
+      data: {
+        status, approvedById: session.employeeId, approvedAt: new Date(),
+        actualMinutes: status === "APPROVED" ? approvedMinutes : log.actualMinutes,
+        multiplier, otType, reason: note ?? log.reason,
+      },
+      include: { employee: { select: { firstName: true, lastName: true } } },
+    });
+    return { conflict: false as const, log: updatedLog };
+  }, { isolationLevel: "Serializable" }).catch((error: unknown) => {
+    if (error instanceof Error && error.message === "OT_MINIMUM") {
+      throw new ApiError(400, "Approved overtime is below the minimum block");
+    }
+    if (error instanceof Error && error.message === "OT_CAP") {
+      throw new ApiError(400, "The configured overtime cap has already been reached");
+    }
+    throw error;
   });
+
+  if (result.conflict) return jsonError("This overtime entry can no longer be reviewed", 409);
+  const updated = result.log;
   await writeAudit({
     companyId: session.companyId, userId: session.sub, action: `OVERTIME_${status}`,
     entity: "OvertimeLog", entityId: id, meta: { actualMinutes: updated.actualMinutes },

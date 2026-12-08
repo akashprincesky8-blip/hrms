@@ -77,7 +77,10 @@ export async function buildReportRows(companyId: string, month: string, type: Re
     } else {
       rows.push({
         ...base, present, absent, onLeave, halfDays,
-        lateMarks: records.filter((record) => record.status === "LATE").length,
+        // Count by effective late minutes, not status alone: a HALF_DAY
+        // record (worked <50%) can also carry late minutes, and payroll
+        // deducts on minutes — the summary should agree with the late report.
+        lateMarks: records.filter((record) => Math.max(0, record.lateMinutes - settings.lateRules.graceMinutes) > 0).length,
         otHours: Math.round((otMinutes / 60) * 10) / 10,
         totalWorkedHours: Math.round((workedMinutes / 60) * 10) / 10,
       });

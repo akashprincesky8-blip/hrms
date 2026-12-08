@@ -71,6 +71,20 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   });
   if (!existing) return jsonError("Employee not found", 404);
 
+  // Referenced org records must belong to this company — otherwise HR could
+  // attach another tenant's department/shift/manager by guessing its id.
+  if (d.managerId === id) return jsonError("An employee cannot report to themselves");
+  const [departmentCount, designationCount, locationCount, managerCount, shiftCount] = await Promise.all([
+    d.departmentId ? db.department.count({ where: { id: d.departmentId, companyId: session.companyId } }) : Promise.resolve(1),
+    d.designationId ? db.designation.count({ where: { id: d.designationId, companyId: session.companyId } }) : Promise.resolve(1),
+    d.locationId ? db.location.count({ where: { id: d.locationId, companyId: session.companyId } }) : Promise.resolve(1),
+    d.managerId ? db.employee.count({ where: { id: d.managerId, companyId: session.companyId } }) : Promise.resolve(1),
+    d.defaultShiftId ? db.shiftType.count({ where: { id: d.defaultShiftId, companyId: session.companyId } }) : Promise.resolve(1),
+  ]);
+  if (!departmentCount || !designationCount || !locationCount || !managerCount || !shiftCount) {
+    return jsonError("Referenced department, designation, location, manager, or shift does not belong to this company", 400);
+  }
+
   const employee = await db.employee.update({
     where: { id },
     data: {
@@ -85,7 +99,11 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   if (existing.userId && d.status && d.status !== existing.status) {
     await db.user.update({
       where: { id: existing.userId },
-      data: { isActive: d.status !== "EXITED" },
+      data: {
+        isActive: d.status !== "EXITED",
+        // Exiting revokes outstanding sessions immediately.
+        ...(d.status === "EXITED" ? { tokenVersion: { increment: 1 } } : {}),
+      },
     });
   }
 
@@ -115,7 +133,7 @@ export const DELETE = handle<Ctx>(async (_req, ctx) => {
       data: { status: "EXITED", dateOfLeaving: dateOnlyInTimeZone(new Date(), settings.timezone) },
     }),
     ...(employee.userId
-      ? [db.user.update({ where: { id: employee.userId }, data: { isActive: false } })]
+      ? [db.user.update({ where: { id: employee.userId }, data: { isActive: false, tokenVersion: { increment: 1 } } })]
       : []),
   ]);
 

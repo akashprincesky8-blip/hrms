@@ -1,9 +1,10 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
-import { getCompanySettings } from "@/lib/attendance";
+import { getCompanySettings, isDateInLockedPayroll, PAYROLL_LOCKED_MESSAGE } from "@/lib/attendance";
 import { monthStart, monthEnd, currentMonth, parseDateOnly } from "@/lib/utils";
 import { dateOnlySchema, validMonth } from "@/lib/validation";
+import { writeAudit } from "@/lib/audit";
 
 /** GET: my OT logs + policy + (for approvers) the pending queue. */
 export const GET = handle(async (req: Request) => {
@@ -70,6 +71,7 @@ export const POST = handle(async (req: Request) => {
 
   const d = parsed.data;
   const date = parseDateOnly(d.date)!;
+  if (await isDateInLockedPayroll(session.companyId, date)) return jsonError(PAYROLL_LOCKED_MESSAGE, 409);
 
   const existing = await db.overtimeLog.findUnique({
     where: { employeeId_date: { employeeId: session.employeeId, date } },
@@ -89,5 +91,10 @@ export const POST = handle(async (req: Request) => {
       status: "PENDING",
     },
   });
+  await writeAudit({
+    companyId: session.companyId, userId: session.sub, action: "OVERTIME_REQUESTED",
+    entity: "OvertimeLog", entityId: log.id, meta: { plannedMinutes: d.plannedMinutes },
+  });
+
   return Response.json({ log }, { status: 201 });
 });

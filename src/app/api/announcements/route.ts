@@ -1,13 +1,14 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
+import { visibleAnnouncementsWhere, writeAudit } from "@/lib/audit";
 
 /** Company announcements — shown on every employee's dashboard. */
 
 export const GET = handle(async () => {
   const session = await requireAuth();
   const announcements = await db.announcement.findMany({
-    where: { companyId: session.companyId },
+    where: await visibleAnnouncementsWhere(session.companyId, session.employeeId ?? null, session.role),
     orderBy: { publishedAt: "desc" },
     take: 20,
   });
@@ -30,6 +31,10 @@ export const POST = handle(async (req: Request) => {
   if (d.audience === "DEPARTMENT" && !d.departmentId) {
     return jsonError("Select a department for department-scoped announcements");
   }
+  if (d.audience === "DEPARTMENT" && d.departmentId) {
+    const department = await db.department.findFirst({ where: { id: d.departmentId, companyId: session.companyId } });
+    if (!department) return jsonError("Department not found", 404);
+  }
 
   const announcement = await db.announcement.create({
     data: {
@@ -41,6 +46,11 @@ export const POST = handle(async (req: Request) => {
       createdById: session.sub,
     },
   });
+  await writeAudit({
+    companyId: session.companyId, userId: session.sub, action: "ANNOUNCEMENT_CREATED",
+    entity: "Announcement", entityId: announcement.id, meta: { audience: d.audience },
+  });
+
   return Response.json({ announcement }, { status: 201 });
 });
 
@@ -55,5 +65,6 @@ export const DELETE = handle(async (req: Request) => {
   }
 
   await db.announcement.delete({ where: { id } });
+  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "ANNOUNCEMENT_DELETED", entity: "Announcement", entityId: id });
   return Response.json({ ok: true });
 });

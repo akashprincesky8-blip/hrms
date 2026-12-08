@@ -6,6 +6,7 @@ import { aggregateLateMonth, computePayroll, type SalaryComponent } from "@/lib/
 import { addCalendarDays, currentMonth, monthEnd, monthStart, weekStart } from "@/lib/utils";
 import { monthSchema } from "@/lib/validation";
 import { writeAudit } from "@/lib/audit";
+import { logError } from "@/lib/logger";
 import { z } from "zod";
 
 const runSchema = z.object({ month: monthSchema });
@@ -19,7 +20,10 @@ export const DELETE = handle(async (req: Request) => {
   if (!id) return jsonError("Run id is required");
   const run = await db.payrollRun.findFirst({ where: { id, companyId: session.companyId } });
   if (!run) return jsonError("Payroll run not found", 404);
-  const staleProcessing = run.status === "PROCESSING" && Date.now() - run.createdAt.getTime() > 30 * 60 * 1000;
+  // A PROCESSING run is stale only when its heartbeat (updatedAt, refreshed
+  // as processing progresses) has been quiet for 30 minutes.
+  const lastActivity = run.updatedAt ?? run.createdAt;
+  const staleProcessing = run.status === "PROCESSING" && Date.now() - lastActivity.getTime() > 30 * 60 * 1000;
   if (!(["DRAFT", "FAILED"].includes(run.status) || staleProcessing)) {
     return jsonError("Only draft, failed, or stale processing runs can be deleted", 409);
   }
@@ -39,7 +43,15 @@ export const POST = handle(async (req: Request) => {
   }
 
   const existing = await db.payrollRun.findUnique({ where: { companyId_month: { companyId: session.companyId, month } } });
-  if (existing) return jsonError(`Payroll for ${month} already exists (status: ${existing.status})`, 409);
+  if (existing) {
+    // A PROCESSING run whose heartbeat went quiet for 30 minutes is assumed
+    // crashed (its payslips only commit in the final transaction); clear it
+    // so HR can retry instead of being blocked forever.
+    const lastActivity = existing.updatedAt ?? existing.createdAt;
+    const stale = existing.status === "PROCESSING" && Date.now() - lastActivity.getTime() > 30 * 60 * 1000;
+    if (!stale) return jsonError(`Payroll for ${month} already exists (status: ${existing.status})`, 409);
+    await db.payrollRun.delete({ where: { id: existing.id } });
+  }
 
   const run = await db.payrollRun.create({ data: { companyId: session.companyId, month, status: "PROCESSING" } });
   const start = monthStart(month);
@@ -145,19 +157,29 @@ export const POST = handle(async (req: Request) => {
         .reduce((sum, component) => sum + (component.calcType === "FIXED" ? component.value : basic * component.value / 100), 0);
       const records = attendanceByEmployee.get(employee.id) ?? [];
       const fullWorked = records.filter((row) => ["PRESENT", "LATE", "HOLIDAY"].includes(row.status)).length;
-      const halfWorked = records.filter((row) => row.status === "HALF_DAY").length * 0.5;
+      // Only actually-worked half days count as present: synthetic HALF_DAY
+      // rows materialized for half-day leave (workedMinutes = 0) are paid
+      // through paidLeaveDays below, and counting both would double-pay.
+      const halfWorked = records.filter((row) => row.status === "HALF_DAY" && row.workedMinutes > 0).length * 0.5;
       const presentDays = fullWorked + halfWorked;
+      // Days actually worked (workedMinutes > 0) must not also be paid as
+      // leave: a regularization can legitimately overwrite an ON_LEAVE
+      // record, and counting both would pay the day twice.
+      const workedDateSet = new Set(
+        records.filter((row) => row.workedMinutes > 0).map((row) => row.date.toISOString().slice(0, 10)),
+      );
       let paidLeaveDays = 0;
       for (const leave of (leaveByEmployee.get(employee.id) ?? []).filter((item) => item.leaveType.isPaid)) {
         if (leave.isHalfDay) {
-          if (leave.startDate >= start && leave.startDate <= lastDay) paidLeaveDays += 0.5;
+          const key = leave.startDate.toISOString().slice(0, 10);
+          if (leave.startDate >= start && leave.startDate <= lastDay && !workedDateSet.has(key)) paidLeaveDays += 0.5;
           continue;
         }
         const leaveStart = leave.startDate > start ? leave.startDate : start;
         const leaveEnd = leave.endDate < lastDay ? leave.endDate : lastDay;
         for (let day = leaveStart; day <= leaveEnd; day = addCalendarDays(day, 1)) {
           const key = day.toISOString().slice(0, 10);
-          if (day.getUTCDay() !== settings.weekOffDay && !allHolidaySet.has(key)) paidLeaveDays++;
+          if (day.getUTCDay() !== settings.weekOffDay && !allHolidaySet.has(key) && !workedDateSet.has(key)) paidLeaveDays++;
         }
       }
       const fullExpected = fullMonthWorkingDays.get(employee.id) ?? settings.payrollRules.workingDaysPerMonth;
@@ -210,6 +232,10 @@ export const POST = handle(async (req: Request) => {
       totalOt += result.otPay;
     }
 
+    // Refresh the PROCESSING heartbeat before the final transaction so the
+    // 30-minute staleness window measures inactivity, not total run time.
+    await db.payrollRun.update({ where: { id: run.id }, data: { status: "PROCESSING" } });
+
     const finalRun = await db.$transaction(async (tx) => {
       if (generatedAttendance.length) await tx.attendanceRecord.createMany({ data: generatedAttendance, skipDuplicates: true });
       if (payslipData.length) await tx.payslip.createMany({ data: payslipData });
@@ -240,7 +266,7 @@ export const POST = handle(async (req: Request) => {
     });
     return Response.json({ run: finalRun, payslips: payslipData.length, totalNet: Math.round(totalNet) });
   } catch (error) {
-    console.error("[payroll]", error);
+    logError("payroll", error, { month, companyId: session.companyId });
     await db.payrollRun.update({
       where: { id: run.id },
       data: { status: "FAILED", totalsJson: { error: "Payroll processing failed; review server logs and retry after deleting this failed run." } },

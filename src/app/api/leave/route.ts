@@ -1,9 +1,11 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
-import { getCompanySettings } from "@/lib/attendance";
+import { getCompanySettings, isRangeInLockedPayroll, PAYROLL_LOCKED_MESSAGE } from "@/lib/attendance";
 import { dateOnlySchema } from "@/lib/validation";
 import { addCalendarDays, parseDateOnly, todayISO } from "@/lib/utils";
+import { computeOpeningBalance } from "@/lib/leave";
+import { writeAudit } from "@/lib/audit";
 
 export const GET = handle(async () => {
   const session = await requireAuth();
@@ -45,6 +47,7 @@ export const POST = handle(async (req: Request) => {
   if (end < start) return jsonError("End date must be on or after start date");
   if (start.getUTCFullYear() !== end.getUTCFullYear()) return jsonError("A leave request cannot span calendar years; submit one request per year");
   if (input.isHalfDay && start.getTime() !== end.getTime()) return jsonError("Half-day leave must use the same start and end date");
+  if (await isRangeInLockedPayroll(session.companyId, start, end)) return jsonError(PAYROLL_LOCKED_MESSAGE, 409);
 
   const [leaveType, settings, holidays, overlap] = await Promise.all([
     db.leaveType.findFirst({ where: { id: input.leaveTypeId, companyId: session.companyId } }),
@@ -75,8 +78,37 @@ export const POST = handle(async (req: Request) => {
       where: { employeeId_leaveTypeId_year: { employeeId: session.employeeId!, leaveTypeId: leaveType.id, year } },
     });
     if (!balance) {
+      // First balance of the year: apply monthly-accrual proration for
+      // mid-year joiners and carry forward last year's unused days.
+      const [employee, prior] = await Promise.all([
+        tx.employee.findUnique({ where: { id: session.employeeId! }, select: { dateOfJoining: true } }),
+        tx.leaveBalance.findUnique({
+          where: { employeeId_leaveTypeId_year: { employeeId: session.employeeId!, leaveTypeId: leaveType.id, year: year - 1 } },
+        }),
+      ]);
+      const opening = computeOpeningBalance(
+        {
+          annualQuota: Number(leaveType.annualQuota),
+          accrualPerMonth: Number(leaveType.accrualPerMonth),
+          isCarryForward: leaveType.isCarryForward,
+          maxCarryForward: Number(leaveType.maxCarryForward),
+        },
+        year,
+        employee?.dateOfJoining ?? new Date(Date.UTC(year, 0, 1)),
+        prior
+          ? {
+              entitled: Number(prior.entitled),
+              carriedForward: Number(prior.carriedForward),
+              used: Number(prior.used),
+              pending: Number(prior.pending),
+            }
+          : null,
+      );
       balance = await tx.leaveBalance.create({
-        data: { employeeId: session.employeeId!, leaveTypeId: leaveType.id, year, entitled: leaveType.annualQuota },
+        data: {
+          employeeId: session.employeeId!, leaveTypeId: leaveType.id, year,
+          entitled: opening.entitled, carriedForward: opening.carriedForward,
+        },
       });
     }
     const available = Number(balance.entitled) + Number(balance.carriedForward) - Number(balance.used) - Number(balance.pending);
@@ -97,6 +129,11 @@ export const POST = handle(async (req: Request) => {
       throw new ApiError(400, `Insufficient balance: available ${available} days`);
     }
     throw error;
+  });
+
+  await writeAudit({
+    companyId: session.companyId, userId: session.sub, action: "LEAVE_REQUESTED",
+    entity: "LeaveRequest", entityId: request.id, meta: { days: Number(request.days), leaveTypeId: leaveType.id },
   });
 
   return Response.json({ request }, { status: 201 });

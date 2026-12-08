@@ -7,6 +7,7 @@
  */
 
 import { ApiError } from "./errors";
+import { logError } from "./logger";
 
 export interface AiChatMessage {
   role: "user" | "assistant";
@@ -30,7 +31,7 @@ function getClient(): Promise<ZaiClient> {
   if (!clientPromise) {
     clientPromise = loadClient().catch((err) => {
       clientPromise = null; // allow a fresh attempt on the next request
-      console.error("[ai] SDK init failed:", err instanceof Error ? err.message : err);
+      logError("ai", err);
       throw err;
     });
   }
@@ -71,7 +72,7 @@ export async function aiComplete({ system, messages, timeoutMs = 45_000 }: AiCom
     if (!text) throw new Error("Empty AI response");
     return text;
   } catch (err) {
-    console.error("[ai] completion failed:", err instanceof Error ? err.message : err);
+    logError("ai", err);
     throw new ApiError(503, AI_UNAVAILABLE);
   } finally {
     if (timer) clearTimeout(timer);

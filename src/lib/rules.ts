@@ -132,6 +132,9 @@ export const DEFAULT_PAYROLL_RULES: PayrollRules = {
 
 /** Parse "HH:MM" → minutes since midnight */
 export function parseHHMM(hhmm: string): number {
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(hhmm)) {
+    throw new RangeError(`Invalid HH:MM time: ${hhmm}`);
+  }
   const [h, m] = hhmm.split(":").map(Number);
   return h * 60 + m;
 }
@@ -239,15 +242,37 @@ export interface LateComputation {
   isEscalation: boolean;
 }
 
+/**
+ * Grace minutes that apply to a punch: a shift's own grace (when the punch
+ * is tied to a shift with one configured) overrides the company default.
+ */
+export function graceMinutesForShift(shiftGraceMinutes: number | null | undefined, fallback: number): number {
+  return shiftGraceMinutes ?? fallback;
+}
+
+/** Effective (post-grace) late minutes for a stored raw late value. */
+export function effectiveLateMinutes(lateMinutes: number, graceMinutes: number): number {
+  return Math.max(0, lateMinutes - graceMinutes);
+}
+
 export function computeLateArrival(
   shiftStart: number,
   checkIn: Date,
   rules: LateRules,
   monthLateCountSoFar: number,
-  timeZone?: string
+  timeZone?: string,
+  /** Shift window end in minutes (may exceed 1440 for overnight shifts). */
+  shiftEnd?: number
 ): LateComputation {
   const inMinutes = minutesSinceMidnight(checkIn, timeZone);
-  const rawLate = Math.max(0, inMinutes - shiftStart);
+  // Overnight shifts: a check-in after midnight (e.g. 00:30 for a 22:00
+  // start) belongs to the previous evening's window, so unwrap it past
+  // midnight. Early-evening arrivals before the start stay unadjusted.
+  const adjusted =
+    shiftEnd !== undefined && shiftEnd > 24 * 60 && inMinutes < shiftEnd - 24 * 60
+      ? inMinutes + 24 * 60
+      : inMinutes;
+  const rawLate = Math.max(0, adjusted - shiftStart);
   const effective = Math.max(0, rawLate - rules.graceMinutes);
   const isLate = effective > 0;
   return {
@@ -353,7 +378,6 @@ export function computePayroll(input: PayrollInput): PayrollResult {
   const totalDays = r.workingDaysPerMonth;
   // Earnings remain at their full monthly value; LOP is represented exactly once
   // as a deduction line below so payslips remain auditable.
-  const payableFraction = 1;
   if (!input.components.some((component) => component.type === "EARNING" && component.code === "BASIC")) {
     lines.push({ code: "BASIC", name: "Basic Salary", type: "EARNING", amount: round2(input.basic) });
     grossEarnings += round2(input.basic);
@@ -362,7 +386,7 @@ export function computePayroll(input: PayrollInput): PayrollResult {
   for (const c of input.components) {
     if (c.type !== "EARNING") continue;
     const full = c.calcType === "FIXED" ? c.value : (input.basic * c.value) / 100;
-    const amount = round2(full * payableFraction);
+    const amount = round2(full);
     lines.push({ code: c.code, name: c.name, type: "EARNING", amount });
     grossEarnings += amount;
   }
@@ -409,7 +433,7 @@ export function computePayroll(input: PayrollInput): PayrollResult {
   for (const c of input.components) {
     if (c.type !== "DEDUCTION") continue;
     const full = c.calcType === "FIXED" ? c.value : (input.basic * c.value) / 100;
-    const amount = round2(full * payableFraction);
+    const amount = round2(full);
     if (amount > 0) deductions.push({ code: c.code, name: c.name, type: "DEDUCTION", amount });
   }
 
@@ -422,7 +446,9 @@ export function computePayroll(input: PayrollInput): PayrollResult {
   }
 
   const totalDeductions = round2(deductions.reduce((a, d) => a + d.amount, 0));
-  const netPay = round2(grossEarnings - totalDeductions);
+  // Net pay is floored at zero: deductions can never create a negative
+  // payslip (the excess is simply not recovered this month).
+  const netPay = Math.max(0, round2(grossEarnings - totalDeductions));
 
   return {
     lines: [...lines, ...deductions],
@@ -432,6 +458,9 @@ export function computePayroll(input: PayrollInput): PayrollResult {
     otPay,
     lopDays: input.lopDays,
     workedDays: round2(input.presentDays),
-    paidDays: round2(Math.max(0, totalDays - input.lopDays)),
+    // Paid days are the days actually paid for: present (incl. half-day
+    // fractions) plus paid leave. LOP normalization to the payroll
+    // denominator is the caller's job and is reported separately.
+    paidDays: round2(Math.max(0, input.presentDays + input.paidLeaveDays)),
   };
 }

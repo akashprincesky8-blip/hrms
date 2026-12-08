@@ -6,8 +6,14 @@ function safeKey(key: string): string {
   return createHash("sha256").update(key).digest("hex");
 }
 
+export interface SharedRateLimitOptions {
+  /** When false, only reads the bucket (no attempt is consumed). Default true. */
+  consume?: boolean;
+}
+
 /** PostgreSQL-backed limiter: consistent across replicas and process restarts. */
-export async function sharedRateLimit(key: string, max: number, windowMs: number): Promise<RateLimitResult> {
+export async function sharedRateLimit(key: string, max: number, windowMs: number, options?: SharedRateLimitOptions): Promise<RateLimitResult> {
+  const consume = options?.consume ?? true;
   const hashed = safeKey(key);
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
@@ -15,6 +21,15 @@ export async function sharedRateLimit(key: string, max: number, windowMs: number
         const now = new Date();
         const existing = await tx.rateLimitBucket.findUnique({ where: { key: hashed } });
         const expired = !existing || now.getTime() - existing.windowStart.getTime() >= windowMs;
+        if (!consume) {
+          const count = expired ? 0 : existing.count;
+          const allowed = count < max;
+          return {
+            allowed,
+            remaining: Math.max(0, max - count),
+            ...(allowed || expired ? {} : { retryAfterSeconds: Math.max(1, Math.ceil((existing.windowStart.getTime() + windowMs - now.getTime()) / 1000)) }),
+          };
+        }
         const bucket = expired
           ? await tx.rateLimitBucket.upsert({
               where: { key: hashed },

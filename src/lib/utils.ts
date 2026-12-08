@@ -5,9 +5,24 @@ export function cn(...parts: (string | false | null | undefined)[]): string {
 export const DATE_ONLY_RE = /^\d{4}-(0[1-9]|1[0-2])-([0-2]\d|3[01])$/;
 export const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 
+/** True when `timeZone` is a valid IANA name Intl accepts. */
+export function isValidTimeZone(timeZone: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en", { timeZone }).format();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Fall back to UTC instead of throwing RangeError on a corrupt stored tz. */
+export function sanitizeTimeZone(timeZone: string | undefined | null): string {
+  return timeZone && isValidTimeZone(timeZone) ? timeZone : "UTC";
+}
+
 function zonedPartMap(d: Date, timeZone: string): Record<string, string> {
   const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone,
+    timeZone: sanitizeTimeZone(timeZone),
     year: "numeric",
     month: "2-digit",
     day: "2-digit",

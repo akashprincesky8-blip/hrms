@@ -4,7 +4,8 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: nupurhrms
-      POSTGRES_PASSWORD: nupurhrms
+      # No default: set POSTGRES_PASSWORD in .env (compose fails fast otherwise).
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env to a long random value}
       POSTGRES_DB: nupurhrms
       TZ: UTC
     volumes:
@@ -23,7 +24,7 @@ services:
       db:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql://nupurhrms:nupurhrms@db:5432/nupurhrms?schema=public
+      DATABASE_URL: postgresql://nupurhrms:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env to a long random value}@db:5432/nupurhrms?schema=public
       SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET to at least 32 random characters}
       TZ: UTC
     command: ["npx", "prisma", "migrate", "deploy"]
@@ -38,7 +39,7 @@ services:
       migrate:
         condition: service_completed_successfully
     environment:
-      DATABASE_URL: postgresql://nupurhrms:nupurhrms@db:5432/nupurhrms?schema=public
+      DATABASE_URL: postgresql://nupurhrms:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env to a long random value}@db:5432/nupurhrms?schema=public
       SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET to at least 32 random characters}
       TZ: UTC
       TRUST_PROXY_HEADERS: "false"

@@ -211,6 +211,9 @@ model User {
   employee     Employee? @relation("UserEmployee")
   isActive     Boolean   @default(true)
   mustChangePassword Boolean @default(true)
+  // Bumped on password change/reset and deactivation: session JWTs carry the
+  // version they were issued with, so older tokens stop verifying.
+  tokenVersion Int       @default(0)
   lastLoginAt  DateTime?
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
@@ -350,8 +353,8 @@ model ShiftType {
   breakMinutes Int     @default(60)
   isNightShift Boolean @default(false)
   workingDays  Int     @default(6) // days per week
-  // OT multiplier default per shift (company-level rules take precedence)
-  otMultiplier Decimal @default(1.5) @db.Decimal(4, 2)
+  // OT multipliers live only in the company OT rules (src/lib/rules.ts);
+  // there is intentionally no per-shift multiplier column.
   color        String  @default("#4F46E5")
 
   assignments  ShiftAssignment[]
@@ -583,6 +586,9 @@ model PayrollRun {
   processedAt   DateTime?
   totalsJson    Json?
   createdAt     DateTime      @default(now())
+  // Heartbeat for PROCESSING runs: the payroll route touches this while
+  // working so a crashed run can be detected (and deleted) promptly.
+  updatedAt     DateTime      @updatedAt
 
   payslips Payslip[]
 

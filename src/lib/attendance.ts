@@ -4,6 +4,8 @@ import {
   aggregateLateMonth,
   computeLateArrival,
   computeOvertime,
+  effectiveLateMinutes,
+  graceMinutesForShift,
   isWeekOff,
   minutesSinceMidnight,
   shiftWindow,
@@ -14,7 +16,7 @@ import {
   type OvertimeRules,
   type PayrollRules,
 } from "./rules";
-import { minutesBetween, monthStart, weekStart } from "./utils";
+import { isValidTimeZone, minutesBetween, monthStart, weekStart } from "./utils";
 
 export interface ResolvedSettings {
   otRules: OvertimeRules;
@@ -42,7 +44,9 @@ export async function getCompanySettings(companyId: string): Promise<ResolvedSet
     lateRules: asRules<LateRules>(settings?.lateRuleJson, DEFAULT_LATE_RULES),
     payrollRules: asRules<PayrollRules>(settings?.payrollJson, { ...DEFAULT_PAYROLL_RULES, countryPreset }),
     weekOffDay: settings?.weekOffDays ?? 0,
-    timezone: company?.timezone || "Asia/Kolkata",
+    // A corrupt stored timezone must not crash every punch; fall back to the
+    // product default (PATCH /api/settings validates new values).
+    timezone: company?.timezone && isValidTimeZone(company.timezone) ? company.timezone : "Asia/Kolkata",
     enforceGeoFence: settings?.enforceGeoFence ?? false,
   };
 }
@@ -112,12 +116,18 @@ export async function computePunchPair(opts: {
   const win = shift
     ? shiftWindow(shift.startTime, shift.endTime, shift.breakMinutes)
     : { start: 9 * 60, end: 17 * 60 + 30, scheduledMinutes: 8 * 60 + 30 };
+  // A shift's own grace period overrides the company default for its punches.
+  const lateRulesForShift: LateRules = {
+    ...settings.lateRules,
+    graceMinutes: graceMinutesForShift(shift?.graceMinutes, settings.lateRules.graceMinutes),
+  };
   const late = computeLateArrival(
     win.start,
     opts.checkInAt,
-    settings.lateRules,
+    lateRulesForShift,
     opts.existingLateCountThisMonth,
     settings.timezone,
+    win.end,
   );
 
   let earlyLeaveMinutes = 0;
@@ -194,11 +204,46 @@ export async function computePunchPair(opts: {
 export async function monthlyLateSummary(employeeId: string, start: Date, end: Date, rules: LateRules, dailyRate: number) {
   const records = await db.attendanceRecord.findMany({
     where: { employeeId, date: { gte: start, lte: end } },
-    select: { lateMinutes: true, status: true },
+    select: { lateMinutes: true, status: true, shiftType: { select: { graceMinutes: true } } },
   });
-  const effective = records.map((record) => Math.max(0, record.lateMinutes - rules.graceMinutes));
+  const effective = records.map((record) =>
+    effectiveLateMinutes(record.lateMinutes, graceMinutesForShift(record.shiftType?.graceMinutes, rules.graceMinutes)),
+  );
   return { ...aggregateLateMonth(effective, rules, dailyRate), records };
 }
+
+// ---------- Payroll period locking ----------
+
+/**
+ * A payroll month that is COMPLETED (or LOCKED) is immutable: attendance,
+ * regularization, overtime and leave mutations for dates inside it are
+ * rejected so payslips can never diverge from the records behind them.
+ */
+export async function isPayrollMonthLocked(companyId: string, month: string): Promise<boolean> {
+  const run = await db.payrollRun.findFirst({
+    where: { companyId, month, status: { in: ["COMPLETED", "LOCKED"] } },
+    select: { id: true },
+  });
+  return !!run;
+}
+
+export async function isDateInLockedPayroll(companyId: string, date: Date): Promise<boolean> {
+  return isPayrollMonthLocked(companyId, date.toISOString().slice(0, 7));
+}
+
+export async function isRangeInLockedPayroll(companyId: string, start: Date, end: Date): Promise<boolean> {
+  const run = await db.payrollRun.findFirst({
+    where: {
+      companyId,
+      month: { gte: start.toISOString().slice(0, 7), lte: end.toISOString().slice(0, 7) },
+      status: { in: ["COMPLETED", "LOCKED"] },
+    },
+    select: { id: true },
+  });
+  return !!run;
+}
+
+export const PAYROLL_LOCKED_MESSAGE = "This date falls in a completed payroll month and can no longer be changed";
 
 export function distanceMeters(lat1: number, lng1: number, lat2: number, lng2: number): number {
   const R = 6371000;

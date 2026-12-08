@@ -16,7 +16,7 @@ Stop with `Ctrl+C`. The database persists in `.embedded-pg/`; delete that ignore
 Create a `.env` with a random secret, then start the stack:
 
 ```bash
-printf 'SESSION_SECRET=%s\n' "$(openssl rand -base64 48)" > .env
+printf 'SESSION_SECRET=%s\nPOSTGRES_PASSWORD=%s\n' "$(openssl rand -base64 48)" "$(openssl rand -base64 24)" > .env
 docker compose up --build -d
 # Optional demo data (do not seed production):
 docker compose run --rm migrate npx prisma db seed
@@ -46,7 +46,8 @@ Back up the database before baselining. New installations should only run `migra
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
-| `DATABASE_URL` | yes | PostgreSQL connection string |
+| `DATABASE_URL` | yes (non-Compose) | PostgreSQL connection string |
+| `POSTGRES_PASSWORD` | yes (Compose) | Postgres password; Compose refuses to start without it and interpolates it into `DATABASE_URL` |
 | `SESSION_SECRET` | production | JWT key; production refuses missing, known-demo, or shorter-than-32-character values |
 | `TZ` | recommended (`UTC`) | Process timezone. Company calendar math uses `Company.timezone`, not this value |
 | `TRUST_PROXY_HEADERS` | no (`false`) | Set `true` only behind a proxy that strips client-supplied forwarding headers |

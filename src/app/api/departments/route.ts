@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
+import { writeAudit } from "@/lib/audit";
 
 export const GET = handle(async () => {
   const session = await requireAuth();
@@ -8,10 +9,12 @@ export const GET = handle(async () => {
     where: { companyId: session.companyId },
     include: { _count: { select: { employees: true } } },
     orderBy: { name: "asc" },
+    take: 500,
   });
   const designations = await db.designation.findMany({
     where: { companyId: session.companyId },
     orderBy: { level: "asc" },
+    take: 500,
   });
   return Response.json({ departments, designations });
 });
@@ -33,10 +36,12 @@ export const POST = handle(async (req: Request) => {
     const dept = await db.department.create({
       data: { companyId: session.companyId, name: d.name, code: d.code.toUpperCase() },
     });
+    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "DEPARTMENT_CREATED", entity: "Department", entityId: dept.id });
     return Response.json({ department: dept }, { status: 201 });
   }
   const desig = await db.designation.create({
     data: { companyId: session.companyId, title: d.name, level: d.level ?? 1 },
   });
+  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "DESIGNATION_CREATED", entity: "Designation", entityId: desig.id });
   return Response.json({ designation: desig }, { status: 201 });
 });

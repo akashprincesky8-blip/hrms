@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
-import { computePunchPair, getCompanySettings, resolveShift } from "@/lib/attendance";
+import { computePunchPair, getCompanySettings, isDateInLockedPayroll, PAYROLL_LOCKED_MESSAGE, resolveShift } from "@/lib/attendance";
 import { dateOnlySchema } from "@/lib/validation";
 import { addCalendarDays, monthStart, parseDateOnly, zonedDateTimeToUtc } from "@/lib/utils";
 import { notifyApprovers, writeAudit } from "@/lib/audit";
@@ -33,7 +33,11 @@ export const POST = handle(async (req: Request) => {
   if (!parsed.success) return jsonError("Invalid regularization request");
   const input = parsed.data;
   const settings = await getCompanySettings(session.companyId);
+  if (!settings.lateRules.allowRegularization) {
+    return jsonError("Regularization requests are disabled for this company", 403);
+  }
   const date = parseDateOnly(input.date)!;
+  if (await isDateInLockedPayroll(session.companyId, date)) return jsonError(PAYROLL_LOCKED_MESSAGE, 409);
   const checkInAt = zonedDateTimeToUtc(input.date, input.checkIn, settings.timezone)!;
   let checkOutAt = zonedDateTimeToUtc(input.date, input.checkOut, settings.timezone)!;
   if (checkOutAt <= checkInAt) {
@@ -63,6 +67,7 @@ export const PATCH = handle(async (req: Request) => {
   });
   if (!request) return jsonError("Request not found", 404);
   if (request.status !== "PENDING") return jsonError("This request was already reviewed", 409);
+  if (await isDateInLockedPayroll(session.companyId, request.date)) return jsonError(PAYROLL_LOCKED_MESSAGE, 409);
 
   const settings = await getCompanySettings(session.companyId);
   const shift = status === "APPROVED" ? await resolveShift(session.companyId, request.employeeId, request.date) : null;
@@ -117,6 +122,12 @@ export const PATCH = handle(async (req: Request) => {
           status: approved ? "APPROVED" : "AUTO_DRAFT", approvedAt: approved ? new Date() : null,
           approvedById: null, payslipId: null,
         },
+      });
+    } else {
+      // Regularized hours carry no OT: clear any OT log an earlier
+      // computation created for this day so payroll cannot pay stale OT.
+      await tx.overtimeLog.deleteMany({
+        where: { employeeId: request.employeeId, date: request.date, status: { not: "PAID" } },
       });
     }
     return { record };

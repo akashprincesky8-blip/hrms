@@ -98,14 +98,18 @@ export default function LoginForm() {
             <LogIn size={16} /> {busy ? "Signing in..." : "Sign in"}
           </button>
 
-          <div className="rounded-lg bg-slate-50 p-3 text-xs text-slate-500">
-            <p className="mb-1.5 font-medium text-slate-600">Demo accounts (after seeding):</p>
-            <div className="flex flex-wrap gap-1.5">
-              <button type="button" onClick={() => fillDemo("admin")} className="rounded border bg-white px-2 py-1 hover:border-brand-500">Admin</button>
-              <button type="button" onClick={() => fillDemo("hr")} className="rounded border bg-white px-2 py-1 hover:border-brand-500">HR</button>
-              <button type="button" onClick={() => fillDemo("worker")} className="rounded border bg-white px-2 py-1 hover:border-brand-500">Worker</button>
+          {/* Demo credentials must never ship in a production build. The
+              demo script runs `next dev`, so this stays visible there. */}
+          {process.env.NODE_ENV !== "production" && (
+            <div className="rounded-lg bg-slate-50 p-3 text-xs text-slate-500">
+              <p className="mb-1.5 font-medium text-slate-600">Demo accounts (after seeding):</p>
+              <div className="flex flex-wrap gap-1.5">
+                <button type="button" onClick={() => fillDemo("admin")} className="rounded border bg-white px-2 py-1 hover:border-brand-500">Admin</button>
+                <button type="button" onClick={() => fillDemo("hr")} className="rounded border bg-white px-2 py-1 hover:border-brand-500">HR</button>
+                <button type="button" onClick={() => fillDemo("worker")} className="rounded border bg-white px-2 py-1 hover:border-brand-500">Worker</button>
+              </div>
             </div>
-          </div>
+          )}
 
           <p className="flex items-center justify-center gap-1.5 text-center text-[11px] text-slate-400">
             <Smartphone size={12} /> Installable PWA — works offline, add to home screen

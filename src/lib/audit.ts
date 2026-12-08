@@ -21,6 +21,23 @@ export async function writeAudit(input: {
   });
 }
 
+/**
+ * Prisma filter for announcements visible to a viewer: ADMIN/HR see all,
+ * everyone else sees company-wide posts plus posts scoped to their own
+ * department. Department-scoped announcements must never leak company-wide.
+ */
+export async function visibleAnnouncementsWhere(companyId: string, employeeId: string | null, role: string) {
+  if (role === "ADMIN" || role === "HR") return { companyId };
+  const employee = employeeId
+    ? await db.employee.findUnique({ where: { id: employeeId }, select: { departmentId: true } })
+    : null;
+  if (!employee?.departmentId) return { companyId, audience: "ALL" as const };
+  return {
+    companyId,
+    OR: [{ audience: "ALL" as const }, { audience: "DEPARTMENT" as const, departmentId: employee.departmentId }],
+  };
+}
+
 export async function notifyApprovers(companyId: string, input: { title: string; body?: string; link?: string; type?: string }) {
   const users = await db.user.findMany({
     where: { companyId, isActive: true, role: { in: ["ADMIN", "HR", "MANAGER"] } },
