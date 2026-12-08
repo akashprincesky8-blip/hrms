@@ -110,7 +110,7 @@ export default function PayrollPage() {
           <h1 className="text-xl font-bold text-slate-800">Payroll</h1>
           <p className="text-sm text-slate-500">Salary + overtime pay + late/LOP deductions, India statutory or global</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <input type="month" value={month} onChange={(e) => setMonth(e.target.value)} className="input w-44" />
           <button className="btn-secondary" onClick={exportCsv} disabled={payslips.length === 0}><Download size={15} /> Export CSV</button>
           {isApprover && (

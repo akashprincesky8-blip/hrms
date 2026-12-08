@@ -62,7 +62,7 @@ export default function ReportsPage() {
           <h1 className="text-xl font-bold text-slate-800">Reports</h1>
           <p className="text-sm text-slate-500">Per-employee monthly analytics with CSV export</p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <input type="month" value={month} onChange={(e) => setMonth(e.target.value)} className="input w-44" />
           <button className="btn-primary" onClick={generateInsights} disabled={aiBusy || loading || rows.length === 0}>
             <Sparkles size={15} /> {aiBusy ? "Analysing…" : "AI Insights"}

@@ -240,12 +240,22 @@ export const POST = handle(async (req: Request) => {
       if (generatedAttendance.length) await tx.attendanceRecord.createMany({ data: generatedAttendance, skipDuplicates: true });
       if (payslipData.length) await tx.payslip.createMany({ data: payslipData });
       const payslips = await tx.payslip.findMany({ where: { payrollRunId: run.id }, select: { id: true, employeeId: true } });
+      // Mark OT logs PAID grouped by (payslip, capped minutes) so a month
+      // with hundreds of logs needs a handful of UPDATEs, not one per log.
+      const otGroups = new Map<string, { payslipId: string; minutes: number; ids: string[] }>();
       for (const payslip of payslips) {
         for (const log of paidOtByEmployee.get(payslip.employeeId) ?? []) {
-          await tx.overtimeLog.update({
-            where: { id: log.id }, data: { actualMinutes: log.minutes, status: "PAID", payslipId: payslip.id },
-          });
+          const key = `${payslip.id}|${log.minutes}`;
+          const group = otGroups.get(key) ?? { payslipId: payslip.id, minutes: log.minutes, ids: [] as string[] };
+          group.ids.push(log.id);
+          otGroups.set(key, group);
         }
+      }
+      for (const group of otGroups.values()) {
+        await tx.overtimeLog.updateMany({
+          where: { id: { in: group.ids } },
+          data: { actualMinutes: group.minutes, status: "PAID", payslipId: group.payslipId },
+        });
       }
       return tx.payrollRun.update({
         where: { id: run.id },

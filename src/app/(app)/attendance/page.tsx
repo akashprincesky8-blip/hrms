@@ -195,7 +195,7 @@ export default function AttendancePage() {
           <Field label="Date">
             <input type="date" className="input" value={regForm.date} onChange={(e) => setRegForm({ ...regForm, date: e.target.value })} />
           </Field>
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <Field label="Check-in time">
               <input type="time" className="input" value={regForm.checkIn} onChange={(e) => setRegForm({ ...regForm, checkIn: e.target.value })} />
             </Field>

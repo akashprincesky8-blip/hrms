@@ -446,6 +446,7 @@ model RegularizationRequest {
   createdAt  DateTime      @default(now())
 
   @@unique([employeeId, date])
+  @@index([employeeId, createdAt])
 }
 
 model Holiday {
@@ -851,6 +852,8 @@ model Notification {
   link      String?
   isRead    Boolean  @default(false)
   createdAt DateTime @default(now())
+
+  @@index([userId, isRead, createdAt])
 }
 
 model Document {
@@ -874,6 +877,8 @@ model AuditLog {
   entityId  String?
   metaJson  Json?
   createdAt DateTime @default(now())
+
+  @@index([companyId, createdAt])
 }
 
 // Shared across application instances; keys are SHA-256 hashes (never raw e-mails/IPs).

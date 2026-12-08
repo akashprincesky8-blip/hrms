@@ -164,7 +164,7 @@ export default function ShiftsPage() {
       {/* Create shift modal */}
       <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Create shift type">
         <div className="space-y-3">
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <Field label="Name"><input className="input" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="Night Shift C" /></Field>
             <Field label="Code"><input className="input" value={form.code} onChange={(e) => setForm({ ...form, code: e.target.value })} placeholder="C" /></Field>
             <Field label="Start time"><input type="time" className="input" value={form.startTime} onChange={(e) => setForm({ ...form, startTime: e.target.value })} /></Field>

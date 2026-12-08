@@ -1,6 +1,6 @@
 /* NupurHRMS service worker — static assets only; authenticated HTML is never persisted. */
-const STATIC_CACHE = "nupurhrms-static-v4";
-const PRECACHE = ["/manifest.json", "/icons/icon-192.png", "/icons/icon-512.png"];
+const STATIC_CACHE = "nupurhrms-static-v5";
+const PRECACHE = ["/manifest.json", "/offline.html", "/icons/icon-192.png", "/icons/icon-512.png"];
 
 self.addEventListener("install", (event) => {
   // Cache each asset independently: cache.addAll rejects as a whole if one
@@ -42,11 +42,15 @@ self.addEventListener("fetch", (event) => {
   }
 
   // Never cache page navigations: they may contain salary or employee data.
+  // Offline, serve the static precached fallback page instead of a raw error.
   if (request.mode === "navigate") {
-    event.respondWith(fetch(request).catch(() => new Response(
-      "You are offline. Reconnect to view NupurHRMS securely.",
-      { status: 503, headers: { "Content-Type": "text/plain", "Cache-Control": "no-store" } },
-    )));
+    event.respondWith(fetch(request).catch(async () => {
+      const cached = await caches.match("/offline.html");
+      return cached || new Response(
+        "You are offline. Reconnect to view NupurHRMS securely.",
+        { status: 503, headers: { "Content-Type": "text/plain", "Cache-Control": "no-store" } },
+      );
+    }));
     return;
   }
 

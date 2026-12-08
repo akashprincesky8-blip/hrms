@@ -21,7 +21,11 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { PwaRegister } from "./pwa-register";
-import { AiAssistant } from "./ai-assistant";
+import dynamic from "next/dynamic";
+
+// Floating AI widget: load after first paint so it stays off the critical
+// bundle every page pays for.
+const AiAssistant = dynamic(() => import("./ai-assistant").then((m) => m.AiAssistant), { ssr: false });
 
 export interface SessionUser {
   name: string;
@@ -132,7 +136,7 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
         <div className="fixed inset-0 z-40 md:hidden">
           <div className="absolute inset-0 bg-slate-900/60" onClick={() => setOpen(false)} />
           <aside className="absolute left-0 top-0 h-full w-64 bg-gradient-to-b from-brand-800 to-brand-900">
-            <button className="absolute right-3 top-4 text-white/70" onClick={() => setOpen(false)}>
+            <button type="button" aria-label="Close menu" className="absolute right-3 top-4 text-white/70" onClick={() => setOpen(false)}>
               <X size={18} />
             </button>
             {sidebar}
@@ -140,13 +144,15 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
         </div>
       )}
 
-      <div className="flex-1">
+      {/* min-w-0 lets wide tables scroll inside their cards instead of
+          stretching the whole layout past the viewport on mobile. */}
+      <div className="min-w-0 flex-1">
         <header className="sticky top-0 z-30 flex items-center justify-between border-b border-slate-200 bg-white/90 px-4 py-3 backdrop-blur md:hidden">
-          <button onClick={() => setOpen(true)} className="rounded p-1 hover:bg-slate-100">
+          <button type="button" aria-label="Open menu" aria-expanded={open} onClick={() => setOpen(true)} className="rounded p-1 hover:bg-slate-100">
             <Menu size={20} />
           </button>
           <p className="text-sm font-bold text-brand-800">NupurHRMS</p>
-          <button onClick={logout} className="rounded p-1 hover:bg-slate-100">
+          <button type="button" aria-label="Sign out" onClick={logout} className="rounded p-1 hover:bg-slate-100">
             <LogOut size={18} />
           </button>
         </header>

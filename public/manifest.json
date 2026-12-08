@@ -2,6 +2,7 @@
   "name": "NupurHRMS — Modern HR Platform",
   "short_name": "NupurHRMS",
   "description": "HRMS for every industry: attendance with geo punch-in, overtime & late-arrival engines, shifts, leave and payroll.",
+  "id": "/",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
