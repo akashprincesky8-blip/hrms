@@ -1,44 +1,40 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { jwtVerify } from "jose";
+import { sessionSecret } from "@/lib/session-secret";
 
 const SESSION_COOKIE = "nupurhrms_session";
-const secret = new TextEncoder().encode(
-  process.env.SESSION_SECRET || "nupurhrms-dev-secret-change-in-production"
-);
 
-async function hasValidSession(req: NextRequest): Promise<boolean> {
+async function sessionClaims(req: NextRequest) {
   const token = req.cookies.get(SESSION_COOKIE)?.value;
-  if (!token) return false;
+  if (!token) return null;
   try {
-    await jwtVerify(token, secret);
-    return true;
+    return (await jwtVerify(token, sessionSecret())).payload;
   } catch {
-    return false;
+    return null;
   }
 }
 
 export async function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;
-  const authed = await hasValidSession(req);
+  const claims = await sessionClaims(req);
 
   if (pathname === "/login") {
-    if (authed) return NextResponse.redirect(new URL("/dashboard", req.url));
+    if (claims) return NextResponse.redirect(new URL(claims.mustChangePassword ? "/change-password" : "/dashboard", req.url));
     return NextResponse.next();
   }
 
-  if (!authed) {
-    // "/" renders the sign-in screen itself; every other page redirects.
+  if (!claims) {
     if (pathname === "/") return NextResponse.next();
     const loginUrl = new URL("/login", req.url);
     loginUrl.searchParams.set("next", pathname);
     return NextResponse.redirect(loginUrl);
   }
+  if (claims.mustChangePassword && pathname !== "/change-password") {
+    return NextResponse.redirect(new URL("/change-password", req.url));
+  }
   return NextResponse.next();
 }
 
 export const config = {
-  matcher: [
-    // all app pages (API routes enforce their own auth)
-    "/((?!api|_next/static|_next/image|favicon.ico|sw.js|manifest.json|icons).*)",
-  ],
+  matcher: ["/((?!api|_next/static|_next/image|favicon.ico|sw.js|manifest.json|icons).*)"],
 };

@@ -6,7 +6,7 @@
  * prompt/trimming helpers are exported so they can be unit-tested.
  */
 
-import { ApiError } from "./api";
+import { ApiError } from "./errors";
 
 export interface AiChatMessage {
   role: "user" | "assistant";

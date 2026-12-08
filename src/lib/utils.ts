@@ -2,26 +2,101 @@ export function cn(...parts: (string | false | null | undefined)[]): string {
   return parts.filter(Boolean).join(" ");
 }
 
-export function todayISO(d: Date = new Date()): string {
-  // Local-timezone YYYY-MM-DD (attendance "day" is a local concept)
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
+export const DATE_ONLY_RE = /^\d{4}-(0[1-9]|1[0-2])-([0-2]\d|3[01])$/;
+export const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+function zonedPartMap(d: Date, timeZone: string): Record<string, string> {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(d);
+  return Object.fromEntries(parts.map((part) => [part.type, part.value]));
+}
+
+/** Calendar date at a company's timezone, formatted as YYYY-MM-DD. */
+export function todayISO(d: Date = new Date(), timeZone?: string): string {
+  if (!timeZone) {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  }
+  const p = zonedPartMap(d, timeZone);
+  return `${p.year}-${p.month}-${p.day}`;
+}
+
+/** Parse a calendar date strictly. Calendar-only database values are stored at UTC midnight. */
+export function parseDateOnly(value: string): Date | null {
+  if (!DATE_ONLY_RE.test(value)) return null;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value ? null : date;
+}
+
+export function dateOnlyInTimeZone(d: Date = new Date(), timeZone = "UTC"): Date {
+  return parseDateOnly(todayISO(d, timeZone))!;
+}
+
+/** Convert a wall-clock date/time in an IANA timezone to its UTC instant. */
+export function zonedDateTimeToUtc(date: string, time: string, timeZone: string): Date | null {
+  const calendarDate = parseDateOnly(date);
+  if (!calendarDate || !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) return null;
+  const [hour, minute] = time.split(":").map(Number);
+  const target = Date.UTC(calendarDate.getUTCFullYear(), calendarDate.getUTCMonth(), calendarDate.getUTCDate(), hour, minute);
+  let guess = target;
+  for (let i = 0; i < 3; i++) {
+    const p = zonedPartMap(new Date(guess), timeZone);
+    const represented = Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day), Number(p.hour), Number(p.minute));
+    guess += target - represented;
+  }
+  return new Date(guess);
 }
 
 export function monthStart(month: string): Date {
-  return new Date(`${month}-01T00:00:00`);
+  if (!MONTH_RE.test(month)) throw new RangeError("Month must be in YYYY-MM format");
+  return new Date(`${month}-01T00:00:00.000Z`);
 }
 
 export function monthEnd(month: string): Date {
+  if (!MONTH_RE.test(month)) throw new RangeError("Month must be in YYYY-MM format");
   const [y, m] = month.split("-").map(Number);
-  return new Date(y, m, 0, 23, 59, 59, 999); // last day of month
+  return new Date(Date.UTC(y, m, 0, 23, 59, 59, 999));
 }
 
-export function currentMonth(): string {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+export function currentMonth(d: Date = new Date(), timeZone?: string): string {
+  return todayISO(d, timeZone).slice(0, 7);
+}
+
+export function minutesInTimeZone(d: Date, timeZone?: string): number {
+  if (!timeZone) return d.getHours() * 60 + d.getMinutes();
+  const p = zonedPartMap(d, timeZone);
+  return Number(p.hour) * 60 + Number(p.minute);
+}
+
+/** Weekday for either a UTC-midnight calendar date or an instant in a timezone (0 = Sunday). */
+export function weekdayInTimeZone(d: Date, timeZone?: string): number {
+  if (!timeZone) return d.getUTCDay();
+  const dateOnly = dateOnlyInTimeZone(d, timeZone);
+  return dateOnly.getUTCDay();
+}
+
+/** Return the Monday containing a UTC-midnight calendar date. */
+export function weekStart(date: Date): Date {
+  const result = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+  const offset = (result.getUTCDay() + 6) % 7;
+  result.setUTCDate(result.getUTCDate() - offset);
+  return result;
+}
+
+export function addCalendarDays(date: Date, days: number): Date {
+  const result = new Date(date);
+  result.setUTCDate(result.getUTCDate() + days);
+  return result;
 }
 
 export function fmtTime(d?: string | Date | null): string {
@@ -33,7 +108,7 @@ export function fmtTime(d?: string | Date | null): string {
 export function fmtDate(d?: string | Date | null): string {
   if (!d) return "—";
   const date = typeof d === "string" ? new Date(d) : d;
-  return date.toLocaleDateString([], { day: "2-digit", month: "short", year: "numeric" });
+  return date.toLocaleDateString([], { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" });
 }
 
 export function fmtMinutes(mins: number): string {

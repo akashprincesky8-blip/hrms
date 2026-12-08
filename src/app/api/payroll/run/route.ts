@@ -1,187 +1,250 @@
-import { z } from "zod";
 import { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
 import { getCompanySettings } from "@/lib/attendance";
-import { computePayroll, type SalaryComponent, type PayrollRules } from "@/lib/rules";
-import { monthStart, monthEnd } from "@/lib/utils";
+import { aggregateLateMonth, computePayroll, type SalaryComponent } from "@/lib/rules";
+import { addCalendarDays, currentMonth, monthEnd, monthStart, weekStart } from "@/lib/utils";
+import { monthSchema } from "@/lib/validation";
+import { writeAudit } from "@/lib/audit";
+import { z } from "zod";
 
-const runSchema = z.object({
-  month: z.string().regex(/^\d{4}-\d{2}$/),
+const runSchema = z.object({ month: monthSchema });
+
+type AttendanceRow = { employeeId: string; date: Date; status: string; lateMinutes: number; workedMinutes: number; otMinutes: number };
+type OtRow = { id: string; employeeId: string; date: Date; actualMinutes: number; multiplier: unknown; status: string };
+
+export const DELETE = handle(async (req: Request) => {
+  const session = await requireAuth(["ADMIN", "HR"]);
+  const id = new URL(req.url).searchParams.get("id");
+  if (!id) return jsonError("Run id is required");
+  const run = await db.payrollRun.findFirst({ where: { id, companyId: session.companyId } });
+  if (!run) return jsonError("Payroll run not found", 404);
+  const staleProcessing = run.status === "PROCESSING" && Date.now() - run.createdAt.getTime() > 30 * 60 * 1000;
+  if (!(["DRAFT", "FAILED"].includes(run.status) || staleProcessing)) {
+    return jsonError("Only draft, failed, or stale processing runs can be deleted", 409);
+  }
+  await db.payrollRun.delete({ where: { id } });
+  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "PAYROLL_RUN_DELETED", entity: "PayrollRun", entityId: id, meta: { month: run.month, status: run.status } });
+  return Response.json({ ok: true });
 });
 
-/**
- * POST: run payroll for a month.
- * Aggregates attendance, approved overtime, late marks and unpaid leave
- * for every active employee, then computes payslips with the configured
- * rule engines (India statutory presets or fully global).
- */
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR"]);
   const parsed = runSchema.safeParse(await req.json().catch(() => null));
-  if (!parsed.success) return jsonError("Month must be in YYYY-MM format");
-
+  if (!parsed.success) return jsonError("Month must be a valid YYYY-MM value");
   const month = parsed.data.month;
-  const existing = await db.payrollRun.findUnique({
-    where: { companyId_month: { companyId: session.companyId, month } },
-  });
-  if (existing) return jsonError(`Payroll for ${month} already exists (status: ${existing.status})`);
-
   const settings = await getCompanySettings(session.companyId);
-  const company = await db.company.findUnique({ where: { id: session.companyId } });
-
-  const run = await db.payrollRun.create({
-    data: { companyId: session.companyId, month, status: "PROCESSING" },
-  });
-
-  const employees = await db.employee.findMany({
-    where: { companyId: session.companyId, status: "ACTIVE" },
-    include: { salary: { include: { structure: true } }, defaultShift: true },
-  });
-
-  let totalGross = 0;
-  let totalNet = 0;
-  let totalOt = 0;
-  const payslipData: {
-    payrollRunId: string;
-    employeeId: string;
-    workedDays: number;
-    paidDays: number;
-    lopDays: number;
-    grossEarnings: number;
-    otPay: number;
-    lateDeduction: number;
-    totalDeductions: number;
-    netPay: number;
-    componentsJson: Prisma.InputJsonObject;
-  }[] = [];
-
-  for (const emp of employees) {
-    const basic = emp.salary ? Number(emp.salary.basicAmount) : Number(emp.baseSalary);
-    const structureComponents = (emp.salary?.structure?.componentsJson as SalaryComponent[] | undefined) ?? [
-      { code: "HRA", name: "House Rent Allowance", type: "EARNING", calcType: "PERCENT_OF_BASIC", value: 40 },
-      { code: "CONV", name: "Conveyance", type: "EARNING", calcType: "FIXED", value: 1600 },
-    ];
-    const gross = basic + structureComponents
-      .filter((c) => c.type === "EARNING")
-      .reduce((a, c) => a + (c.calcType === "FIXED" ? c.value : (basic * c.value) / 100), 0);
-
-    // Attendance aggregation for the month
-    const records = await db.attendanceRecord.findMany({
-      where: { employeeId: emp.id, date: { gte: monthStart(month), lte: monthEnd(month) } },
-      select: { status: true, lateMinutes: true, workedMinutes: true, otMinutes: true },
-    });
-    const present = records.filter((r) => ["PRESENT", "LATE", "HALF_DAY"].includes(r.status)).length;
-    const absent = records.filter((r) => r.status === "ABSENT").length;
-    const halfDays = records.filter((r) => r.status === "HALF_DAY").length;
-    const unpaidLeaveDays = absent + halfDays * 0.5;
-
-    // Approved OT for the month
-    const payableStatuses = settings.otRules.requirePreApproval
-      ? ["APPROVED"]
-      : ["AUTO_DRAFT", "APPROVED"];
-    const otLogs = await db.overtimeLog.findMany({
-      where: { employeeId: emp.id, date: { gte: monthStart(month), lte: monthEnd(month) }, status: { in: payableStatuses as never } },
-      orderBy: { date: "asc" },
-    });
-    const otMinutes = otLogs.reduce((a, l) => a + l.actualMinutes, 0);
-    const avgMultiplier =
-      otLogs.length > 0 ? otLogs.reduce((a, l) => a + Number(l.multiplier), 0) / otLogs.length : settings.otRules.weekdayMultiplier;
-
-    const rules: PayrollRules = {
-      workingDaysPerMonth: 26,
-      hoursPerDay: 8,
-      countryPreset: company?.country === "IN" ? "IN" : "NONE",
-      pfWageCeiling: 15000,
-      pfEmployeeRate: 12,
-      esiGrossCeiling: 21000,
-      esiEmployeeRate: 0.75,
-      ptAnnualSlabs: [
-        { from: 0, to: 12000, monthly: 0 },
-        { from: 12000, to: 15000, monthly: 150 },
-        { from: 15000, to: 999999, monthly: 200 },
-      ],
-      tdsSlabs: [
-        { upto: 400000, rate: 0 },
-        { upto: 800000, rate: 5 },
-        { upto: 1200000, rate: 10 },
-        { upto: Number.MAX_SAFE_INTEGER, rate: 15 },
-      ],
-      standardDeduction: 75000,
-    };
-
-    // Late-arrival deduction via the LateArrivalEngine
-    const effectiveLate = records.map((r) => Math.max(0, r.lateMinutes - settings.lateRules.graceMinutes));
-    const lateMarks = effectiveLate.filter((m) => m > 0).length;
-    const dailyRate = gross / rules.workingDaysPerMonth;
-    const halfDayTriggered = settings.lateRules.lateMarksBeforeHalfDay > 0 && lateMarks >= settings.lateRules.lateMarksBeforeHalfDay;
-    let lateDeduction = 0;
-    if (settings.lateRules.deductionType === "PER_MINUTE") lateDeduction = effectiveLate.reduce((a, b) => a + b, 0) * settings.lateRules.perMinuteAmount;
-    else if (settings.lateRules.deductionType === "LATE_MARK") lateDeduction = lateMarks * settings.lateRules.lateMarkAmount;
-    else if (settings.lateRules.deductionType === "HALF_DAY" || halfDayTriggered) lateDeduction = halfDayTriggered ? dailyRate / 2 : 0;
-    lateDeduction = Math.round(lateDeduction);
-
-    const result = computePayroll({
-      basic,
-      gross,
-      components: structureComponents,
-      presentDays: present,
-      paidLeaveDays: 0,
-      lopDays: unpaidLeaveDays,
-      otMinutes,
-      otMultiplier: avgMultiplier,
-      lateDeduction,
-      rules,
-    });
-
-    payslipData.push({
-      payrollRunId: run.id,
-      employeeId: emp.id,
-      workedDays: result.workedDays,
-      paidDays: result.paidDays,
-      lopDays: result.lopDays,
-      grossEarnings: result.grossEarnings,
-      otPay: result.otPay,
-      lateDeduction,
-      totalDeductions: result.totalDeductions,
-      netPay: result.netPay,
-      componentsJson: result as unknown as Prisma.InputJsonObject,
-    });
-
-    totalGross += result.grossEarnings;
-    totalNet += result.netPay;
-    totalOt += result.otPay;
+  if (month >= currentMonth(new Date(), settings.timezone)) {
+    return jsonError("Payroll can only be run after the month has ended");
   }
 
-  await db.payslip.createMany({ data: payslipData });
+  const existing = await db.payrollRun.findUnique({ where: { companyId_month: { companyId: session.companyId, month } } });
+  if (existing) return jsonError(`Payroll for ${month} already exists (status: ${existing.status})`, 409);
 
-  // Link OT logs to payslips and mark them PAID
-  const created = await db.payslip.findMany({ where: { payrollRunId: run.id }, select: { id: true, employeeId: true } });
-  for (const ps of created) {
-    await db.overtimeLog.updateMany({
-      where: {
-        employeeId: ps.employeeId,
-        date: { gte: monthStart(month), lte: monthEnd(month) },
-        status: { in: (settings.otRules.requirePreApproval ? ["APPROVED"] : ["AUTO_DRAFT", "APPROVED"]) as never },
-      },
-      data: { status: "PAID", payslipId: ps.id },
+  const run = await db.payrollRun.create({ data: { companyId: session.companyId, month, status: "PROCESSING" } });
+  const start = monthStart(month);
+  const end = monthEnd(month);
+  const lastDay = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate()));
+
+  try {
+    const payableStatuses = settings.otRules.requirePreApproval ? ["APPROVED"] : ["AUTO_DRAFT", "APPROVED"];
+    const [employees, existingAttendance, overtime, leaves, holidays] = await Promise.all([
+      db.employee.findMany({
+        where: {
+          companyId: session.companyId,
+          dateOfJoining: { lte: end },
+          OR: [{ dateOfLeaving: null }, { dateOfLeaving: { gte: start } }],
+        },
+        include: { salary: { include: { structure: true } }, defaultShift: true },
+        orderBy: { employeeCode: "asc" },
+      }),
+      db.attendanceRecord.findMany({
+        where: { companyId: session.companyId, date: { gte: start, lte: end } },
+        select: { employeeId: true, date: true, status: true, lateMinutes: true, workedMinutes: true, otMinutes: true },
+      }),
+      db.overtimeLog.findMany({
+        where: { companyId: session.companyId, date: { gte: start, lte: end }, status: { in: payableStatuses as never } },
+        orderBy: [{ employeeId: "asc" }, { date: "asc" }],
+        select: { id: true, employeeId: true, date: true, actualMinutes: true, multiplier: true, status: true },
+      }),
+      db.leaveRequest.findMany({
+        where: {
+          employee: { companyId: session.companyId }, status: "APPROVED",
+          startDate: { lte: end }, endDate: { gte: start },
+        },
+        include: { leaveType: { select: { name: true, isPaid: true } } },
+      }),
+      db.holiday.findMany({ where: { companyId: session.companyId, date: { gte: start, lte: end } }, select: { date: true, isPaid: true } }),
+    ]);
+
+    const attendanceByEmployee = new Map<string, AttendanceRow[]>();
+    for (const row of existingAttendance as AttendanceRow[]) {
+      const list = attendanceByEmployee.get(row.employeeId) ?? [];
+      list.push(row); attendanceByEmployee.set(row.employeeId, list);
+    }
+    const leaveByEmployee = new Map<string, typeof leaves>();
+    for (const leave of leaves) {
+      const list = leaveByEmployee.get(leave.employeeId) ?? [];
+      list.push(leave); leaveByEmployee.set(leave.employeeId, list);
+    }
+    const otByEmployee = new Map<string, OtRow[]>();
+    for (const log of overtime as OtRow[]) {
+      const list = otByEmployee.get(log.employeeId) ?? [];
+      list.push(log); otByEmployee.set(log.employeeId, list);
+    }
+    const allHolidaySet = new Set(holidays.map((holiday) => holiday.date.toISOString().slice(0, 10)));
+    const holidaysSet = new Set(holidays.filter((holiday) => holiday.isPaid).map((holiday) => holiday.date.toISOString().slice(0, 10)));
+    const generatedAttendance: { companyId: string; employeeId: string; date: Date; status: "ABSENT" | "ON_LEAVE" | "HALF_DAY"; notes?: string }[] = [];
+    const expectedDays = new Map<string, number>();
+    const fullMonthWorkingDays = new Map<string, number>();
+
+    // Materialize every missing working day. This makes dashboard/report absence counts real,
+    // while payroll still derives LOP independently from the complete period.
+    for (const employee of employees) {
+      const rows = attendanceByEmployee.get(employee.id) ?? [];
+      const existingDates = new Set(rows.map((row) => row.date.toISOString().slice(0, 10)));
+      const employeeLeaves = leaveByEmployee.get(employee.id) ?? [];
+      let expected = 0;
+      let fullMonthExpected = 0;
+      const joined = new Date(Date.UTC(employee.dateOfJoining.getUTCFullYear(), employee.dateOfJoining.getUTCMonth(), employee.dateOfJoining.getUTCDate()));
+      for (let day = start; day <= lastDay; day = addCalendarDays(day, 1)) {
+        const key = day.toISOString().slice(0, 10);
+        const weekOff = day.getUTCDay() === settings.weekOffDay && (employee.defaultShift?.workingDays ?? 6) < 7;
+        if (weekOff || holidaysSet.has(key)) continue;
+        fullMonthExpected++;
+        if (day < joined || (employee.dateOfLeaving && day > employee.dateOfLeaving)) continue;
+        expected++;
+        if (existingDates.has(key)) continue;
+        const leave = employeeLeaves.find((item) => item.startDate <= day && item.endDate >= day);
+        const status = leave ? (leave.isHalfDay ? "HALF_DAY" : "ON_LEAVE") : "ABSENT";
+        const synthetic: AttendanceRow = { employeeId: employee.id, date: day, status, lateMinutes: 0, workedMinutes: 0, otMinutes: 0 };
+        rows.push(synthetic);
+        generatedAttendance.push({
+          companyId: session.companyId, employeeId: employee.id, date: day, status,
+          ...(leave ? { notes: `Approved ${leave.leaveType.name}: ${leave.reason}` } : {}),
+        });
+      }
+      expectedDays.set(employee.id, expected);
+      fullMonthWorkingDays.set(employee.id, fullMonthExpected);
+      attendanceByEmployee.set(employee.id, rows);
+    }
+
+    let totalGross = 0;
+    let totalNet = 0;
+    let totalOt = 0;
+    const paidOtByEmployee = new Map<string, { id: string; minutes: number }[]>();
+    const payslipData: Prisma.PayslipCreateManyInput[] = [];
+
+    for (const employee of employees) {
+      const basic = employee.salary ? Number(employee.salary.basicAmount) : Number(employee.baseSalary);
+      const components = (employee.salary?.structure?.componentsJson as unknown as SalaryComponent[] | undefined) ?? [
+        { code: "HRA", name: "House Rent Allowance", type: "EARNING", calcType: "PERCENT_OF_BASIC", value: 40 },
+        { code: "CONV", name: "Conveyance", type: "EARNING", calcType: "FIXED", value: 1600 },
+      ];
+      const gross = basic + components.filter((component) => component.type === "EARNING")
+        .reduce((sum, component) => sum + (component.calcType === "FIXED" ? component.value : basic * component.value / 100), 0);
+      const records = attendanceByEmployee.get(employee.id) ?? [];
+      const fullWorked = records.filter((row) => ["PRESENT", "LATE", "HOLIDAY"].includes(row.status)).length;
+      const halfWorked = records.filter((row) => row.status === "HALF_DAY").length * 0.5;
+      const presentDays = fullWorked + halfWorked;
+      let paidLeaveDays = 0;
+      for (const leave of (leaveByEmployee.get(employee.id) ?? []).filter((item) => item.leaveType.isPaid)) {
+        if (leave.isHalfDay) {
+          if (leave.startDate >= start && leave.startDate <= lastDay) paidLeaveDays += 0.5;
+          continue;
+        }
+        const leaveStart = leave.startDate > start ? leave.startDate : start;
+        const leaveEnd = leave.endDate < lastDay ? leave.endDate : lastDay;
+        for (let day = leaveStart; day <= leaveEnd; day = addCalendarDays(day, 1)) {
+          const key = day.toISOString().slice(0, 10);
+          if (day.getUTCDay() !== settings.weekOffDay && !allHolidaySet.has(key)) paidLeaveDays++;
+        }
+      }
+      const fullExpected = fullMonthWorkingDays.get(employee.id) ?? settings.payrollRules.workingDaysPerMonth;
+      const unpaidActualDays = Math.max(0, fullExpected - presentDays - paidLeaveDays);
+      // Normalize calendar working days to the company's payroll denominator;
+      // this also prorates joiners and leavers without hardcoding 26 days.
+      const lopDays = fullExpected > 0
+        ? Math.round((unpaidActualDays * settings.payrollRules.workingDaysPerMonth / fullExpected) * 100) / 100
+        : 0;
+
+      const effectiveLate = records.map((row) => Math.max(0, row.lateMinutes - settings.lateRules.graceMinutes));
+      const late = aggregateLateMonth(effectiveLate, settings.lateRules, gross / settings.payrollRules.workingDaysPerMonth);
+
+      const logs = otByEmployee.get(employee.id) ?? [];
+      let monthUsed = 0;
+      const weekUsed = new Map<string, number>();
+      const buckets: { minutes: number; multiplier: number }[] = [];
+      const paidLogs: { id: string; minutes: number }[] = [];
+      for (const log of logs) {
+        const weekKey = weekStart(log.date).toISOString().slice(0, 10);
+        const usedWeek = weekUsed.get(weekKey) ?? 0;
+        const minutes = Math.max(0, Math.min(
+          log.actualMinutes,
+          settings.otRules.dailyCapHours * 60,
+          settings.otRules.weeklyCapHours * 60 - usedWeek,
+          settings.otRules.monthlyCapHours * 60 - monthUsed,
+        ));
+        if (!minutes) continue;
+        monthUsed += minutes;
+        weekUsed.set(weekKey, usedWeek + minutes);
+        buckets.push({ minutes, multiplier: Number(log.multiplier) });
+        paidLogs.push({ id: log.id, minutes });
+      }
+      paidOtByEmployee.set(employee.id, paidLogs);
+
+      const result = computePayroll({
+        basic, gross, components, presentDays, paidLeaveDays, lopDays,
+        otMinutes: monthUsed, otMultiplier: settings.otRules.weekdayMultiplier, otBuckets: buckets,
+        lateDeduction: late.deductionAmount, rules: settings.payrollRules,
+      });
+      payslipData.push({
+        payrollRunId: run.id, employeeId: employee.id, workedDays: result.workedDays,
+        paidDays: result.paidDays, lopDays: result.lopDays, grossEarnings: result.grossEarnings,
+        otPay: result.otPay, lateDeduction: late.deductionAmount,
+        totalDeductions: result.totalDeductions, netPay: result.netPay,
+        componentsJson: result as unknown as Prisma.InputJsonObject,
+      });
+      totalGross += result.grossEarnings;
+      totalNet += result.netPay;
+      totalOt += result.otPay;
+    }
+
+    const finalRun = await db.$transaction(async (tx) => {
+      if (generatedAttendance.length) await tx.attendanceRecord.createMany({ data: generatedAttendance, skipDuplicates: true });
+      if (payslipData.length) await tx.payslip.createMany({ data: payslipData });
+      const payslips = await tx.payslip.findMany({ where: { payrollRunId: run.id }, select: { id: true, employeeId: true } });
+      for (const payslip of payslips) {
+        for (const log of paidOtByEmployee.get(payslip.employeeId) ?? []) {
+          await tx.overtimeLog.update({
+            where: { id: log.id }, data: { actualMinutes: log.minutes, status: "PAID", payslipId: payslip.id },
+          });
+        }
+      }
+      return tx.payrollRun.update({
+        where: { id: run.id },
+        data: {
+          status: "COMPLETED", processedById: session.sub, processedAt: new Date(),
+          totalsJson: {
+            employees: payslipData.length, totalGross: Math.round(totalGross),
+            totalNet: Math.round(totalNet), totalOtPay: Math.round(totalOt),
+            absencesMaterialized: generatedAttendance.filter((row) => row.status === "ABSENT").length,
+          },
+        },
+      });
     });
+
+    await writeAudit({
+      companyId: session.companyId, userId: session.sub, action: "PAYROLL_COMPLETED",
+      entity: "PayrollRun", entityId: run.id, meta: { month, employees: payslipData.length, totalNet: Math.round(totalNet) },
+    });
+    return Response.json({ run: finalRun, payslips: payslipData.length, totalNet: Math.round(totalNet) });
+  } catch (error) {
+    console.error("[payroll]", error);
+    await db.payrollRun.update({
+      where: { id: run.id },
+      data: { status: "FAILED", totalsJson: { error: "Payroll processing failed; review server logs and retry after deleting this failed run." } },
+    }).catch(() => undefined);
+    return jsonError("Payroll failed safely; no payslips or overtime payments were committed", 500);
   }
-
-  const finalRun = await db.payrollRun.update({
-    where: { id: run.id },
-    data: {
-      status: "COMPLETED",
-      processedById: session.sub,
-      processedAt: new Date(),
-      totalsJson: {
-        employees: payslipData.length,
-        totalGross: Math.round(totalGross),
-        totalNet: Math.round(totalNet),
-        totalOtPay: Math.round(totalOt),
-      },
-    },
-  });
-
-  return Response.json({ run: finalRun, payslips: payslipData.length, totalNet: Math.round(totalNet) });
 });

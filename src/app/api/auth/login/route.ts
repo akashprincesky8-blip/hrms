@@ -4,7 +4,8 @@ import bcrypt from "bcryptjs";
 import { db } from "@/lib/db";
 import { signSession, SESSION_COOKIE } from "@/lib/auth";
 import { handle, jsonError } from "@/lib/api";
-import { rateLimit, clientIp } from "@/lib/ratelimit";
+import { clientIp } from "@/lib/ratelimit";
+import { sharedRateLimit } from "@/lib/ratelimit-server";
 
 const bodySchema = z.object({
   email: z.string().email(),
@@ -20,7 +21,7 @@ export const POST = handle(async (req: Request) => {
 
   // Brute-force protection: 10 failed-capable attempts per email+IP / 5 min
   const key = `login:${body.data.email.toLowerCase()}|${clientIp(req)}`;
-  const limit = rateLimit(key, LOGIN_MAX_ATTEMPTS, LOGIN_WINDOW_MS);
+  const limit = await sharedRateLimit(key, LOGIN_MAX_ATTEMPTS, LOGIN_WINDOW_MS);
   if (!limit.allowed) {
     return Response.json(
       { error: `Too many sign-in attempts. Try again in ${limit.retryAfterSeconds}s.` },
@@ -50,10 +51,11 @@ export const POST = handle(async (req: Request) => {
     companyId: user.companyId,
     employeeId: user.employee?.id,
     name,
+    mustChangePassword: user.mustChangePassword,
   });
 
   const res = NextResponse.json({
-    user: { id: user.id, email: user.email, role: user.role, name, employeeId: user.employee?.id },
+    user: { id: user.id, email: user.email, role: user.role, name, employeeId: user.employee?.id, mustChangePassword: user.mustChangePassword },
   });
   res.cookies.set(SESSION_COOKIE, token, {
     httpOnly: true,

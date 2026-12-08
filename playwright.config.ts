@@ -1,8 +1,11 @@
 import { defineConfig, devices } from "@playwright/test";
 
+const DEMO_DATABASE_URL = "postgresql://nupurhrms:nupurhrms@localhost:55432/nupurhrms?schema=public";
+process.env.DATABASE_URL ||= DEMO_DATABASE_URL;
+
 /**
  * Playwright E2E config. The webServer block boots the zero-setup demo
- * (embedded PostgreSQL + schema push + seed + Next.js dev server), so a
+ * (embedded PostgreSQL + migrations + seed + Next.js dev server), so a
  * plain `npx playwright test` works from a clean checkout.
  *
  * Sessions: an auth setup project signs in once per role and saves storage
@@ -42,5 +45,6 @@ export default defineConfig({
     timeout: 240_000,
     stdout: "ignore",
     stderr: "pipe",
+    env: { ...process.env, DATABASE_URL: DEMO_DATABASE_URL, SESSION_SECRET: process.env.SESSION_SECRET || "playwright-demo-secret-at-least-32-chars" },
   },
 });

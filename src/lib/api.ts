@@ -1,19 +1,17 @@
-import { getSession } from "./auth";
+import { getFreshSession } from "./auth";
 import type { Role } from "@prisma/client";
 
-export class ApiError extends Error {
-  status: number;
-  constructor(status: number, message: string) {
-    super(message);
-    this.status = status;
-  }
-}
+export { ApiError } from "./errors";
+import { ApiError } from "./errors";
 
-/** Throw 401/403 unless the caller holds a valid session (and role). */
-export async function requireAuth(roles?: Role[]) {
-  const session = await getSession();
+/** Authenticate against the database so deactivation and role changes take effect immediately. */
+export async function requireAuth(roles?: Role[], options?: { allowPasswordChange?: boolean }) {
+  const session = await getFreshSession();
   if (!session) throw new ApiError(401, "Please sign in to continue");
-  if (roles && roles.length > 0 && !roles.includes(session.role)) {
+  if (session.mustChangePassword && !options?.allowPasswordChange) {
+    throw new ApiError(403, "Change your temporary password before continuing");
+  }
+  if (roles?.length && !roles.includes(session.role)) {
     throw new ApiError(403, "You do not have permission for this action");
   }
   return session;
@@ -21,15 +19,15 @@ export async function requireAuth(roles?: Role[]) {
 
 type Handler<Ctx> = (req: Request, ctx: Ctx) => Promise<Response>;
 
-/** Wrap a route handler with consistent error → JSON mapping. */
 export function handle<Ctx = unknown>(fn: Handler<Ctx>) {
   return async (req: Request, ctx: Ctx): Promise<Response> => {
     try {
       return await fn(req, ctx);
     } catch (err) {
-      if (err instanceof ApiError) {
-        return Response.json({ error: err.message }, { status: err.status });
-      }
+      if (err instanceof ApiError) return Response.json({ error: err.message }, { status: err.status });
+      const prismaCode = typeof err === "object" && err !== null && "code" in err ? String((err as { code: unknown }).code) : undefined;
+      if (prismaCode === "P2002") return Response.json({ error: "That value already exists" }, { status: 409 });
+      if (prismaCode === "P2025") return Response.json({ error: "Record not found" }, { status: 404 });
       console.error("[api]", err);
       return Response.json({ error: "Something went wrong" }, { status: 500 });
     }

@@ -1,14 +1,18 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
+import { dateOnlySchema } from "@/lib/validation";
+import { dateOnlyInTimeZone, parseDateOnly } from "@/lib/utils";
+import { getCompanySettings } from "@/lib/attendance";
+import { writeAudit } from "@/lib/audit";
 
 type Ctx = { params: Promise<{ id: string }> };
 
 export const GET = handle<Ctx>(async (_req, ctx) => {
-  await requireAuth(["ADMIN", "HR", "MANAGER"]);
+  const session = await requireAuth(["ADMIN", "HR", "MANAGER"]);
   const { id } = await ctx.params;
-  const employee = await db.employee.findUnique({
-    where: { id },
+  const employee = await db.employee.findFirst({
+    where: { id, companyId: session.companyId },
     include: {
       department: true,
       designation: true,
@@ -20,6 +24,13 @@ export const GET = handle<Ctx>(async (_req, ctx) => {
     },
   });
   if (!employee) return jsonError("Employee not found", 404);
+  if (session.role === "MANAGER") {
+    const { baseSalary: _baseSalary, bankName: _bankName, bankAccount: _bankAccount, bankIfsc: _bankIfsc,
+      panNumber: _panNumber, uanNumber: _uanNumber, pfNumber: _pfNumber, esiNumber: _esiNumber,
+      salary: _salary, ...safeEmployee } = employee;
+    void [_baseSalary, _bankName, _bankAccount, _bankIfsc, _panNumber, _uanNumber, _pfNumber, _esiNumber, _salary];
+    return Response.json({ employee: safeEmployee });
+  }
   return Response.json({ employee });
 });
 
@@ -28,7 +39,8 @@ const updateSchema = z.object({
   lastName: z.string().min(1).optional(),
   phone: z.string().optional(),
   gender: z.enum(["MALE", "FEMALE", "OTHER"]).optional(),
-  dateOfBirth: z.string().optional(),
+  dateOfBirth: dateOnlySchema.optional(),
+  dateOfLeaving: dateOnlySchema.nullable().optional(),
   departmentId: z.string().nullable().optional(),
   designationId: z.string().nullable().optional(),
   locationId: z.string().nullable().optional(),
@@ -63,7 +75,8 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
     where: { id },
     data: {
       ...d,
-      dateOfBirth: d.dateOfBirth ? new Date(d.dateOfBirth) : undefined,
+      dateOfBirth: d.dateOfBirth ? parseDateOnly(d.dateOfBirth) : undefined,
+      dateOfLeaving: d.dateOfLeaving === null ? null : d.dateOfLeaving ? parseDateOnly(d.dateOfLeaving) : (d.status === "EXITED" && existing.status !== "EXITED" ? dateOnlyInTimeZone(new Date(), (await getCompanySettings(session.companyId)).timezone) : undefined),
     },
   });
 
@@ -76,6 +89,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
     });
   }
 
+  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "EMPLOYEE_UPDATED", entity: "Employee", entityId: id, meta: { fields: Object.keys(d) } });
   return Response.json({ employee });
 });
 
@@ -94,15 +108,17 @@ export const DELETE = handle<Ctx>(async (_req, ctx) => {
    * Soft exit — never hard-delete: attendance, leave, payroll and OT history
    * must survive for statutory compliance. Deactivate the login as well.
    */
+  const settings = await getCompanySettings(session.companyId);
   const [updated] = await db.$transaction([
     db.employee.update({
       where: { id },
-      data: { status: "EXITED" },
+      data: { status: "EXITED", dateOfLeaving: dateOnlyInTimeZone(new Date(), settings.timezone) },
     }),
     ...(employee.userId
       ? [db.user.update({ where: { id: employee.userId }, data: { isActive: false } })]
       : []),
   ]);
 
+  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "EMPLOYEE_EXITED", entity: "Employee", entityId: id });
   return Response.json({ employee: updated });
 });

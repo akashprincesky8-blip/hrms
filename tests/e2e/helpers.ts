@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import type { Page } from "@playwright/test";
 
 export const ADMIN = { email: "admin@nupurhrms.dev", password: "Admin@123" };
 export const HR = { email: "hr@nupurhrms.dev", password: "Hr@123" };

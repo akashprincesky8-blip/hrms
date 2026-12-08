@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { handle, requireAuth, jsonError } from "@/lib/api";
-import { rateLimit, clientIp } from "@/lib/ratelimit";
+import { clientIp } from "@/lib/ratelimit";
+import { sharedRateLimit } from "@/lib/ratelimit-server";
 import {
   aiComplete,
   buildAnnouncementPrompt,
@@ -25,7 +26,7 @@ interface Draft { title: string; body: string }
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR"]);
 
-  const limit = rateLimit(`ai-announce:${session.sub}:${clientIp(req)}`, 5, 60_000);
+  const limit = await sharedRateLimit(`ai-announce:${session.sub}:${clientIp(req)}`, 5, 60_000);
   if (!limit.allowed) {
     return Response.json(
       { error: `Too many AI requests — try again in ${limit.retryAfterSeconds}s` },

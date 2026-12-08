@@ -6,10 +6,10 @@ Thanks for helping build the best HR platform for every industry!
 
 ```bash
 git clone <repo-url> && cd nupur-hrms
-npm install
+npm ci
 cp .env.example .env          # set DATABASE_URL + SESSION_SECRET
 npm run demo                  # easiest: embedded PG + seed + dev server
-# or: npm run db:push && npm run db:seed && npm run dev
+# or: npm run db:deploy && npm run db:seed && npm run dev
 ```
 
 ## Commands

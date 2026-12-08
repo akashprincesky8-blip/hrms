@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { FileText, Plus, Users, RefreshCw, Download, Plug, CheckCircle2, XCircle, Receipt } from "lucide-react";
+import { FileText, Plus, Users, RefreshCw, Download, CheckCircle2, XCircle, Receipt } from "lucide-react";
 import { api, post, patch, del } from "@/lib/client";
 import { Card, Badge, Spinner, Modal, Field, EmptyState, StatCard } from "@/components/ui";
 import { fmtMoney, fmtDate, todayISO } from "@/lib/utils";

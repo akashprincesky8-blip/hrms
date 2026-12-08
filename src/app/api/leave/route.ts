@@ -1,102 +1,103 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { handle, requireAuth, jsonError } from "@/lib/api";
-
-const year = new Date().getFullYear();
+import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
+import { getCompanySettings } from "@/lib/attendance";
+import { dateOnlySchema } from "@/lib/validation";
+import { addCalendarDays, parseDateOnly, todayISO } from "@/lib/utils";
 
 export const GET = handle(async () => {
   const session = await requireAuth();
   const isApprover = ["ADMIN", "HR", "MANAGER"].includes(session.role);
+  const settings = await getCompanySettings(session.companyId);
+  const year = Number(todayISO(new Date(), settings.timezone).slice(0, 4));
 
-  const leaveTypes = await db.leaveType.findMany({
-    where: { companyId: session.companyId },
-    orderBy: { code: "asc" },
-  });
+  const [leaveTypes, balances, requests] = await Promise.all([
+    db.leaveType.findMany({ where: { companyId: session.companyId }, orderBy: { code: "asc" } }),
+    session.employeeId ? db.leaveBalance.findMany({
+      where: { employeeId: session.employeeId, year }, include: { leaveType: true },
+    }) : Promise.resolve([]),
+    db.leaveRequest.findMany({
+      where: isApprover ? { employee: { companyId: session.companyId } } : { employeeId: session.employeeId ?? "" },
+      include: {
+        employee: { select: { firstName: true, lastName: true, employeeCode: true } },
+        leaveType: true,
+      },
+      orderBy: { createdAt: "desc" }, take: 200,
+    }),
+  ]);
 
-  const balances = session.employeeId
-    ? await db.leaveBalance.findMany({
-        where: { employeeId: session.employeeId, year },
-        include: { leaveType: true },
-      })
-    : [];
-
-  const requests = await db.leaveRequest.findMany({
-    where: isApprover
-      ? { employee: { companyId: session.companyId } }
-      : { employeeId: session.employeeId ?? "" },
-    include: {
-      employee: { select: { firstName: true, lastName: true, employeeCode: true } },
-      leaveType: true,
-    },
-    orderBy: { createdAt: "desc" },
-    take: 200,
-  });
-
-  return Response.json({
-    leaveTypes,
-    balances,
-    requests,
-    pending: isApprover ? requests.filter((r) => r.status === "PENDING") : [],
-    isApprover,
-    viewerEmployeeId: session.employeeId,
-    year,
-  });
+  return Response.json({ leaveTypes, balances, requests, pending: isApprover ? requests.filter((r) => r.status === "PENDING") : [], isApprover, viewerEmployeeId: session.employeeId, year });
 });
 
 const applySchema = z.object({
-  leaveTypeId: z.string(),
-  startDate: z.string(),
-  endDate: z.string(),
-  isHalfDay: z.boolean().default(false),
-  reason: z.string().min(3),
+  leaveTypeId: z.string().min(1), startDate: dateOnlySchema, endDate: dateOnlySchema,
+  isHalfDay: z.boolean().default(false), reason: z.string().min(3).max(500),
 });
 
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth();
   if (!session.employeeId) return jsonError("No employee profile linked to this account", 400);
   const parsed = applySchema.safeParse(await req.json().catch(() => null));
-  if (!parsed.success) return jsonError("Invalid leave application");
-
-  const d = parsed.data;
-  const start = new Date(`${d.startDate}T00:00:00`);
-  const end = new Date(`${d.endDate}T00:00:00`);
+  if (!parsed.success) return jsonError(parsed.error.issues[0]?.message || "Invalid leave application");
+  const input = parsed.data;
+  const start = parseDateOnly(input.startDate)!;
+  const end = parseDateOnly(input.endDate)!;
   if (end < start) return jsonError("End date must be on or after start date");
+  if (start.getUTCFullYear() !== end.getUTCFullYear()) return jsonError("A leave request cannot span calendar years; submit one request per year");
+  if (input.isHalfDay && start.getTime() !== end.getTime()) return jsonError("Half-day leave must use the same start and end date");
 
-  const dayDiff = Math.round((end.getTime() - start.getTime()) / 86400000) + 1;
-  const days = d.isHalfDay ? 0.5 : dayDiff;
+  const [leaveType, settings, holidays, overlap] = await Promise.all([
+    db.leaveType.findFirst({ where: { id: input.leaveTypeId, companyId: session.companyId } }),
+    getCompanySettings(session.companyId),
+    db.holiday.findMany({ where: { companyId: session.companyId, date: { gte: start, lte: end } }, select: { date: true } }),
+    db.leaveRequest.findFirst({
+      where: {
+        employeeId: session.employeeId, status: { in: ["PENDING", "APPROVED"] },
+        startDate: { lte: end }, endDate: { gte: start },
+      },
+      select: { id: true },
+    }),
+  ]);
+  if (!leaveType) return jsonError("Leave type not found", 404);
+  if (overlap) return jsonError("This request overlaps an existing pending or approved leave", 409);
 
-  const settings = await db.companySettings.findUnique({ where: { companyId: session.companyId } });
-  void settings;
-
-  const yearOfStart = start.getFullYear();
-  const balance = await db.leaveBalance.findUnique({
-    where: { employeeId_leaveTypeId_year: { employeeId: session.employeeId, leaveTypeId: d.leaveTypeId, year: yearOfStart } },
-  });
-  const entitled = balance ? Number(balance.entitled) + Number(balance.carriedForward) : 0;
-  if (balance && Number(balance.used) + Number(balance.pending) + days > entitled) {
-    return jsonError(`Insufficient balance: available ${entitled - Number(balance.used) - Number(balance.pending)} days`);
+  const holidaySet = new Set(holidays.map((h) => h.date.toISOString().slice(0, 10)));
+  let workingDays = 0;
+  for (let cursor = start; cursor <= end; cursor = addCalendarDays(cursor, 1)) {
+    if (cursor.getUTCDay() !== settings.weekOffDay && !holidaySet.has(cursor.toISOString().slice(0, 10))) workingDays++;
   }
+  const days = input.isHalfDay ? (workingDays ? 0.5 : 0) : workingDays;
+  if (days <= 0) return jsonError("The selected range contains no working days");
+  const year = start.getUTCFullYear();
 
-  const request = await db.leaveRequest.create({
-    data: {
-      employeeId: session.employeeId,
-      leaveTypeId: d.leaveTypeId,
-      startDate: start,
-      endDate: end,
-      days,
-      isHalfDay: d.isHalfDay,
-      reason: d.reason,
-      status: "PENDING",
-    },
-    include: { leaveType: true },
-  });
-
-  if (balance) {
-    await db.leaveBalance.update({
-      where: { id: balance.id },
-      data: { pending: { increment: days } },
+  const request = await db.$transaction(async (tx) => {
+    let balance = await tx.leaveBalance.findUnique({
+      where: { employeeId_leaveTypeId_year: { employeeId: session.employeeId!, leaveTypeId: leaveType.id, year } },
     });
-  }
+    if (!balance) {
+      balance = await tx.leaveBalance.create({
+        data: { employeeId: session.employeeId!, leaveTypeId: leaveType.id, year, entitled: leaveType.annualQuota },
+      });
+    }
+    const available = Number(balance.entitled) + Number(balance.carriedForward) - Number(balance.used) - Number(balance.pending);
+    if (days > available) throw new Error(`INSUFFICIENT_LEAVE:${available}`);
+    const created = await tx.leaveRequest.create({
+      data: {
+        employeeId: session.employeeId!, leaveTypeId: leaveType.id, startDate: start, endDate: end,
+        days, isHalfDay: input.isHalfDay, reason: input.reason, status: "PENDING",
+      },
+      include: { leaveType: true },
+    });
+    await tx.leaveBalance.update({ where: { id: balance.id }, data: { pending: { increment: days } } });
+    return created;
+  }, { isolationLevel: "Serializable" }).catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : "";
+    if (message.startsWith("INSUFFICIENT_LEAVE:")) {
+      const available = message.split(":")[1];
+      throw new ApiError(400, `Insufficient balance: available ${available} days`);
+    }
+    throw error;
+  });
 
   return Response.json({ request }, { status: 201 });
 });

@@ -6,6 +6,7 @@ services:
       POSTGRES_USER: nupurhrms
       POSTGRES_PASSWORD: nupurhrms
       POSTGRES_DB: nupurhrms
+      TZ: UTC
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -14,19 +15,35 @@ services:
       timeout: 3s
       retries: 10
 
+  migrate:
+    build:
+      context: .
+      target: builder
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://nupurhrms:nupurhrms@db:5432/nupurhrms?schema=public
+      SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET to at least 32 random characters}
+      TZ: UTC
+    command: ["npx", "prisma", "migrate", "deploy"]
+    restart: "no"
+
   app:
     build: .
     restart: unless-stopped
     depends_on:
       db:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     environment:
       DATABASE_URL: postgresql://nupurhrms:nupurhrms@db:5432/nupurhrms?schema=public
-      SESSION_SECRET: change-me-to-a-long-random-secret
+      SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET to at least 32 random characters}
+      TZ: UTC
+      TRUST_PROXY_HEADERS: "false"
     ports:
       - "3000:3000"
-    # After first boot, seed once:
-    #   docker compose exec app npx prisma db push && docker compose exec app npx prisma db seed
 
 volumes:
   pgdata:

@@ -1,82 +1,92 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { handle, requireAuth, jsonError } from "@/lib/api";
+import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
+import { getCompanySettings } from "@/lib/attendance";
+import { addCalendarDays } from "@/lib/utils";
+import { writeAudit } from "@/lib/audit";
 
 type Ctx = { params: Promise<{ id: string }> };
-
-const reviewSchema = z.object({
-  status: z.enum(["APPROVED", "REJECTED", "CANCELLED"]),
-  note: z.string().optional(),
-});
+const reviewSchema = z.object({ status: z.enum(["APPROVED", "REJECTED", "CANCELLED"]), note: z.string().max(500).optional() });
 
 export const PATCH = handle<Ctx>(async (req, ctx) => {
   const session = await requireAuth();
   const { id } = await ctx.params;
   const parsed = reviewSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError("Invalid review");
-
   const { status, note } = parsed.data;
-  const request = await db.leaveRequest.findUnique({ where: { id } });
+
+  const request = await db.leaveRequest.findFirst({
+    where: { id, employee: { companyId: session.companyId } },
+    include: { leaveType: true },
+  });
   if (!request) return jsonError("Leave request not found", 404);
-  if (request.status !== "PENDING") return jsonError("This request was already reviewed");
+  if (request.status !== "PENDING") return jsonError("This request was already reviewed", 409);
 
   const isApprover = ["ADMIN", "HR", "MANAGER"].includes(session.role);
-  const isOwner = session.employeeId && request.employeeId === session.employeeId;
-
-  // Approvers may approve/reject/cancel; employees may only cancel their own pending request.
-  if (!isApprover) {
-    if (!isOwner) return jsonError("You do not have permission for this action", 403);
-    if (status !== "CANCELLED") return jsonError("You can only cancel your own request", 403);
+  const isOwner = session.employeeId === request.employeeId;
+  if (!isApprover && (!isOwner || status !== "CANCELLED")) {
+    return jsonError("You can only cancel your own pending request", 403);
   }
+  if (isApprover && status === "CANCELLED" && !isOwner) return jsonError("Approvers should reject, not cancel, a request");
 
-  const updated = await db.leaveRequest.update({
-    where: { id },
-    data: {
-      status: status,
-      reviewerId: session.employeeId,
-      reviewedAt: new Date(),
-      reviewNote: note,
-    },
-  });
-
-  // Adjust the balance: pending → used (approved) or back (rejected/cancelled)
-  const year = request.startDate.getFullYear();
-  const balance = await db.leaveBalance.findUnique({
-    where: { employeeId_leaveTypeId_year: { employeeId: request.employeeId, leaveTypeId: request.leaveTypeId, year } },
-  });
-  if (balance) {
-    if (status === "APPROVED") {
-      await db.leaveBalance.update({
-        where: { id: balance.id },
-        data: { pending: { decrement: request.days }, used: { increment: request.days } },
-      });
-    } else {
-      await db.leaveBalance.update({
-        where: { id: balance.id },
-        data: { pending: { decrement: request.days } },
-      });
-    }
-  }
-
-  // Mark attendance ON_LEAVE for each day in the range (max 31 days, skip existing records)
+  const settings = await getCompanySettings(session.companyId);
+  const holidays = status === "APPROVED" && !request.isHalfDay
+    ? await db.holiday.findMany({
+        where: { companyId: session.companyId, date: { gte: request.startDate, lte: request.endDate } },
+        select: { date: true },
+      })
+    : [];
+  const holidaySet = new Set(holidays.map((h) => h.date.toISOString().slice(0, 10)));
+  const attendanceDays: Date[] = [];
   if (status === "APPROVED" && !request.isHalfDay) {
-    const cursor = new Date(request.startDate);
-    for (let i = 0; i < 31 && cursor <= request.endDate; i++) {
-      const day = new Date(cursor);
-      await db.attendanceRecord.upsert({
-        where: { employeeId_date: { employeeId: request.employeeId, date: day } },
-        create: {
-          companyId: session.companyId,
-          employeeId: request.employeeId,
-          date: day,
-          status: "ON_LEAVE",
-          notes: `Approved leave: ${request.reason}`,
-        },
-        update: { status: "ON_LEAVE" },
-      });
-      cursor.setDate(cursor.getDate() + 1);
+    for (let cursor = request.startDate; cursor <= request.endDate; cursor = addCalendarDays(cursor, 1)) {
+      if (cursor.getUTCDay() !== settings.weekOffDay && !holidaySet.has(cursor.toISOString().slice(0, 10))) attendanceDays.push(cursor);
     }
   }
 
+  await db.$transaction(async (tx) => {
+    const claimed = await tx.leaveRequest.updateMany({
+      where: { id, status: "PENDING", employee: { companyId: session.companyId } },
+      data: { status, reviewerId: session.employeeId, reviewedAt: new Date(), reviewNote: note },
+    });
+    if (claimed.count !== 1) throw new ApiError(409, "This request was already reviewed");
+
+    const year = request.startDate.getUTCFullYear();
+    const balance = await tx.leaveBalance.findUnique({
+      where: { employeeId_leaveTypeId_year: { employeeId: request.employeeId, leaveTypeId: request.leaveTypeId, year } },
+    });
+    if (!balance) throw new ApiError(409, "Leave balance is missing; repair it before reviewing this request");
+    await tx.leaveBalance.update({
+      where: { id: balance.id },
+      data: status === "APPROVED"
+        ? { pending: { decrement: request.days }, used: { increment: request.days } }
+        : { pending: { decrement: request.days } },
+    });
+
+    // Never overwrite a worked/punched day. Conflicts remain visible for HR to resolve.
+    if (attendanceDays.length) {
+      await tx.attendanceRecord.createMany({
+        data: attendanceDays.map((date) => ({
+          companyId: session.companyId, employeeId: request.employeeId, date,
+          status: "ON_LEAVE" as const, notes: `Approved ${request.leaveType.name}: ${request.reason}`,
+        })),
+        skipDuplicates: true,
+      });
+    } else if (status === "APPROVED" && request.isHalfDay) {
+      await tx.attendanceRecord.createMany({
+        data: [{
+          companyId: session.companyId, employeeId: request.employeeId, date: request.startDate,
+          status: "HALF_DAY", notes: `Approved half-day ${request.leaveType.name}: ${request.reason}`,
+        }],
+        skipDuplicates: true,
+      });
+    }
+  });
+
+  await writeAudit({
+    companyId: session.companyId, userId: session.sub, action: `LEAVE_${status}`,
+    entity: "LeaveRequest", entityId: id, meta: { employeeId: request.employeeId, days: Number(request.days) },
+  });
+  const updated = await db.leaveRequest.findUnique({ where: { id }, include: { leaveType: true } });
   return Response.json({ request: updated });
 });

@@ -14,11 +14,12 @@ import net from "node:net";
 import dns from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
-import { ApiError } from "./api";
+import { ApiError } from "./errors";
 import { tallyReplyHasErrors } from "./tally-xml";
 
 export const DEFAULT_TALLY_ENDPOINT = "http://localhost:9000";
 export const MAX_TALLY_XML_BYTES = 5 * 1024 * 1024;
+export const MAX_TALLY_RESPONSE_BYTES = 256 * 1024;
 
 function stripIpBrackets(hostname: string): string {
   return String(hostname || "").replace(/^\[|\]$/g, "");
@@ -147,7 +148,7 @@ export async function resolveAllowedTallyEndpoint(endpoint: string): Promise<Res
   };
 }
 
-/** POST the body with the pinned agent; resolves with the first response chunk. */
+/** POST the body with the pinned agent; reject oversized replies rather than parsing a truncated success. */
 function rawPost(url: URL, body: string, agent: http.Agent | https.Agent, timeoutMs: number): Promise<{ status: number; text: string }> {
   const transport = url.protocol === "https:" ? https : http;
   return new Promise((resolve, reject) => {
@@ -164,8 +165,11 @@ function rawPost(url: URL, body: string, agent: http.Agent | https.Agent, timeou
         let bytes = 0;
         res.on("data", (chunk: Buffer) => {
           bytes += chunk.length;
-          if (bytes <= 4000) chunks.push(chunk);
-          else res.destroy(); // cap the response we keep in memory
+          if (bytes > MAX_TALLY_RESPONSE_BYTES) {
+            res.destroy(new Error("Tally response exceeded the 256 KB safety limit"));
+            return;
+          }
+          chunks.push(chunk);
         });
         res.on("end", () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") }));
         res.on("error", reject);
@@ -217,7 +221,7 @@ export async function checkTallyPort(endpoint: string): Promise<{ reachable: boo
     return { reachable: false, detail: err instanceof Error ? err.message : "Invalid endpoint" };
   }
   const hostname = stripIpBrackets(parsed.hostname).toLowerCase();
-  const port = Number(parsed.port || (parsed.protocol === "https:" ? 443 : 9000));
+  const port = Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
 
   let address: string;
   if (net.isIP(hostname)) {

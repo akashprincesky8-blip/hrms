@@ -134,7 +134,8 @@ export default function EmployeesPage() {
   async function saveAdd() {
     setMsg(null);
     try {
-      await post("/api/employees", { ...form, baseSalary: Number(form.baseSalary) });
+      const result = await post<{ temporaryPassword?: string }>("/api/employees", { ...form, baseSalary: Number(form.baseSalary) });
+      if (result.temporaryPassword) window.alert(`Temporary password (shown once): ${result.temporaryPassword}\nThe employee must change it at first sign-in.`);
       setAddOpen(false);
       await load();
     } catch (e) {

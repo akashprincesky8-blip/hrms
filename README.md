@@ -71,26 +71,26 @@ The AI layer is optional — everything else works without it. To enable it, pro
 Boots an embedded PostgreSQL, seeds a demo manufacturing company with 12 employees and 30 days of realistic attendance, and starts the app:
 
 ```bash
-npm install
+npm ci
 npm run demo
 ```
 
 ### Option 2 — Docker
 
 ```bash
+printf 'SESSION_SECRET=%s\n' "$(openssl rand -base64 48)" > .env
 docker compose up --build
-# first run only: create schema + demo data
-docker compose exec app npx prisma db push
-docker compose exec app npx prisma db seed
+# optional demo data (never seed production):
+docker compose run --rm migrate npx prisma db seed
 ```
 
 ### Option 3 — Manual
 
 ```bash
-npm install
-cp .env.example .env        # set DATABASE_URL + SESSION_SECRET
-npm run db:push             # create schema
-npm run db:seed             # optional: demo data
+npm ci
+cp .env.example .env        # set DATABASE_URL + a unique SESSION_SECRET
+npm run db:deploy           # apply committed migrations
+npm run db:seed             # optional demo data; never seed production
 npm run dev
 ```
 
@@ -147,9 +147,9 @@ The engines are pure functions ([`src/lib/rules.ts`](./src/lib/rules.ts)) covere
 - **Tailwind CSS** + lucide-react — clean, responsive UI
 - **jose** (JWT sessions) + **bcryptjs** + **Zod** — secure auth & validation
 - **GLM** via `z-ai-web-dev-sdk` (server-side only) — the Nupur AI assistant, announcement writer and report insights
-- **PWA** — web manifest, service worker (offline shell, smart caching), install prompts
-- **Vitest** — 62 unit tests for the rule engines, billing math, Tally XML builders and SSRF guards (`npm test`)
-- **Playwright** — 34 E2E tests: auth flows, every page, the invoice → Tally workflow, API authz and RBAC (`npm run test:e2e`, zero-setup via the demo webServer)
+- **PWA** — web manifest, install prompts, and static-asset caching without persisting authenticated HR data
+- **Vitest** — regression tests for rule engines, timezone/payroll math, billing, Tally XML and SSRF guards (`npm test`)
+- **Playwright** — E2E coverage for auth flows, pages, invoice → Tally workflow, API authorization and RBAC (`npm run test:e2e`, zero-setup via the demo webServer)
 - **GitHub Actions** CI
 
 ## Project structure

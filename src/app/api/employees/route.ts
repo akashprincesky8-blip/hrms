@@ -1,7 +1,11 @@
+import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import bcrypt from "bcryptjs";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
+import { dateOnlySchema } from "@/lib/validation";
+import { parseDateOnly } from "@/lib/utils";
+import { writeAudit } from "@/lib/audit";
 
 export const GET = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR", "MANAGER"]);
@@ -9,64 +13,43 @@ export const GET = handle(async (req: Request) => {
   const q = url.searchParams.get("q")?.trim();
   const departmentId = url.searchParams.get("departmentId") || undefined;
   const status = url.searchParams.get("status") || undefined;
-
   const employees = await db.employee.findMany({
     where: {
       companyId: session.companyId,
-      ...(q
-        ? {
-            OR: [
-              { firstName: { contains: q, mode: "insensitive" } },
-              { lastName: { contains: q, mode: "insensitive" } },
-              { employeeCode: { contains: q, mode: "insensitive" } },
-              { email: { contains: q, mode: "insensitive" } },
-            ],
-          }
-        : {}),
-      ...(departmentId ? { departmentId } : {}),
-      ...(status ? { status: status as never } : {}),
+      ...(q ? { OR: [
+        { firstName: { contains: q, mode: "insensitive" } }, { lastName: { contains: q, mode: "insensitive" } },
+        { employeeCode: { contains: q, mode: "insensitive" } }, { email: { contains: q, mode: "insensitive" } },
+      ] } : {}),
+      ...(departmentId ? { departmentId } : {}), ...(status ? { status: status as never } : {}),
     },
     include: {
-      department: true,
-      designation: true,
-      location: true,
-      defaultShift: true,
-      user: { select: { role: true, email: true } },
+      department: true, designation: true, location: true, defaultShift: true,
+      user: { select: { role: true, email: true, isActive: true, mustChangePassword: true } },
     },
     orderBy: { employeeCode: "asc" },
   });
-
+  if (session.role === "MANAGER") {
+    const safeEmployees = employees.map((employee) => {
+      const { baseSalary: _baseSalary, bankName: _bankName, bankAccount: _bankAccount, bankIfsc: _bankIfsc,
+        panNumber: _panNumber, uanNumber: _uanNumber, pfNumber: _pfNumber, esiNumber: _esiNumber, ...safe } = employee;
+      void [_baseSalary, _bankName, _bankAccount, _bankIfsc, _panNumber, _uanNumber, _pfNumber, _esiNumber];
+      return safe;
+    });
+    return Response.json({ employees: safeEmployees });
+  }
   return Response.json({ employees });
 });
 
-/** Accepts "YYYY-MM-DD" and rejects garbage before it reaches Prisma (which would 500). */
-const isoDate = z
-  .string()
-  .refine((s) => !Number.isNaN(new Date(s).getTime()), { message: "Invalid date" });
-
 const createSchema = z.object({
-  firstName: z.string().min(1),
-  lastName: z.string().min(1),
-  email: z.string().email(),
-  phone: z.string().optional(),
-  employeeCode: z.string().min(1),
-  dateOfJoining: isoDate,
-  dateOfBirth: isoDate.optional(),
-  gender: z.enum(["MALE", "FEMALE", "OTHER"]).optional(),
-  departmentId: z.string().optional(),
-  designationId: z.string().optional(),
-  locationId: z.string().optional(),
-  managerId: z.string().optional(),
-  defaultShiftId: z.string().optional(),
+  firstName: z.string().min(1).max(80), lastName: z.string().min(1).max(80), email: z.string().email(),
+  phone: z.string().max(30).optional(), employeeCode: z.string().min(1).max(30),
+  dateOfJoining: dateOnlySchema, dateOfBirth: dateOnlySchema.optional(), gender: z.enum(["MALE", "FEMALE", "OTHER"]).optional(),
+  departmentId: z.string().optional(), designationId: z.string().optional(), locationId: z.string().optional(),
+  managerId: z.string().optional(), defaultShiftId: z.string().optional(),
   employmentType: z.enum(["PERMANENT", "CONTRACT", "INTERN", "TRAINEE"]).default("PERMANENT"),
-  baseSalary: z.number().nonnegative().default(0),
-  bankName: z.string().optional(),
-  bankAccount: z.string().optional(),
-  bankIfsc: z.string().optional(),
-  panNumber: z.string().optional(),
-  uanNumber: z.string().optional(),
-  pfNumber: z.string().optional(),
-  esiNumber: z.string().optional(),
+  baseSalary: z.number().nonnegative().default(0), bankName: z.string().max(100).optional(),
+  bankAccount: z.string().max(50).optional(), bankIfsc: z.string().max(20).optional(), panNumber: z.string().max(20).optional(),
+  uanNumber: z.string().max(30).optional(), pfNumber: z.string().max(30).optional(), esiNumber: z.string().max(30).optional(),
   createLogin: z.boolean().default(true),
 });
 
@@ -74,55 +57,41 @@ export const POST = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR"]);
   const parsed = createSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(parsed.error.issues[0]?.message || "Invalid data");
-
-  const d = parsed.data;
-  const email = d.email.toLowerCase();
+  const input = parsed.data;
+  const email = input.email.toLowerCase();
 
   const clash = await db.employee.findFirst({
-    where: { companyId: session.companyId, OR: [{ email }, { employeeCode: d.employeeCode }] },
+    where: { companyId: session.companyId, OR: [{ email }, { employeeCode: input.employeeCode }] },
   });
-  if (clash) return jsonError("An employee with this email or code already exists");
+  if (clash) return jsonError("An employee with this email or code already exists", 409);
 
-  const employee = await db.employee.create({
-    data: {
-      companyId: session.companyId,
-      employeeCode: d.employeeCode,
-      firstName: d.firstName,
-      lastName: d.lastName,
-      email,
-      phone: d.phone,
-      gender: d.gender,
-      dateOfBirth: d.dateOfBirth ? new Date(d.dateOfBirth) : null,
-      dateOfJoining: new Date(d.dateOfJoining),
-      departmentId: d.departmentId || null,
-      designationId: d.designationId || null,
-      locationId: d.locationId || null,
-      managerId: d.managerId || null,
-      defaultShiftId: d.defaultShiftId || null,
-      employmentType: d.employmentType,
-      baseSalary: d.baseSalary,
-      bankName: d.bankName,
-      bankAccount: d.bankAccount,
-      bankIfsc: d.bankIfsc,
-      panNumber: d.panNumber,
-      uanNumber: d.uanNumber,
-      pfNumber: d.pfNumber,
-      esiNumber: d.esiNumber,
-    },
-  });
+  const references = [
+    input.departmentId ? db.department.count({ where: { id: input.departmentId, companyId: session.companyId } }) : Promise.resolve(1),
+    input.designationId ? db.designation.count({ where: { id: input.designationId, companyId: session.companyId } }) : Promise.resolve(1),
+    input.locationId ? db.location.count({ where: { id: input.locationId, companyId: session.companyId } }) : Promise.resolve(1),
+    input.managerId ? db.employee.count({ where: { id: input.managerId, companyId: session.companyId } }) : Promise.resolve(1),
+    input.defaultShiftId ? db.shiftType.count({ where: { id: input.defaultShiftId, companyId: session.companyId } }) : Promise.resolve(1),
+  ];
+  if ((await Promise.all(references)).some((count) => count !== 1)) return jsonError("One or more selected organization values were not found", 404);
 
-  if (d.createLogin) {
-    const passwordHash = await bcrypt.hash("NupurHR@123", 10);
-    const user = await db.user.create({
+  const temporaryPassword = input.createLogin ? `Np!${randomBytes(9).toString("base64url")}` : undefined;
+  const passwordHash = temporaryPassword ? await bcrypt.hash(temporaryPassword, 12) : undefined;
+  const employee = await db.$transaction(async (tx) => {
+    const user = passwordHash ? await tx.user.create({
+      data: { email, passwordHash, role: "EMPLOYEE", companyId: session.companyId, mustChangePassword: true },
+    }) : null;
+    return tx.employee.create({
       data: {
-        email,
-        passwordHash,
-        role: "EMPLOYEE",
-        companyId: session.companyId,
+        companyId: session.companyId, employeeCode: input.employeeCode, firstName: input.firstName, lastName: input.lastName,
+        email, phone: input.phone, gender: input.gender, dateOfBirth: input.dateOfBirth ? parseDateOnly(input.dateOfBirth) : null,
+        dateOfJoining: parseDateOnly(input.dateOfJoining)!, departmentId: input.departmentId || null,
+        designationId: input.designationId || null, locationId: input.locationId || null, managerId: input.managerId || null,
+        defaultShiftId: input.defaultShiftId || null, employmentType: input.employmentType, baseSalary: input.baseSalary,
+        bankName: input.bankName, bankAccount: input.bankAccount, bankIfsc: input.bankIfsc, panNumber: input.panNumber,
+        uanNumber: input.uanNumber, pfNumber: input.pfNumber, esiNumber: input.esiNumber, userId: user?.id,
       },
     });
-    await db.employee.update({ where: { id: employee.id }, data: { userId: user.id } });
-  }
-
-  return Response.json({ employee }, { status: 201 });
+  });
+  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "EMPLOYEE_CREATED", entity: "Employee", entityId: employee.id });
+  return Response.json({ employee, temporaryPassword }, { status: 201 });
 });

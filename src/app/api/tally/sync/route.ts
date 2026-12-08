@@ -4,13 +4,15 @@ import { handle, requireAuth, jsonError } from "@/lib/api";
 import { getBillingConfig } from "@/lib/billing-server";
 import { postTallyXml, MAX_TALLY_XML_BYTES } from "@/lib/tally-client";
 import { envelope, voucherXml, isTallyVersion, type TallyVersion } from "@/lib/tally-xml";
+import { dateOnlySchema } from "@/lib/validation";
+import { parseDateOnly } from "@/lib/utils";
 
 const MAX_ROWS = 500;
 const MAX_VOUCHER_DAYS = 92;
 
 const syncSchema = z.object({
-  from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "from must be YYYY-MM-DD"),
-  to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "to must be YYYY-MM-DD"),
+  from: dateOnlySchema,
+  to: dateOnlySchema,
   endpoint: z.string().max(200).optional(),
   version: z.string().optional(),
 });
@@ -31,14 +33,16 @@ export const POST = handle(async (req: Request) => {
   const { from, to, endpoint: endpointOverride, version: versionOverride } = parsed.data;
 
   const billing = await getBillingConfig(session.companyId);
-  const endpoint = endpointOverride?.trim() || billing.tallyEndpoint!;
+  const endpoint = endpointOverride?.trim() || billing.tallyEndpoint?.trim();
+  if (!endpoint) return jsonError("Configure a Tally endpoint before syncing");
+  const requiredLedgers = [billing.salesLedger, billing.cgstLedger, billing.sgstLedger, billing.igstLedger, billing.roundOffLedger];
+  if (requiredLedgers.some((ledger) => !ledger?.trim())) return jsonError("Configure all Tally ledger names before syncing");
   const versionParam = versionOverride?.trim() || billing.tallyVersion || "prime2.1";
   if (!isTallyVersion(versionParam)) return jsonError("Unsupported Tally version. Use: erp9, prime2.0, prime2.1");
   const version = versionParam as TallyVersion;
 
-  const fromDay = new Date(`${from}T00:00:00.000Z`);
-  const toDay = new Date(`${to}T00:00:00.000Z`);
-  if (Number.isNaN(fromDay.getTime()) || Number.isNaN(toDay.getTime())) return jsonError("Invalid dates");
+  const fromDay = parseDateOnly(from)!;
+  const toDay = parseDateOnly(to)!;
   if (toDay < fromDay) return jsonError("The to date must be on or after the from date");
   const days = (toDay.getTime() - fromDay.getTime()) / 86_400_000 + 1;
   if (days > MAX_VOUCHER_DAYS) return jsonError(`Sync is limited to ${MAX_VOUCHER_DAYS} days per request`);
@@ -81,11 +85,11 @@ export const POST = handle(async (req: Request) => {
           lines: inv.lines.map((l) => ({ description: l.description, qty: l.qty, rate: l.rate, amount: l.amount })),
         },
         {
-          salesLedger: billing.salesLedger!,
-          cgstLedger: billing.cgstLedger!,
-          sgstLedger: billing.sgstLedger!,
-          igstLedger: billing.igstLedger!,
-          roundOffLedger: billing.roundOffLedger!,
+          salesLedger: billing.salesLedger as string,
+          cgstLedger: billing.cgstLedger as string,
+          sgstLedger: billing.sgstLedger as string,
+          igstLedger: billing.igstLedger as string,
+          roundOffLedger: billing.roundOffLedger as string,
         },
         { version },
       ),

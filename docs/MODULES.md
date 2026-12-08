@@ -14,7 +14,7 @@ Legend: ✅ implemented in the MVP · 🔜 schema-ready, UI/flow on the roadmap
 - Master data: code, name, contact, DOB, joining date, gender, employment type (PERMANENT / CONTRACT / INTERN / TRAINEE)
 - Org mapping: department (tree), designation (level), location/site, manager (reporting line), default shift
 - Statutory & bank fields: PAN, UAN, PF, ESI, bank account/IFSC
-- Login accounts created by HR (default password, employee role)
+- Login accounts created by HR (one-time random password, employee role; admins can promote roles)
 - Search + department filters, edit flows
 - 🔜 Employee self-service profile, org chart view, document vault with expiry alerts, offboarding/exit workflow
 
@@ -114,8 +114,9 @@ Legend: ✅ implemented in the MVP · 🔜 schema-ready, UI/flow on the roadmap
 - PPE issue register with return due dates
 - 🔜 Contractor worker attendance, compliance expiry alerts, incident analytics, PPE stock levels
 
-## 15. Communication & Platform 🔜 (schema ready: `Announcement`, `Notification`, `Document`, `AuditLog`)
+## 15. Communication & Platform 🚧
 
-- Announcements with audience targeting (all / department / location)
-- User notifications, document vault, audit trail
+- ✅ Announcements with audience targeting (all / department / location)
+- ✅ Late-escalation notifications and audit writes for payroll, approvals, settings, users, employees and invoices
+- 🔜 Document vault and broader event coverage
 - 🔜 In-app notification bell, WhatsApp/e-mail dispatch, push notifications via service worker, multi-company UI switcher, Hindi localization, dark mode

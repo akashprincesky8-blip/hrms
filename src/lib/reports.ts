@@ -1,84 +1,87 @@
 import { db } from "@/lib/db";
 import { getCompanySettings } from "@/lib/attendance";
-import { monthStart, monthEnd } from "@/lib/utils";
+import { addCalendarDays, dateOnlyInTimeZone, monthEnd, monthStart } from "@/lib/utils";
 import { aggregateLateMonth } from "@/lib/rules";
 
 export type ReportType = "attendance" | "late" | "overtime";
 
-/**
- * Build the per-employee monthly report rows used by the Reports page,
- * CSV export and the AI insights feature. One pass per employee keeps the
- * queries bounded; result columns vary with `type`.
- */
-export async function buildReportRows(
-  companyId: string,
-  month: string,
-  type: ReportType,
-): Promise<Record<string, unknown>[]> {
+export async function buildReportRows(companyId: string, month: string, type: ReportType): Promise<Record<string, unknown>[]> {
   const settings = await getCompanySettings(companyId);
-  const employees = await db.employee.findMany({
-    where: { companyId, status: "ACTIVE" },
-    include: { department: { select: { name: true } } },
-    orderBy: { employeeCode: "asc" },
-  });
+  const start = monthStart(month);
+  const end = monthEnd(month);
+  const lastDay = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate()));
+  const today = dateOnlyInTimeZone(new Date(), settings.timezone);
+  const cutoff = lastDay < today ? lastDay : today;
 
+  const [employees, attendance, logs, holidays] = await Promise.all([
+    db.employee.findMany({
+      where: { companyId, dateOfJoining: { lte: end }, OR: [{ dateOfLeaving: null }, { dateOfLeaving: { gte: start } }] },
+      include: { department: { select: { name: true } }, defaultShift: { select: { workingDays: true } } },
+      orderBy: { employeeCode: "asc" },
+    }),
+    db.attendanceRecord.findMany({
+      where: { companyId, date: { gte: start, lte: end } },
+      select: { employeeId: true, status: true, lateMinutes: true, workedMinutes: true, otMinutes: true, date: true },
+    }),
+    type === "overtime" ? db.overtimeLog.findMany({
+      where: { companyId, date: { gte: start, lte: end } },
+      select: { employeeId: true, otType: true, actualMinutes: true, status: true },
+    }) : Promise.resolve([]),
+    db.holiday.findMany({ where: { companyId, date: { gte: start, lte: end } }, select: { date: true, isPaid: true } }),
+  ]);
+  const attendanceByEmployee = new Map<string, typeof attendance>();
+  for (const record of attendance) {
+    const list = attendanceByEmployee.get(record.employeeId) ?? [];
+    list.push(record); attendanceByEmployee.set(record.employeeId, list);
+  }
+  const logsByEmployee = new Map<string, typeof logs>();
+  for (const log of logs) {
+    const list = logsByEmployee.get(log.employeeId) ?? [];
+    list.push(log); logsByEmployee.set(log.employeeId, list);
+  }
+  const holidaySet = new Set(holidays.filter((holiday) => holiday.isPaid).map((holiday) => holiday.date.toISOString().slice(0, 10)));
   const rows: Record<string, unknown>[] = [];
-  for (const emp of employees) {
-    const records = await db.attendanceRecord.findMany({
-      where: { employeeId: emp.id, date: { gte: monthStart(month), lte: monthEnd(month) } },
-      select: { status: true, lateMinutes: true, workedMinutes: true, otMinutes: true, date: true },
-    });
-    const present = records.filter((r) => ["PRESENT", "LATE", "HALF_DAY"].includes(r.status)).length;
-    const absent = records.filter((r) => r.status === "ABSENT").length;
-    const onLeave = records.filter((r) => r.status === "ON_LEAVE").length;
-    const halfDays = records.filter((r) => r.status === "HALF_DAY").length;
-    const workedMinutes = records.reduce((a, r) => a + r.workedMinutes, 0);
-    const otMinutes = records.reduce((a, r) => a + r.otMinutes, 0);
+
+  for (const employee of employees) {
+    const records = attendanceByEmployee.get(employee.id) ?? [];
+    const recordDates = new Set(records.map((record) => record.date.toISOString().slice(0, 10)));
+    let missingWorkingDays = 0;
+    for (let day = start; day <= cutoff; day = addCalendarDays(day, 1)) {
+      if (day < new Date(Date.UTC(employee.dateOfJoining.getUTCFullYear(), employee.dateOfJoining.getUTCMonth(), employee.dateOfJoining.getUTCDate()))) continue;
+      if (employee.dateOfLeaving && day > employee.dateOfLeaving) continue;
+      const key = day.toISOString().slice(0, 10);
+      const weekOff = day.getUTCDay() === settings.weekOffDay && (employee.defaultShift?.workingDays ?? 6) < 7;
+      if (!weekOff && !holidaySet.has(key) && !recordDates.has(key)) missingWorkingDays++;
+    }
+    const present = records.filter((record) => ["PRESENT", "LATE", "HALF_DAY"].includes(record.status)).length;
+    const absent = records.filter((record) => record.status === "ABSENT").length + missingWorkingDays;
+    const onLeave = records.filter((record) => record.status === "ON_LEAVE").length;
+    const halfDays = records.filter((record) => record.status === "HALF_DAY").length;
+    const workedMinutes = records.reduce((sum, record) => sum + record.workedMinutes, 0);
+    const otMinutes = records.reduce((sum, record) => sum + record.otMinutes, 0);
+    const base = { employeeCode: employee.employeeCode, name: `${employee.firstName} ${employee.lastName}`, department: employee.department?.name };
 
     if (type === "late") {
-      const effective = records.map((r) => Math.max(0, r.lateMinutes - settings.lateRules.graceMinutes));
+      const effective = records.map((record) => Math.max(0, record.lateMinutes - settings.lateRules.graceMinutes));
       const summary = aggregateLateMonth(effective, settings.lateRules, 0);
-      rows.push({
-        employeeCode: emp.employeeCode,
-        name: `${emp.firstName} ${emp.lastName}`,
-        department: emp.department?.name,
-        lateMarks: summary.lateMarks,
-        totalLateMinutes: summary.totalLateMinutes,
-        halfDayTriggered: summary.halfDayTriggered,
-        escalation: summary.escalation,
-      });
+      rows.push({ ...base, lateMarks: summary.lateMarks, totalLateMinutes: summary.totalLateMinutes, halfDayTriggered: summary.halfDayTriggered, escalation: summary.escalation });
     } else if (type === "overtime") {
-      const logs = await db.overtimeLog.findMany({
-        where: { employeeId: emp.id, date: { gte: monthStart(month), lte: monthEnd(month) } },
-        select: { otType: true, actualMinutes: true, status: true },
-      });
+      const employeeLogs = logsByEmployee.get(employee.id) ?? [];
       const byType: Record<string, number> = {};
-      for (const l of logs) byType[l.otType] = (byType[l.otType] || 0) + l.actualMinutes;
+      for (const log of employeeLogs) byType[log.otType] = (byType[log.otType] || 0) + log.actualMinutes;
+      const payable = settings.otRules.requirePreApproval ? ["APPROVED", "PAID"] : ["AUTO_DRAFT", "APPROVED", "PAID"];
       rows.push({
-        employeeCode: emp.employeeCode,
-        name: `${emp.firstName} ${emp.lastName}`,
-        department: emp.department?.name,
-        totalOtMinutes: otMinutes,
-        approvedOtMinutes: logs
-          .filter((l) => ["APPROVED", "PAID", "AUTO_DRAFT"].includes(l.status))
-          .reduce((a, l) => a + l.actualMinutes, 0),
-        byType,
+        ...base, totalOtMinutes: otMinutes,
+        approvedOtMinutes: employeeLogs.filter((log) => payable.includes(log.status)).reduce((sum, log) => sum + log.actualMinutes, 0), byType,
       });
     } else {
       rows.push({
-        employeeCode: emp.employeeCode,
-        name: `${emp.firstName} ${emp.lastName}`,
-        department: emp.department?.name,
-        present,
-        absent,
-        onLeave,
-        halfDays,
-        lateMarks: records.filter((r) => r.status === "LATE").length,
+        ...base, present, absent, onLeave, halfDays,
+        lateMarks: records.filter((record) => record.status === "LATE").length,
         otHours: Math.round((otMinutes / 60) * 10) / 10,
         totalWorkedHours: Math.round((workedMinutes / 60) * 10) / 10,
       });
     }
   }
-
   return rows;
 }

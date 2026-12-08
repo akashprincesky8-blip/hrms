@@ -7,7 +7,7 @@ Status legend: ✅ shipped in MVP · 🚧 next · 🔮 later
 - Next.js 15 + Prisma 6 + PostgreSQL, TypeScript strict
 - Full-vision data model (35+ models) covering every planned module
 - Auth & RBAC (Admin / HR / Manager / Employee) with edge middleware
-- PWA: manifest, service worker (offline shell, smart caching), installable, icons
+- PWA: manifest, installable icons, public static-asset caching (authenticated pages are intentionally network-only)
 - Zero-setup demo (`npm run demo` with embedded PostgreSQL), Docker Compose, GitHub Actions CI
 - Unit tests for the rule engines
 

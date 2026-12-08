@@ -11,11 +11,11 @@ import bcrypt from "bcryptjs";
 import {
   computeLateArrival,
   computeOvertime,
-  roundTo,
   parseHHMM,
   shiftWindow,
   DEFAULT_OT_RULES,
   DEFAULT_LATE_RULES,
+  DEFAULT_PAYROLL_RULES,
   type SalaryComponent,
 } from "../src/lib/rules";
 import { computeTotals, DEFAULT_BILLING } from "../src/lib/billing";
@@ -60,7 +60,7 @@ async function main() {
         create: {
           otRuleJson: DEFAULT_OT_RULES as unknown as Prisma.InputJsonObject,
           lateRuleJson: DEFAULT_LATE_RULES as unknown as Prisma.InputJsonObject,
-          payrollJson: {},
+          payrollJson: DEFAULT_PAYROLL_RULES as unknown as Prisma.InputJsonObject,
           weekOffDays: 0,
         },
       },
@@ -192,7 +192,7 @@ async function main() {
     });
 
     const user = await db.user.create({
-      data: { email: def.email, passwordHash: hash, role: def.role, companyId: company.id },
+      data: { email: def.email, passwordHash: hash, role: def.role, companyId: company.id, mustChangePassword: false },
     });
     await db.employee.update({ where: { id: emp.id }, data: { userId: user.id } });
 

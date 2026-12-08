@@ -3,105 +3,76 @@
 ## 1. Zero-setup demo (local)
 
 ```bash
-npm install
+npm ci
 npm run demo
 ```
 
-`scripts/demo.mjs` boots an **embedded PostgreSQL** (port 55432, data in `.embedded-pg/`), pushes the Prisma schema, seeds a demo manufacturing company (12 employees, 30 days of attendance with late arrivals and overtime) and starts Next.js on port 3000. Sign in with `admin@nupurhrms.dev / Admin@123`.
+`scripts/demo.mjs` boots embedded PostgreSQL on port 55432, applies committed Prisma migrations, seeds a demo company, and starts Next.js on port 3000. Sign in with `admin@nupurhrms.dev / Admin@123`.
 
-Stop with `Ctrl+C` (shuts the database down cleanly). Re-running keeps the seeded data (`persistent: true`); delete `.embedded-pg/` for a factory reset.
+Stop with `Ctrl+C`. The database persists in `.embedded-pg/`; delete that ignored directory for a factory reset. The demo never installs dependencies at runtime, so run `npm ci` first.
 
-## 2. Docker Compose (self-host)
+## 2. Docker Compose (self-hosted)
+
+Create a `.env` with a random secret, then start the stack:
 
 ```bash
+printf 'SESSION_SECRET=%s\n' "$(openssl rand -base64 48)" > .env
 docker compose up --build -d
-# first boot only:
-docker compose exec app npx prisma db push
-docker compose exec app npx prisma db seed    # optional demo data
+# Optional demo data (do not seed production):
+docker compose run --rm migrate npx prisma db seed
 ```
 
-- App on `http://localhost:3000`, PostgreSQL 16 with a healthcheck and a named volume.
-- Set a real `SESSION_SECRET` in `docker-compose.yml` before going live.
-- The image is a multi-stage build using Next.js `standalone` output (small runtime layer, non-root user).
+The one-shot `migrate` service runs `prisma migrate deploy` before the application starts. The app runs as a non-root user on port 3000 and exposes `/api/health` for the Docker healthcheck. PostgreSQL data is stored in the `pgdata` volume.
 
-## 3. Vercel (or any Node host) + managed Postgres
+## 3. Managed Node host / Vercel
 
-1. Create a PostgreSQL database (Neon, Supabase, RDS, Cloud SQL…).
-2. Set environment variables:
-   - `DATABASE_URL` — Postgres connection string
-   - `SESSION_SECRET` — long random string (`openssl rand -base64 48`)
-3. Once, from your machine or CI: `DATABASE_URL=... npx prisma db push` (or `prisma migrate deploy` after committing migrations).
-4. Deploy the repo; build command `npm run build`, start `npm start`.
+1. Create PostgreSQL (Neon, Supabase, RDS, Cloud SQL, etc.).
+2. Set `DATABASE_URL` and a unique `SESSION_SECRET` of at least 32 characters.
+3. Run `npx prisma migrate deploy` against the production database from a trusted release job.
+4. Build with `npm run build`; start with `npm start`.
+
+### Baseline an existing db-push installation
+
+The repository now contains a baseline migration. A database previously created with `prisma db push` already has those objects, so mark the baseline as applied once before the first deploy:
+
+```bash
+DATABASE_URL='...' npx prisma migrate resolve --applied 20261208000000_init
+DATABASE_URL='...' npx prisma migrate deploy
+```
+
+Back up the database before baselining. New installations should only run `migrate deploy`.
 
 ## 4. Environment variables
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
 | `DATABASE_URL` | yes | PostgreSQL connection string |
-| `SESSION_SECRET` | yes (prod) | JWT signing secret for session cookies |
-| `ZAI_API_KEY` / SDK config | no | GLM credentials for the Nupur AI features (optional; without them AI buttons show a friendly 503) |
-| `TALLY_ENDPOINT` | no | Default Tally XML/HTTP server (`http://localhost:9000`); per-company value in Settings usually wins |
-| `COMPANY_GSTIN`, `COMPANY_STATE_CODE`, `COMPANY_ADDRESS` | no | Optional env fallbacks for the billing identity |
+| `SESSION_SECRET` | production | JWT key; production refuses missing, known-demo, or shorter-than-32-character values |
+| `TZ` | recommended (`UTC`) | Process timezone. Company calendar math uses `Company.timezone`, not this value |
+| `TRUST_PROXY_HEADERS` | no (`false`) | Set `true` only behind a proxy that strips client-supplied forwarding headers |
+| `ZAI_API_KEY` / SDK config | no | Optional credentials for Nupur AI |
+| `TALLY_ENDPOINT` | no | Tally XML/HTTP fallback; company Settings normally wins |
+| `COMPANY_GSTIN`, `COMPANY_STATE_CODE`, `COMPANY_ADDRESS` | no | Billing identity fallbacks |
 
-## 4b. Continuous Integration (GitHub Actions)
+## 5. Continuous integration
 
-GitHub loads workflows only from `.github/workflows/`, so create `ci.yml` in the
-GitHub UI (or locally if your tooling allows that path) with:
+`.github/workflows/ci.yml` is authoritative. It uses `npm ci`, generates and validates Prisma, runs ESLint, strict TypeScript, Vitest, the production build, and the Playwright E2E suite. A failing E2E run uploads the Playwright report.
 
-```yaml
-name: CI
-on:
-  push: { branches: [main] }
-  pull_request: { branches: [main] }
-jobs:
-  build-and-test:
-    runs-on: ubuntu-latest
-    env:
-      DATABASE_URL: postgresql://nupurhrms:nupurhrms@localhost:5432/nupurhrms
-      SESSION_SECRET: ci-secret-not-for-production
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: nupurhrms
-          POSTGRES_PASSWORD: nupurhrms
-          POSTGRES_DB: nupurhrms
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd pg_isready --health-interval 5s
-          --health-timeout 5s --health-retries 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: 20, cache: npm }
-      - run: npm ci || npm install
-      - run: npx playwright install --with-deps chromium
-      - run: npx prisma db push
-      - run: npx prisma db seed || npx tsx prisma/seed.ts
-      - run: npm run typecheck
-      - run: npm test
-      - run: npm run build
-      - run: npm run test:e2e
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with: { name: playwright-report, path: test-results/, retention-days: 7 }
-```
+## 6. Production checklist
 
-The E2E job boots the zero-setup demo server itself (embedded PostgreSQL is
-only needed locally; in CI the service container supplies the real database).
+- [ ] Generate a unique `SESSION_SECRET`; never use demo credentials or the example value
+- [ ] Use HTTPS (session cookies are `secure` in production)
+- [ ] Do not seed production; newly created users receive a one-time random password and must change it
+- [ ] Run `prisma migrate deploy` as a release step and take a backup first
+- [ ] Configure daily database backups and test restoration
+- [ ] Keep the process `TZ=UTC`; set each company's IANA timezone in Settings
+- [ ] Review OT, late, payroll, geo-fence, tax, and leave policies before go-live
+- [ ] Set `TRUST_PROXY_HEADERS=true` only for a correctly configured trusted edge proxy
+- [ ] Restrict database and Tally network access
+- [ ] Monitor `/api/health`, application logs, failed payroll runs, and the append-only `AuditLog`
 
-## 5. Production checklist
+## 7. Upgrades
 
-- [ ] Strong `SESSION_SECRET` (not the demo value)
-- [ ] HTTPS in front of the app (cookies set `secure` when `NODE_ENV=production`)
-- [ ] Change all seeded demo passwords or run without seed
-- [ ] Database backups (daily dump) + volume snapshots
-- [ ] Set the correct deployment timezone — attendance "days" and shift math use server-local time (`TZ=Asia/Kolkata` for India)
-- [ ] Review rule engines in Settings for your policies before go-live
-- [ ] Restrict DB network access; run the container as non-root (Docker image already does)
-- [ ] Monitor: Next.js logs + `AuditLog` table
+Create schema changes with `npm run db:migrate`, review the generated SQL, commit it, and run `npm run db:deploy` on release. Never use `db push` against production.
 
-## 6. Upgrades
-
-- Schema changes: commit migrations (`npx prisma migrate dev`) and run `npx prisma migrate deploy` on release.
-- The PWA service worker is versioned by the `CACHE` constant in `public/sw.js` — bump it when precache contents change so clients refresh.
+The service worker caches public static assets only. Authenticated HTML and API data are never persisted, and logout purges caches left by older versions.

@@ -87,6 +87,7 @@ enum PayrollStatus {
   PROCESSING
   COMPLETED
   LOCKED
+  FAILED
 }
 
 enum LeaveRequestStatus {
@@ -188,7 +189,8 @@ model CompanySettings {
   otRuleJson   Json // OvertimeRules (multipliers, caps, approval policy)
   lateRuleJson Json // LateRules (grace period, late-mark policy, deductions)
   payrollJson  Json // PayrollRules (statutory components, working days, rates)
-  weekOffDays  Int  @default(0) // ISO weekday number for the default week-off (0 = Sunday)
+  weekOffDays  Int  @default(0) // weekday number for the default week-off (0 = Sunday)
+  enforceGeoFence Boolean @default(false) // reject punches outside an assigned location
 
   // Billing & Tally configuration (see docs/INTEGRATIONS.md):
   // { companyGstin, companyStateCode, companyAddress, invoicePrefix,
@@ -208,6 +210,7 @@ model User {
   company      Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
   employee     Employee? @relation("UserEmployee")
   isActive     Boolean   @default(true)
+  mustChangePassword Boolean @default(true)
   lastLoginAt  DateTime?
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
@@ -270,11 +273,12 @@ model Employee {
   userId        String?   @unique
   firstName     String
   lastName      String
-  email         String    @unique
+  email         String
   phone         String?
   gender        Gender?
   dateOfBirth   DateTime?
   dateOfJoining DateTime
+  dateOfLeaving DateTime? @db.Date
   photoUrl      String?
   address       String?
 
@@ -328,6 +332,7 @@ model Employee {
   updatedAt DateTime @updatedAt
 
   @@unique([companyId, employeeCode])
+  @@unique([companyId, email])
   @@index([companyId, status])
 }
 
@@ -863,6 +868,16 @@ model AuditLog {
   entityId  String?
   metaJson  Json?
   createdAt DateTime @default(now())
+}
+
+// Shared across application instances; keys are SHA-256 hashes (never raw e-mails/IPs).
+model RateLimitBucket {
+  key         String   @id
+  windowStart DateTime
+  count       Int      @default(0)
+  updatedAt   DateTime @updatedAt
+
+  @@index([updatedAt])
 }
 
 // ---------- Billing, invoicing & Tally ERP integration ----------

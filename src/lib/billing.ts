@@ -139,7 +139,8 @@ export function computeTotals(
  */
 export function nextInvoiceNumber(date: Date, prefix = DEFAULT_BILLING.invoicePrefix, existingNumbers: string[] = []): string {
   const fy = indianFinancialYear(date);
-  const rx = new RegExp(`^${prefix}-${fy}-(\\d+)$`);
+  const safePrefix = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const rx = new RegExp(`^${safePrefix}-${fy}-(\\d+)$`);
   const max = existingNumbers.reduce((m, n) => {
     const match = rx.exec(n);
     return match ? Math.max(m, Number(match[1])) : m;
@@ -149,9 +150,9 @@ export function nextInvoiceNumber(date: Date, prefix = DEFAULT_BILLING.invoicePr
 
 /** Indian financial year label (Apr–Mar), e.g. 2026-27. */
 export function indianFinancialYear(date: Date): string {
-  const year = date.getFullYear();
+  const year = date.getUTCFullYear();
   // January–March belong to the FY that started the previous April.
-  const startYear = date.getMonth() >= 3 ? year : year - 1;
+  const startYear = date.getUTCMonth() >= 3 ? year : year - 1;
   const endShort = String((startYear + 1) % 100).padStart(2, "0");
   return `${startYear}-${endShort}`;
 }
