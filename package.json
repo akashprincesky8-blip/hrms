@@ -24,7 +24,7 @@
   "dependencies": {
     "@prisma/client": "^6.2.0",
     "bcryptjs": "^2.4.3",
-    "jose": "^5.9.6",
+    "jose": "^6.3.0",
     "lucide-react": "^0.469.0",
     "next": "^15.5.0",
     "pdfkit": "^0.21.0",
