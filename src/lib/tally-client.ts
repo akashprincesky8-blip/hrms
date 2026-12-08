@@ -1,0 +1,253 @@
+/**
+ * Tally XML/HTTP client with SSRF guards.
+ *
+ * Posting to a user-supplied endpoint is a classic SSRF hole, so this module
+ * only talks to loopback/RFC1918 targets: the endpoint must use http(s), must
+ * not carry credentials, its port must match the configured Tally port
+ * (default 9000), hostnames must resolve exclusively to private addresses,
+ * and the socket is pinned to the first validated address so DNS cannot be
+ * rebound between validation and connection. Redirects and environment
+ * proxies are disabled; the response size is capped.
+ */
+
+import net from "node:net";
+import dns from "node:dns/promises";
+import http from "node:http";
+import https from "node:https";
+import { ApiError } from "./api";
+import { tallyReplyHasErrors } from "./tally-xml";
+
+export const DEFAULT_TALLY_ENDPOINT = "http://localhost:9000";
+export const MAX_TALLY_XML_BYTES = 5 * 1024 * 1024;
+
+function stripIpBrackets(hostname: string): string {
+  return String(hostname || "").replace(/^\[|\]$/g, "");
+}
+
+/** Loopback + RFC1918 + RFC4193 unique-local only; link-local (cloud metadata) is excluded. */
+export function isPrivateLanAddress(address: string): boolean {
+  const value = stripIpBrackets(address).toLowerCase();
+  const family = net.isIP(value);
+  if (family === 4) {
+    const parts = value.split(".").map(Number);
+    if (parts[0] === 127 || parts[0] === 10) return true;
+    if (parts[0] === 192 && parts[1] === 168) return true;
+    return parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31;
+  }
+  if (family === 6) {
+    if (value === "::1") return true;
+    if (value === "fd00:ec2::254") return false; // AWS IMDS IPv6
+    return value.startsWith("fc") || value.startsWith("fd");
+  }
+  return false;
+}
+
+function configuredEndpoint(): URL | null {
+  const raw = process.env.TALLY_ENDPOINT || DEFAULT_TALLY_ENDPOINT;
+  try {
+    const url = new URL(raw);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return null;
+    return url;
+  } catch {
+    return null;
+  }
+}
+
+/** Validate the endpoint shape and restrict host/port to the private LAN. */
+export function assertAllowedTallyEndpoint(endpoint: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(endpoint);
+  } catch {
+    throw new ApiError(400, "Invalid Tally endpoint URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new ApiError(400, "Tally endpoint must use http or https");
+  }
+  if (parsed.username || parsed.password) {
+    throw new ApiError(400, "Tally endpoint must not contain credentials");
+  }
+
+  const host = stripIpBrackets(parsed.hostname).toLowerCase();
+  const configured = configuredEndpoint();
+  const configuredHost = configured ? stripIpBrackets(configured.hostname).toLowerCase() : null;
+  const allowedPort = configured ? configured.port || (configured.protocol === "https:" ? "443" : "80") : "9000";
+  const endpointPort = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+  const isLiteral = net.isIP(host) !== 0;
+  const isLocalName = host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local");
+  const isConfigured = configured && host === configuredHost && parsed.protocol === configured.protocol;
+
+  if (isLiteral && !isPrivateLanAddress(host)) {
+    throw new ApiError(400, "Tally sync is restricted to the local network or the configured Tally server");
+  }
+  if (endpointPort !== allowedPort || (!isLiteral && !isLocalName && !isConfigured)) {
+    throw new ApiError(400, `Tally sync must target the configured Tally port (${allowedPort})`);
+  }
+  return parsed;
+}
+
+export interface ResolvedTallyEndpoint {
+  url: string;
+  httpAgent: http.Agent;
+  httpsAgent: https.Agent;
+}
+
+interface PinnedLookupOptions {
+  all?: boolean;
+}
+
+type LookupCallback = (err: NodeJS.ErrnoException | null, addr?: string, family?: number) => void;
+
+type LookupAllCallback = (err: NodeJS.ErrnoException | null, addresses?: { address: string; family: number }[]) => void;
+
+/**
+ * Resolve the hostname once and pin both validation and connection to the
+ * first address that passed the private-LAN check (DNS-rebinding defence).
+ */
+export async function resolveAllowedTallyEndpoint(endpoint: string): Promise<ResolvedTallyEndpoint> {
+  const url = assertAllowedTallyEndpoint(endpoint);
+  const hostname = stripIpBrackets(url.hostname).toLowerCase();
+
+  let addresses: { address: string; family: number }[];
+  if (net.isIP(hostname)) {
+    if (!isPrivateLanAddress(hostname)) {
+      throw new ApiError(400, "Tally sync is restricted to the local network or the configured Tally server");
+    }
+    addresses = [{ address: hostname, family: net.isIP(hostname) }];
+  } else {
+    try {
+      addresses = await dns.lookup(hostname, { all: true, verbatim: true });
+    } catch {
+      throw new ApiError(400, "Tally hostname could not be resolved");
+    }
+    if (!addresses.length || addresses.some((a) => !isPrivateLanAddress(a.address))) {
+      throw new ApiError(400, "Tally hostname must resolve only to private LAN addresses");
+    }
+  }
+
+  const pinned = addresses[0];
+  // Never delegate the socket lookup back to the system resolver — always
+  // answer with the validated address, whatever DNS says later.
+  const lookup = (host: string, options: PinnedLookupOptions, cb: LookupCallback | LookupAllCallback): void => {
+    if (stripIpBrackets(host).toLowerCase() !== hostname) {
+      (cb as LookupCallback)(new Error("Unexpected hostname while connecting to Tally") as NodeJS.ErrnoException);
+      return;
+    }
+    if (options && options.all) {
+      (cb as LookupAllCallback)(null, [{ address: pinned.address, family: pinned.family }]);
+      return;
+    }
+    (cb as LookupCallback)(null, pinned.address, pinned.family);
+  };
+
+  return {
+    url: url.toString(),
+    httpAgent: new http.Agent({ lookup: lookup as never, keepAlive: false }),
+    httpsAgent: new https.Agent({ lookup: lookup as never, keepAlive: false }),
+  };
+}
+
+/** POST the body with the pinned agent; resolves with the first response chunk. */
+function rawPost(url: URL, body: string, agent: http.Agent | https.Agent, timeoutMs: number): Promise<{ status: number; text: string }> {
+  const transport = url.protocol === "https:" ? https : http;
+  return new Promise((resolve, reject) => {
+    const req = transport.request(
+      url,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/xml", "Content-Length": Buffer.byteLength(body, "utf8") },
+        agent,
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        let bytes = 0;
+        res.on("data", (chunk: Buffer) => {
+          bytes += chunk.length;
+          if (bytes <= 4000) chunks.push(chunk);
+          else res.destroy(); // cap the response we keep in memory
+        });
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") }));
+        res.on("error", reject);
+      },
+    );
+    req.on("timeout", () => {
+      req.destroy(new Error("Tally request timed out"));
+    });
+    req.on("error", reject);
+    req.write(body, "utf8");
+    req.end();
+  });
+}
+
+/**
+ * POST the XML payload to Tally and interpret the reply. An HTTP 200 is not
+ * proof of a successful import — LINEERROR / nonzero ERRORS in the reply are
+ * surfaced as a 502 so the operator checks the Tally import log.
+ */
+export async function postTallyXml(endpoint: string, data: string): Promise<{ ok: boolean; status: number; body: string }> {
+  if (Buffer.byteLength(data, "utf8") > MAX_TALLY_XML_BYTES) {
+    throw new ApiError(400, "Tally XML is larger than 5 MB — export smaller date ranges");
+  }
+  const resolved = await resolveAllowedTallyEndpoint(endpoint);
+  const agent = resolved.url.startsWith("https:") ? resolved.httpsAgent : resolved.httpAgent;
+
+  try {
+    const { status, text } = await rawPost(new URL(resolved.url), data, agent, 30_000);
+    return { ok: status >= 200 && status < 300 && !tallyReplyHasErrors(text), status, body: text };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new ApiError(502, `Could not reach Tally at ${resolved.url}: ${message}`);
+  } finally {
+    resolved.httpAgent.destroy();
+    resolved.httpsAgent.destroy();
+  }
+}
+
+/**
+ * Lightweight connection test used by the Tally status card: is anything
+ * listening on the configured host:port? Name resolution reuses the same
+ * private-LAN restrictions as sync.
+ */
+export async function checkTallyPort(endpoint: string): Promise<{ reachable: boolean; address?: string; detail: string }> {
+  let parsed: URL;
+  try {
+    parsed = assertAllowedTallyEndpoint(endpoint);
+  } catch (err) {
+    return { reachable: false, detail: err instanceof Error ? err.message : "Invalid endpoint" };
+  }
+  const hostname = stripIpBrackets(parsed.hostname).toLowerCase();
+  const port = Number(parsed.port || (parsed.protocol === "https:" ? 443 : 9000));
+
+  let address: string;
+  if (net.isIP(hostname)) {
+    if (!isPrivateLanAddress(hostname)) return { reachable: false, detail: "Only private LAN addresses are allowed" };
+    address = hostname;
+  } else {
+    try {
+      const all = await dns.lookup(hostname, { all: true, verbatim: true });
+      if (!all.length || all.some((a) => !isPrivateLanAddress(a.address))) {
+        return { reachable: false, detail: "Hostname must resolve only to private LAN addresses" };
+      }
+      address = all[0].address;
+    } catch {
+      return { reachable: false, detail: "Hostname could not be resolved" };
+    }
+  }
+
+  return new Promise((resolve) => {
+    const socket = net.connect({ host: address, port, timeout: 3000 });
+    socket.on("connect", () => {
+      socket.destroy();
+      resolve({ reachable: true, address, detail: `Tally XML server is listening on ${address}:${port}` });
+    });
+    socket.on("timeout", () => {
+      socket.destroy();
+      resolve({ reachable: false, address, detail: `No listener on ${address}:${port} (is Tally running with its XML server enabled?)` });
+    });
+    socket.on("error", (err) => {
+      socket.destroy();
+      resolve({ reachable: false, address, detail: `Connection failed: ${err.message}` });
+    });
+  });
+}
