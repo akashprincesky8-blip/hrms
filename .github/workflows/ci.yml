@@ -34,7 +34,13 @@ jobs:
       - name: Lint
         run: npm run lint
       - name: Typecheck
-        run: npm run typecheck
+        # Surface compiler errors as check annotations (visible in the PR)
+        # in addition to failing the step.
+        run: |
+          npx tsc --noEmit --pretty false > /tmp/tsc.txt 2>&1 || true
+          grep "error TS" /tmp/tsc.txt | head -100 | while IFS= read -r line; do echo "::error::$line"; done || true
+          cat /tmp/tsc.txt
+          ! grep -q "error TS" /tmp/tsc.txt
       - name: Unit tests
         run: npm test
       - name: Unit test coverage (lib layer, gated)
