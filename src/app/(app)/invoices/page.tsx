@@ -300,7 +300,7 @@ export default function InvoicesPage() {
         </div>
       )}
 
-      <div className="flex gap-1 rounded-lg bg-slate-100 p-1" role="tablist" aria-label="Billing sections">
+      <div className="flex gap-1 overflow-x-auto rounded-lg bg-slate-100 p-1" role="tablist" aria-label="Billing sections">
         {(
           [
             ["invoices", "Invoices"],
@@ -313,7 +313,7 @@ export default function InvoicesPage() {
             role="tab"
             aria-selected={tab === key}
             onClick={() => setTab(key as Tab)}
-            className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition ${tab === key ? "bg-white text-brand-700 shadow" : "text-slate-500 hover:text-slate-700"}`}
+            className={`flex items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1.5 text-sm font-medium transition ${tab === key ? "bg-white text-brand-700 shadow" : "text-slate-500 hover:text-slate-700"}`}
           >
             <Receipt size={13} /> {label}
           </button>
@@ -474,7 +474,7 @@ export default function InvoicesPage() {
             </Card>
             <Card title="Export / sync">
               <div className="space-y-3">
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <Field label="From">
                     <input type="date" value={syncFrom} onChange={(e) => setSyncFrom(e.target.value)} className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm" />
                   </Field>

@@ -16,8 +16,11 @@ describe("session security", () => {
       companyId: "company-1", employeeId: "employee-1", name: "Test Person",
     });
     expect((await verifySessionToken(token))?.sub).toBe("user-1");
-    const tail = token.endsWith("a") ? "b" : "a";
-    expect(await verifySessionToken(`${token.slice(0, -1)}${tail}`)).toBeNull();
+    // Tamper a middle signature character: flipping the LAST base64url char
+    // is unreliable because its low bits are padding and may decode identically.
+    const [header, payload, signature] = token.split(".");
+    const tamperedSig = signature.slice(0, 5) + (signature[5] === "A" ? "B" : "A") + signature.slice(6);
+    expect(await verifySessionToken(`${header}.${payload}.${tamperedSig}`)).toBeNull();
   });
 
   it("refuses a missing or weak production secret", () => {

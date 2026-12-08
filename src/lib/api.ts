@@ -20,9 +20,33 @@ export async function requireAuth(roles?: Role[], options?: { allowPasswordChang
 
 type Handler<Ctx> = (req: Request, ctx: Ctx) => Promise<Response>;
 
+/**
+ * CSRF defense-in-depth for cookie-authenticated mutations. Modern browsers
+ * send Sec-Fetch-Site (forgery-proof): reject cross-site mutations outright.
+ * Older browsers without it fall back to comparing the Origin host against
+ * the request/forwarded host. Non-browser clients send neither header and
+ * are unaffected; SameSite=lax cookies remain the primary control.
+ */
+function originAllowed(req: Request): boolean {
+  if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return true;
+  const fetchSite = req.headers.get("sec-fetch-site");
+  if (fetchSite) return fetchSite !== "cross-site";
+  const origin = req.headers.get("origin");
+  if (!origin) return true;
+  let originHost: string;
+  try {
+    originHost = new URL(origin).host;
+  } catch {
+    return false;
+  }
+  const forwardedHost = req.headers.get("x-forwarded-host")?.split(",")[0]?.trim();
+  return originHost === req.headers.get("host") || (!!forwardedHost && originHost === forwardedHost);
+}
+
 export function handle<Ctx = unknown>(fn: Handler<Ctx>) {
   return async (req: Request, ctx: Ctx): Promise<Response> => {
     try {
+      if (!originAllowed(req)) return Response.json({ error: "Cross-origin request rejected" }, { status: 403 });
       return await fn(req, ctx);
     } catch (err) {
       if (err instanceof ApiError) return Response.json({ error: err.message }, { status: err.status });
