@@ -6,6 +6,7 @@ import { handle, requireAuth, jsonError } from "@/lib/api";
 import { dateOnlySchema, parsePagination, paginationMeta } from "@/lib/validation";
 import { parseDateOnly } from "@/lib/utils";
 import { writeAudit } from "@/lib/audit";
+import type { Prisma } from "@prisma/client";
 
 export const GET = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR", "MANAGER"]);
@@ -20,7 +21,7 @@ export const GET = handle(async (req: Request) => {
   const status = statusParam as (typeof EMPLOYEE_STATUSES)[number] | undefined;
   const pagination = parsePagination(url, { defaultPageSize: 100, maxPageSize: 200 });
   if (!pagination) return jsonError("page and pageSize must be positive integers (pageSize ≤ 200)");
-  const where = {
+  const where: Prisma.EmployeeWhereInput = {
     companyId: session.companyId,
     ...(q ? { OR: [
       { firstName: { contains: q, mode: "insensitive" } }, { lastName: { contains: q, mode: "insensitive" } },

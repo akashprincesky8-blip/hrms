@@ -20,7 +20,7 @@ export const GET = handle(async () => {
     return Response.json({
       company: {
         ...companyRest,
-        locations: locations.map(({ latitude: _lat, longitude: _lng, ...rest }) => { void _lat; void _lng; return rest; }),
+        locations: locations.map(({ geoLat: _lat, geoLng: _lng, ...rest }) => { void _lat; void _lng; return rest; }),
         settings: safeSettings,
       },
       settings,
