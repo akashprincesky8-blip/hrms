@@ -98,14 +98,15 @@ export default function DashboardPage() {
         <Card title="Attendance trend — last 14 days" subtitle="Bars: late arrivals · Line area: present %">
           <div className="flex h-40 items-end gap-1.5">
             {data.trend.map((t) => (
-              <div key={t.date} className="group relative flex flex-1 flex-col items-center gap-1">
+              <div key={t.date} className="group relative flex min-w-0 flex-1 flex-col items-center gap-1">
                 <div
                   className="w-full rounded-t bg-amber-400/80"
                   style={{ height: `${(t.late / maxLate) * 80}px` }}
                   title={`${t.late} late`}
                 />
                 <div className="w-full rounded-b bg-brand-500" style={{ height: `${(t.presentPct / 100) * 60}px` }} title={`${t.presentPct}% present`} />
-                <span className="text-[9px] text-slate-400">{t.date}</span>
+                {/* Date labels only where 14 bars have room; bars stay usable on phones. */}
+                <span className="hidden text-[9px] text-slate-400 min-[480px]:block">{t.date}</span>
               </div>
             ))}
           </div>

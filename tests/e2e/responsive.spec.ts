@@ -30,10 +30,25 @@ test.describe("Responsive layout (mobile viewport)", () => {
     });
   }
 
+  test("no horizontal overflow at 320px on key pages", async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 640 });
+    for (const path of ["/dashboard", "/payroll", "/reports", "/employees", "/settings"]) {
+      await page.goto(path);
+      await expect(page.locator("main")).toBeVisible();
+      const overflow = await page.evaluate(() => {
+        const el = document.scrollingElement;
+        return el ? el.scrollWidth - window.innerWidth : 0;
+      });
+      expect(overflow, `${path} overflow at 320px`).toBeLessThanOrEqual(1);
+    }
+  });
+
   test("mobile drawer opens from the header button", async ({ page }) => {
     await page.goto("/dashboard");
     await page.getByRole("button", { name: /open menu/i }).click();
-    await expect(page.locator("aside").getByText(/attendance/i).first()).toBeVisible();
+    // Scope to the visible (mobile drawer) aside — the desktop aside is
+    // hidden at this viewport but earlier in the DOM.
+    await expect(page.locator("aside:visible").getByText(/attendance/i).first()).toBeVisible();
     await page.getByRole("button", { name: /close menu/i }).click();
   });
 
