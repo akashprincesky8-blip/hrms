@@ -17,7 +17,9 @@ export default defineConfig({
   workers: 1,
   timeout: 60_000,
   expect: { timeout: 12_000 },
-  reporter: [["list"]],
+  // In CI, also emit GitHub annotations for failures (visible in the PR
+  // without opening raw logs); locally the list reporter is enough.
+  reporter: process.env.CI ? [["list"], ["github"]] : [["list"]],
   use: {
     baseURL: "http://localhost:3000",
     trace: "retain-on-failure",
