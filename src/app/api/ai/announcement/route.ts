@@ -1,0 +1,56 @@
+import { z } from "zod";
+import { handle, requireAuth, jsonError } from "@/lib/api";
+import { rateLimit, clientIp } from "@/lib/ratelimit";
+import {
+  aiComplete,
+  buildAnnouncementPrompt,
+  extractJson,
+  ANNOUNCEMENT_TONES,
+  type AnnouncementTone,
+} from "@/lib/ai";
+
+/**
+ * POST /api/ai/announcement — draft a polished announcement from key points.
+ * Returns a {title, body} suggestion; the caller still publishes it manually,
+ * so a human always reviews what goes out to every dashboard.
+ */
+
+const draftSchema = z.object({
+  points: z.string().min(10, "Describe the announcement in at least 10 characters").max(800),
+  tone: z.enum(ANNOUNCEMENT_TONES).default("formal"),
+});
+
+interface Draft { title: string; body: string }
+
+export const POST = handle(async (req: Request) => {
+  const session = await requireAuth(["ADMIN", "HR"]);
+
+  const limit = rateLimit(`ai-announce:${session.sub}:${clientIp(req)}`, 5, 60_000);
+  if (!limit.allowed) {
+    return Response.json(
+      { error: `Too many AI requests — try again in ${limit.retryAfterSeconds}s` },
+      { status: 429, headers: { "Retry-After": String(limit.retryAfterSeconds ?? 60) } }
+    );
+  }
+
+  const parsed = draftSchema.safeParse(await req.json().catch(() => null));
+  if (!parsed.success) return jsonError(parsed.error.issues[0]?.message || "Invalid request");
+
+  const text = await aiComplete({
+    system:
+      "You write crisp internal company announcements for an HRMS. Output only valid JSON — no markdown fences, no commentary.",
+    messages: [{ role: "user", content: buildAnnouncementPrompt(parsed.data.points, parsed.data.tone as AnnouncementTone) }],
+  });
+
+  const draft = extractJson<Draft>(text);
+  if (!draft || typeof draft.title !== "string" || typeof draft.body !== "string") {
+    return jsonError("AI returned an unexpected format — please try again", 502);
+  }
+
+  return Response.json({
+    draft: {
+      title: draft.title.slice(0, 150),
+      body: draft.body.slice(0, 2000),
+    },
+  });
+});
