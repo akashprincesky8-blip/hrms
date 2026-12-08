@@ -78,7 +78,7 @@ npm run demo
 ### Option 2 — Docker
 
 ```bash
-printf 'SESSION_SECRET=%s\n' "$(openssl rand -base64 48)" > .env
+printf 'SESSION_SECRET=%s\nPOSTGRES_PASSWORD=%s\n' "$(openssl rand -base64 48)" "$(openssl rand -base64 24)" > .env
 docker compose up --build
 # optional demo data (never seed production):
 docker compose run --rm migrate npx prisma db seed

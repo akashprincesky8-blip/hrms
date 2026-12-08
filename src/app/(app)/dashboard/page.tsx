@@ -2,8 +2,8 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { Timer, Sparkles, PartyPopper, CheckCircle2 } from "lucide-react";
-import { api } from "@/lib/client";
+import { Timer, Sparkles, PartyPopper, CheckCircle2, Bell, Check } from "lucide-react";
+import { api, patch } from "@/lib/client";
 import { Card, StatCard, Badge, Spinner, statusTone } from "@/components/ui";
 import { fmtTime, fmtMinutes, fmtDate } from "@/lib/utils";
 
@@ -22,6 +22,7 @@ interface DashboardData {
   } | null;
   pendingApprovals: number;
   announcements: { id: string; title: string; body: string; publishedAt: string }[];
+  notifications: { id: string; title: string; body: string | null; link: string | null; createdAt: string }[];
   upcomingHoliday: { name: string; date: string } | null;
   role: string;
   name: string;
@@ -34,6 +35,15 @@ export default function DashboardPage() {
   useEffect(() => {
     api<DashboardData>("/api/dashboard").then(setData).catch((e) => setError(e.message));
   }, []);
+
+  async function markRead(id?: string) {
+    try {
+      await patch("/api/notifications", id ? { id } : { all: true });
+      setData((d) => (d ? { ...d, notifications: id ? d.notifications.filter((n) => n.id !== id) : [] } : d));
+    } catch {
+      // Leave the list untouched on failure; the next load reconciles.
+    }
+  }
 
   if (error) return <p className="text-sm text-red-600">{error}</p>;
   if (!data) return <Spinner />;
@@ -138,6 +148,34 @@ export default function DashboardPage() {
           )}
         </div>
       </div>
+
+      {/* Notifications */}
+      {data.notifications?.length > 0 && (
+        <Card title="Notifications" subtitle={`${data.notifications.length} unread`}>
+          <div className="space-y-3">
+            {data.notifications.map((n) => (
+              <div key={n.id} className="flex items-start gap-3 rounded-lg bg-slate-50 p-3">
+                <Bell size={16} className="mt-0.5 shrink-0 text-brand-600" />
+                <div className="min-w-0 flex-1">
+                  {n.link ? (
+                    <Link href={n.link} onClick={() => markRead(n.id)} className="text-sm font-medium text-slate-800 hover:underline">{n.title}</Link>
+                  ) : (
+                    <p className="text-sm font-medium text-slate-800">{n.title}</p>
+                  )}
+                  {n.body && <p className="text-xs text-slate-500">{n.body}</p>}
+                  <p className="text-[11px] text-slate-400">{fmtDate(n.createdAt)}</p>
+                </div>
+                <button type="button" onClick={() => markRead(n.id)} className="btn-secondary shrink-0 !px-2 !py-1" title="Mark read">
+                  <Check size={13} />
+                </button>
+              </div>
+            ))}
+            <button type="button" onClick={() => markRead()} className="text-xs font-medium text-brand-600 hover:underline">
+              Mark all read
+            </button>
+          </div>
+        </Card>
+      )}
 
       {/* Announcements */}
       {data.announcements.length > 0 && (

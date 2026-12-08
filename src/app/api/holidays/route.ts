@@ -4,6 +4,7 @@ import { handle, requireAuth, jsonError } from "@/lib/api";
 import { dateOnlySchema } from "@/lib/validation";
 import { currentMonth, parseDateOnly } from "@/lib/utils";
 import { getCompanySettings } from "@/lib/attendance";
+import { writeAudit } from "@/lib/audit";
 
 /** Company holiday calendar — feeds the OT/late engines and the dashboard. */
 
@@ -20,6 +21,7 @@ export const GET = handle(async (req: Request) => {
       date: { gte: new Date(Date.UTC(year, 0, 1)), lte: new Date(Date.UTC(year, 11, 31, 23, 59, 59)) },
     },
     orderBy: { date: "asc" },
+    take: 366,
   });
   return Response.json({ holidays, year });
 });
@@ -53,6 +55,7 @@ export const POST = handle(async (req: Request) => {
       isPaid: d.isPaid,
     },
   });
+  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "HOLIDAY_CREATED", entity: "Holiday", entityId: holiday.id, meta: { date: d.date } });
   return Response.json({ holiday }, { status: 201 });
 });
 
@@ -67,5 +70,6 @@ export const DELETE = handle(async (req: Request) => {
   }
 
   await db.holiday.delete({ where: { id } });
+  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "HOLIDAY_DELETED", entity: "Holiday", entityId: id });
   return Response.json({ ok: true });
 });

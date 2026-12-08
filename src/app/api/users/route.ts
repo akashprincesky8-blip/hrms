@@ -4,18 +4,27 @@ import { z } from "zod";
 import { db } from "@/lib/db";
 import { handle, jsonError, requireAuth } from "@/lib/api";
 import { writeAudit } from "@/lib/audit";
+import { parsePagination, paginationMeta } from "@/lib/validation";
 
-export const GET = handle(async () => {
+export const GET = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN"]);
-  const users = await db.user.findMany({
-    where: { companyId: session.companyId },
-    select: {
-      id: true, email: true, role: true, isActive: true, mustChangePassword: true, lastLoginAt: true,
-      employee: { select: { firstName: true, lastName: true, employeeCode: true } },
-    },
-    orderBy: { email: "asc" },
-  });
-  return Response.json({ users });
+  const url = new URL(req.url);
+  const pagination = parsePagination(url, { defaultPageSize: 200, maxPageSize: 500 });
+  if (!pagination) return jsonError("page and pageSize must be positive integers (pageSize ≤ 500)");
+  const where = { companyId: session.companyId };
+  const [users, total] = await Promise.all([
+    db.user.findMany({
+      where,
+      select: {
+        id: true, email: true, role: true, isActive: true, mustChangePassword: true, lastLoginAt: true,
+        employee: { select: { firstName: true, lastName: true, employeeCode: true } },
+      },
+      orderBy: { email: "asc" },
+      skip: pagination.skip, take: pagination.take,
+    }),
+    db.user.count({ where }),
+  ]);
+  return Response.json({ users, pagination: paginationMeta(total, pagination.page, pagination.pageSize) });
 });
 
 const patchSchema = z.object({
@@ -43,12 +52,15 @@ export const PATCH = handle(async (req: Request) => {
 
   const temporaryPassword = input.resetPassword ? `Np!${randomBytes(9).toString("base64url")}` : undefined;
   const passwordHash = temporaryPassword ? await bcrypt.hash(temporaryPassword, 12) : undefined;
+  const revokeSessions = !!passwordHash || input.isActive === false;
   const user = await db.user.update({
     where: { id: target.id },
     data: {
       ...(input.role ? { role: input.role } : {}),
       ...(input.isActive !== undefined ? { isActive: input.isActive } : {}),
       ...(passwordHash ? { passwordHash, mustChangePassword: true } : {}),
+      // Password resets and deactivation revoke outstanding sessions.
+      ...(revokeSessions ? { tokenVersion: { increment: 1 } } : {}),
     },
     select: { id: true, email: true, role: true, isActive: true, mustChangePassword: true },
   });

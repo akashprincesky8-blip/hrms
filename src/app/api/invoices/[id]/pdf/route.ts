@@ -18,7 +18,9 @@ type NumericValue = number | string | { toString(): string };
 const fmtINR = (n: NumericValue) =>
   `Rs. ${Number(n || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
-const d = (x: Date | string | null) => (x ? new Date(x).toLocaleDateString("en-IN") : "-");
+// Invoice dates are calendar dates stored at UTC midnight (@db.Date), so
+// format in UTC or servers west of UTC would print the previous day.
+const d = (x: Date | string | null) => (x ? new Date(x).toLocaleDateString("en-IN", { timeZone: "UTC" }) : "-");
 
 export const GET = handle<Ctx>(async (_req, ctx) => {
   const session = await requireAuth(["ADMIN", "HR", "MANAGER"]);

@@ -1,13 +1,14 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
-import { checkPunchGeoFence, computePunchPair, getCompanySettings, resolveShift } from "@/lib/attendance";
+import { checkPunchGeoFence, computePunchPair, getCompanySettings, isDateInLockedPayroll, PAYROLL_LOCKED_MESSAGE, resolveShift } from "@/lib/attendance";
 import { addCalendarDays, dateOnlyInTimeZone, monthStart } from "@/lib/utils";
+import { writeAudit } from "@/lib/audit";
 
 const bodySchema = z.object({
   lat: z.number().min(-90).max(90).optional(),
   lng: z.number().min(-180).max(180).optional(),
-});
+}).refine((v) => (v.lat === undefined) === (v.lng === undefined), "lat and lng must be supplied together");
 
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth();
@@ -36,6 +37,7 @@ export const POST = handle(async (req: Request) => {
   if (now.getTime() - record.checkInAt.getTime() > 36 * 60 * 60 * 1000) {
     return jsonError("This check-in is too old to close; submit a regularization request");
   }
+  if (await isDateInLockedPayroll(session.companyId, record.date)) return jsonError(PAYROLL_LOCKED_MESSAGE, 409);
 
   const geo = await checkPunchGeoFence(session.companyId, session.employeeId, lat, lng, settings.enforceGeoFence);
   if (!geo.allowed) return jsonError(geo.error || "Punch is outside the permitted location", 403);
@@ -77,6 +79,16 @@ export const POST = handle(async (req: Request) => {
           approvedAt: approved ? now : null, approvedById: null, payslipId: null, reason: notes,
         },
       });
+    } else if (settings.otRules.autoDetectFromAttendance) {
+      // No OT detected on this punch: clear any auto-detected/approved OT
+      // from an earlier computation for the same day so payroll cannot pay
+      // stale minutes. A PENDING pre-approval request is left for review.
+      await tx.overtimeLog.deleteMany({
+        where: {
+          employeeId: session.employeeId!, date: record.date,
+          status: { in: ["AUTO_DRAFT", "APPROVED"] },
+        },
+      });
     }
     return tx.attendanceRecord.update({
       where: { id: record.id },
@@ -88,6 +100,11 @@ export const POST = handle(async (req: Request) => {
       },
       include: { shiftType: true },
     });
+  });
+
+  await writeAudit({
+    companyId: session.companyId, userId: session.sub, action: "ATTENDANCE_CHECK_OUT",
+    entity: "AttendanceRecord", entityId: record.id, meta: { workedMinutes: computed.workedMinutes, otMinutes: computed.otMinutes },
   });
 
   return Response.json({ record: updated, computed: { ...computed, notes } });

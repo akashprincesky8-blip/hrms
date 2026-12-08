@@ -1,15 +1,15 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
-import { checkPunchGeoFence, getCompanySettings, isHoliday, resolveShift } from "@/lib/attendance";
-import { parseHHMM, computeLateArrival } from "@/lib/rules";
+import { checkPunchGeoFence, getCompanySettings, isDateInLockedPayroll, isHoliday, PAYROLL_LOCKED_MESSAGE, resolveShift } from "@/lib/attendance";
+import { parseHHMM, computeLateArrival, graceMinutesForShift, shiftWindow } from "@/lib/rules";
 import { dateOnlyInTimeZone, monthStart } from "@/lib/utils";
-import { notifyApprovers } from "@/lib/audit";
+import { notifyApprovers, writeAudit } from "@/lib/audit";
 
 const bodySchema = z.object({
   lat: z.number().min(-90).max(90).optional(),
   lng: z.number().min(-180).max(180).optional(),
-});
+}).refine((v) => (v.lat === undefined) === (v.lng === undefined), "lat and lng must be supplied together");
 
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth();
@@ -21,11 +21,18 @@ export const POST = handle(async (req: Request) => {
   const settings = await getCompanySettings(session.companyId);
   const now = new Date();
   const dateOnly = dateOnlyInTimeZone(now, settings.timezone);
+  if (await isDateInLockedPayroll(session.companyId, dateOnly)) return jsonError(PAYROLL_LOCKED_MESSAGE, 409);
 
   const existing = await db.attendanceRecord.findUnique({
     where: { employeeId_date: { employeeId: session.employeeId, date: dateOnly } },
   });
   if (existing?.checkInAt) return jsonError("You have already checked in today");
+  // Approved leave materializes ON_LEAVE records; overwriting one with a
+  // punch would leave the leave APPROVED (and its balance consumed) while
+  // the day is also counted as worked. Make HR cancel the leave first.
+  if (existing?.status === "ON_LEAVE") {
+    return jsonError("You have approved leave today. Ask HR to cancel the leave before checking in.", 409);
+  }
 
   const geo = await checkPunchGeoFence(session.companyId, session.employeeId, lat, lng, settings.enforceGeoFence);
   if (!geo.allowed) return jsonError(geo.error || "Punch is outside the permitted location", 403);
@@ -43,7 +50,12 @@ export const POST = handle(async (req: Request) => {
 
   let late = { lateMinutes: 0, isLate: false, isEscalation: false, effectiveLateMinutes: 0 };
   if (shift && !holiday) {
-    late = computeLateArrival(parseHHMM(shift.startTime), now, settings.lateRules, lateCount, settings.timezone);
+    const win = shiftWindow(shift.startTime, shift.endTime, shift.breakMinutes);
+    const lateRulesForShift = {
+      ...settings.lateRules,
+      graceMinutes: graceMinutesForShift(shift.graceMinutes, settings.lateRules.graceMinutes),
+    };
+    late = computeLateArrival(parseHHMM(shift.startTime), now, lateRulesForShift, lateCount, settings.timezone, win.end);
   }
   const notes = [geo.note, late.isEscalation ? `Late-mark escalation: ${lateCount + 1} this month` : null]
     .filter(Boolean).join("; ") || null;
@@ -62,6 +74,11 @@ export const POST = handle(async (req: Request) => {
       lateMinutes: late.lateMinutes, notes,
     },
     include: { shiftType: true },
+  });
+
+  await writeAudit({
+    companyId: session.companyId, userId: session.sub, action: "ATTENDANCE_CHECK_IN",
+    entity: "AttendanceRecord", entityId: record.id, meta: { date: dateOnly.toISOString().slice(0, 10), lateMinutes: late.lateMinutes },
   });
 
   if (late.isEscalation) {

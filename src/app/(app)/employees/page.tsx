@@ -78,8 +78,19 @@ export default function EmployeesPage() {
       if (q) params.set("q", q);
       if (deptFilter) params.set("departmentId", deptFilter);
       if (statusFilter) params.set("status", statusFilter);
-      const data = await api<{ employees: Employee[] }>(`/api/employees?${params}`);
-      setEmployees(data.employees);
+      // The API is paginated (max 200/page); walk all pages so large
+      // directories still load completely.
+      const all: Employee[] = [];
+      let page = 1;
+      for (;;) {
+        params.set("page", String(page));
+        params.set("pageSize", "200");
+        const data = await api<{ employees: Employee[]; pagination?: { total: number; totalPages: number } }>(`/api/employees?${params}`);
+        all.push(...data.employees);
+        if (!data.pagination || page >= data.pagination.totalPages) break;
+        page++;
+      }
+      setEmployees(all);
       const meta = await api<{ departments: Dept[]; designations: Designation[] }>("/api/departments");
       setDepartments(meta.departments);
       setDesignations(meta.designations);

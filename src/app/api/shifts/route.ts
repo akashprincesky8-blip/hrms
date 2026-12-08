@@ -3,6 +3,7 @@ import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
 import { dateOnlySchema } from "@/lib/validation";
 import { parseDateOnly } from "@/lib/utils";
+import { writeAudit } from "@/lib/audit";
 
 /** Shift types + current roster in one payload. */
 export const GET = handle(async () => {
@@ -11,6 +12,7 @@ export const GET = handle(async () => {
     where: { companyId: session.companyId },
     include: { _count: { select: { assignments: true } } },
     orderBy: { startTime: "asc" },
+    take: 200,
   });
 
   const isApprover = ["ADMIN", "HR", "MANAGER"].includes(session.role);
@@ -34,8 +36,8 @@ const createSchema = z.object({
   action: z.literal("create"),
   name: z.string().min(1),
   code: z.string().min(1),
-  startTime: z.string().regex(/^\d{2}:\d{2}$/),
-  endTime: z.string().regex(/^\d{2}:\d{2}$/),
+  startTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "Use HH:MM 24-hour format"),
+  endTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "Use HH:MM 24-hour format"),
   graceMinutes: z.number().int().min(0).default(10),
   breakMinutes: z.number().int().min(0).default(60),
   isNightShift: z.boolean().default(false),
@@ -73,6 +75,7 @@ export const POST = handle(async (req: Request) => {
         color: d.color,
       },
     });
+    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "SHIFT_CREATED", entity: "ShiftType", entityId: shiftType.id, meta: { code: shiftType.code } });
     return Response.json({ shiftType }, { status: 201 });
   }
 
@@ -95,5 +98,6 @@ export const POST = handle(async (req: Request) => {
     },
     include: { shiftType: true, employee: { select: { firstName: true, lastName: true } } },
   });
+  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "SHIFT_ASSIGNED", entity: "ShiftAssignment", entityId: assignment.id, meta: { employeeId: d.employeeId, shiftTypeId: d.shiftTypeId } });
   return Response.json({ assignment }, { status: 201 });
 });

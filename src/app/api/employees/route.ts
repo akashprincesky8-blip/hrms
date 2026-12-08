@@ -3,7 +3,7 @@ import { z } from "zod";
 import bcrypt from "bcryptjs";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
-import { dateOnlySchema } from "@/lib/validation";
+import { dateOnlySchema, parsePagination, paginationMeta } from "@/lib/validation";
 import { parseDateOnly } from "@/lib/utils";
 import { writeAudit } from "@/lib/audit";
 
@@ -12,22 +12,35 @@ export const GET = handle(async (req: Request) => {
   const url = new URL(req.url);
   const q = url.searchParams.get("q")?.trim();
   const departmentId = url.searchParams.get("departmentId") || undefined;
-  const status = url.searchParams.get("status") || undefined;
-  const employees = await db.employee.findMany({
-    where: {
-      companyId: session.companyId,
-      ...(q ? { OR: [
-        { firstName: { contains: q, mode: "insensitive" } }, { lastName: { contains: q, mode: "insensitive" } },
-        { employeeCode: { contains: q, mode: "insensitive" } }, { email: { contains: q, mode: "insensitive" } },
-      ] } : {}),
-      ...(departmentId ? { departmentId } : {}), ...(status ? { status: status as never } : {}),
-    },
-    include: {
-      department: true, designation: true, location: true, defaultShift: true,
-      user: { select: { role: true, email: true, isActive: true, mustChangePassword: true } },
-    },
-    orderBy: { employeeCode: "asc" },
-  });
+  const statusParam = url.searchParams.get("status") || undefined;
+  const EMPLOYEE_STATUSES = ["ACTIVE", "ON_LEAVE", "SUSPENDED", "EXITED"] as const;
+  if (statusParam && !EMPLOYEE_STATUSES.includes(statusParam as (typeof EMPLOYEE_STATUSES)[number])) {
+    return jsonError("status must be one of ACTIVE, ON_LEAVE, SUSPENDED, EXITED");
+  }
+  const status = statusParam as (typeof EMPLOYEE_STATUSES)[number] | undefined;
+  const pagination = parsePagination(url, { defaultPageSize: 100, maxPageSize: 200 });
+  if (!pagination) return jsonError("page and pageSize must be positive integers (pageSize ≤ 200)");
+  const where = {
+    companyId: session.companyId,
+    ...(q ? { OR: [
+      { firstName: { contains: q, mode: "insensitive" } }, { lastName: { contains: q, mode: "insensitive" } },
+      { employeeCode: { contains: q, mode: "insensitive" } }, { email: { contains: q, mode: "insensitive" } },
+    ] } : {}),
+    ...(departmentId ? { departmentId } : {}), ...(status ? { status } : {}),
+  };
+  const [employees, total] = await Promise.all([
+    db.employee.findMany({
+      where,
+      include: {
+        department: true, designation: true, location: true, defaultShift: true,
+        user: { select: { role: true, email: true, isActive: true, mustChangePassword: true } },
+      },
+      orderBy: { employeeCode: "asc" },
+      skip: pagination.skip, take: pagination.take,
+    }),
+    db.employee.count({ where }),
+  ]);
+  const paginationOut = paginationMeta(total, pagination.page, pagination.pageSize);
   if (session.role === "MANAGER") {
     const safeEmployees = employees.map((employee) => {
       const { baseSalary: _baseSalary, bankName: _bankName, bankAccount: _bankAccount, bankIfsc: _bankIfsc,
@@ -35,9 +48,9 @@ export const GET = handle(async (req: Request) => {
       void [_baseSalary, _bankName, _bankAccount, _bankIfsc, _panNumber, _uanNumber, _pfNumber, _esiNumber];
       return safe;
     });
-    return Response.json({ employees: safeEmployees });
+    return Response.json({ employees: safeEmployees, pagination: paginationOut });
   }
-  return Response.json({ employees });
+  return Response.json({ employees, pagination: paginationOut });
 });
 
 const createSchema = z.object({

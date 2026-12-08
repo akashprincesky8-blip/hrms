@@ -2,6 +2,7 @@ import { z } from "zod";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
 import { isValidGstin } from "@/lib/billing";
+import { writeAudit } from "@/lib/audit";
 
 /** GET: list billing clients (Tally ledger masters) for the company. */
 export const GET = handle(async (req: Request) => {
@@ -54,5 +55,6 @@ export const POST = handle(async (req: Request) => {
   const client = await db.client.create({
     data: { ...data, companyId: session.companyId, gstin: data.gstin?.trim().toUpperCase() || null },
   });
+  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "CLIENT_CREATED", entity: "Client", entityId: client.id, meta: { code: client.code } });
   return Response.json({ client }, { status: 201 });
 });

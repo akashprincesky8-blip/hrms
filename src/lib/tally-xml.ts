@@ -34,11 +34,13 @@ export function xmlEscape(value: string | number | null | undefined): string {
     .replace(/'/g, "&apos;");
 }
 
-/** Tally dates are YYYYMMDD — not ISO, not hyphenated. */
+/** Tally dates are YYYYMMDD — not ISO, not hyphenated. UTC getters keep the
+ *  calendar date stable regardless of the server's local timezone (invoice
+ *  dates are stored at UTC midnight). */
 export function tallyDate(value: Date | string): string {
   const d = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(d.getTime())) return "";
-  return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
+  return `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, "0")}${String(d.getUTCDate()).padStart(2, "0")}`;
 }
 
 /**

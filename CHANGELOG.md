@@ -4,6 +4,63 @@ All notable changes to NupurHRMS are documented here. Format based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 semver-ish with `0.x` while the product is in MVP.
 
+## [Unreleased] — Security & correctness hardening
+
+### Added
+
+- **Session revocation** — `User.tokenVersion` (migration
+  `20261208000300_token_version_payroll_heartbeat`): password changes, admin
+  resets, deactivation and employee exit revoke outstanding JWTs immediately.
+- **Notifications API + dashboard UI** — `GET/PATCH /api/notifications`
+  (mark one/all read); the dashboard now renders unread notifications.
+- **Audit trail read endpoint** — `GET /api/audit` (ADMIN, paginated) and
+  audit writes on the remaining mutating routes (punches, logout, shifts,
+  departments, holidays, clients, announcements, OT/leave requests).
+- **Payroll month locking** — mutations for dates inside a COMPLETED/LOCKED
+  payroll month are rejected with `409` across punches, regularization,
+  overtime and leave.
+- **Leave opening balances** — first balance of a year now applies monthly
+  accrual proration and capped carry-forward (`src/lib/leave.ts`).
+- **Structured logging** — `src/lib/logger.ts` JSON log lines wired into the
+  API error handler, AI client and payroll runner.
+- **DX** — `.nvmrc` (Node 20), `.dockerignore`, Dependabot, CI dependency
+  audit step; package version aligned to 0.4.0.
+
+### Fixed
+
+- **Login throttling/timing** — dual per-email+IP and per-email buckets with
+  peek-then-consume-on-failure, dummy bcrypt compare for unknown accounts,
+  `LOGIN_SUCCESS` auditing; password change is throttled (5/15 min).
+- **Salary privacy** — payslip list is ADMIN/HR-only for all-employee views
+  (managers see their own); settings GET redacts billing JSON and geo
+  coordinates for managers; run totals hidden from employees.
+- **Tenant FK validation** — employee PATCH and department announcements
+  verify referenced records belong to the caller's company; announcement
+  lists are audience-scoped (department posts no longer leak company-wide).
+- **Race conditions** — overtime approval (claim + caps) and invoice payment
+  edits now run in Serializable transactions; serialization conflicts map to
+  `409`.
+- **Payroll correctness** — overnight-shift late math unwraps post-midnight
+  check-ins; per-shift grace honoured; worked days are never also paid as
+  leave; synthetic half-day leave is not counted as present; net pay floored
+  at zero; stale `PROCESSING` runs (`PayrollRun.updatedAt` heartbeat) can be
+  retried instead of blocking the month for 30 minutes.
+- **Validation** — shift `HH:MM` range-checked end-to-end (`parseHHMM`
+  throws, routes validate), employees `?status=` validated (`400` not `500`),
+  punch coordinates must be supplied as a pair, corrupt stored timezones fall
+  back instead of throwing `RangeError`.
+- **Pagination** — `/api/employees`, `/api/users`, `/api/audit` accept
+  `page`/`pageSize` with meta; other list endpoints are explicitly bounded.
+- **Billing** — `amountInWordsINR` paise rounding carries into rupees (no
+  more "undefined"); Tally dates and invoice PDF dates use UTC calendar
+  dates.
+- **Exports** — CSV cells that look like spreadsheet formulas are neutralised.
+- **Ops safety** — demo login buttons hidden in production builds; seed
+  refuses to run in production without `ALLOW_DEMO_SEED=true` and is now
+  deterministic (seeded PRNG, UTC dates); `docker-compose.yml` requires
+  `POSTGRES_PASSWORD` from `.env` instead of a hardcoded password; service
+  worker precache no longer fails wholesale if an icon is missing.
+
 ## [0.4.0] — Invoices, Tally ERP integration & test automation
 
 ### Added

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { handle, requireAuth, jsonError } from "@/lib/api";
+import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
 import { dateOnlySchema } from "@/lib/validation";
 import { parseDateOnly } from "@/lib/utils";
 import { writeAudit } from "@/lib/audit";
@@ -72,7 +72,22 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
     data.dueDate = dueDate;
   }
   if (!Object.keys(data).length) return jsonError("Nothing to update");
-  const updated = await db.invoice.update({ where: { id }, data });
+
+  // Re-read and apply inside a Serializable transaction guarded by the
+  // status we validated against, so concurrent payment edits cannot both
+  // pass the amountPaid/total checks on stale reads.
+  const updated = await db.$transaction(async (tx) => {
+    const fresh = await tx.invoice.findFirst({ where: { id, companyId: session.companyId } });
+    if (!fresh || fresh.status !== invoice.status || Number(fresh.amountPaid) !== currentPaid) {
+      throw new Error("INVOICE_CONFLICT");
+    }
+    return tx.invoice.update({ where: { id }, data });
+  }, { isolationLevel: "Serializable" }).catch((error: unknown) => {
+    if (error instanceof Error && error.message === "INVOICE_CONFLICT") {
+      throw new ApiError(409, "This invoice changed while you were editing; reload and try again");
+    }
+    throw error;
+  });
   await writeAudit({ companyId: session.companyId, userId: session.sub, action: "INVOICE_UPDATED", entity: "Invoice", entityId: id, meta: { fields: Object.keys(data), status: updated.status } });
   return Response.json({ invoice: updated });
 });

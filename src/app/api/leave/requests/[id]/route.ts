@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
-import { getCompanySettings } from "@/lib/attendance";
+import { getCompanySettings, isRangeInLockedPayroll, PAYROLL_LOCKED_MESSAGE } from "@/lib/attendance";
 import { addCalendarDays } from "@/lib/utils";
 import { writeAudit } from "@/lib/audit";
 
@@ -21,6 +21,9 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   });
   if (!request) return jsonError("Leave request not found", 404);
   if (request.status !== "PENDING") return jsonError("This request was already reviewed", 409);
+  if (await isRangeInLockedPayroll(session.companyId, request.startDate, request.endDate)) {
+    return jsonError(PAYROLL_LOCKED_MESSAGE, 409);
+  }
 
   const isApprover = ["ADMIN", "HR", "MANAGER"].includes(session.role);
   const isOwner = session.employeeId === request.employeeId;

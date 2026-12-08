@@ -2,6 +2,7 @@ import { db } from "@/lib/db";
 import { handle, requireAuth } from "@/lib/api";
 import { getCompanySettings, isHoliday } from "@/lib/attendance";
 import { addCalendarDays, dateOnlyInTimeZone, monthStart } from "@/lib/utils";
+import { visibleAnnouncementsWhere } from "@/lib/audit";
 
 export const GET = handle(async () => {
   const session = await requireAuth();
@@ -60,7 +61,7 @@ export const GET = handle(async () => {
     isApprover ? db.regularizationRequest.count({ where: { employee: { companyId: session.companyId }, status: "PENDING" } }) : Promise.resolve(0),
     isApprover ? db.leaveRequest.count({ where: { employee: { companyId: session.companyId }, status: "PENDING" } }) : Promise.resolve(0),
     isApprover ? db.overtimeLog.count({ where: { companyId: session.companyId, status: { in: ["PENDING", "AUTO_DRAFT"] as never } } }) : Promise.resolve(0),
-    db.announcement.findMany({ where: { companyId: session.companyId }, orderBy: { publishedAt: "desc" }, take: 3 }),
+    db.announcement.findMany({ where: await visibleAnnouncementsWhere(session.companyId, session.employeeId ?? null, session.role), orderBy: { publishedAt: "desc" }, take: 3 }),
     db.holiday.findFirst({ where: { companyId: session.companyId, date: { gte: dateOnly } }, orderBy: { date: "asc" } }),
     db.notification.findMany({ where: { userId: session.sub, isRead: false }, orderBy: { createdAt: "desc" }, take: 5 }),
   ]);

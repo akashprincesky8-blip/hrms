@@ -14,6 +14,8 @@ export interface SessionPayload {
   employeeId?: string;
   name: string;
   mustChangePassword?: boolean;
+  /** User.tokenVersion at issue time; bumped on password change/reset/deactivation. */
+  tokenVersion?: number;
 }
 
 export async function signSession(payload: SessionPayload): Promise<string> {
@@ -49,6 +51,10 @@ export async function getFreshSession(): Promise<SessionPayload | null> {
     include: { employee: true },
   });
   if (!user?.isActive) return null;
+  // Tokens issued before a password change/reset (or deactivation) carry an
+  // older tokenVersion and stop verifying here. Tokens minted before this
+  // column existed have no version claim and count as version 0.
+  if ((claims.tokenVersion ?? 0) !== user.tokenVersion) return null;
   return {
     sub: user.id,
     email: user.email,
@@ -57,5 +63,6 @@ export async function getFreshSession(): Promise<SessionPayload | null> {
     employeeId: user.employee?.id,
     name: user.employee ? `${user.employee.firstName} ${user.employee.lastName}` : user.email,
     mustChangePassword: user.mustChangePassword,
+    tokenVersion: user.tokenVersion,
   };
 }

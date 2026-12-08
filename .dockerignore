@@ -1,0 +1,18 @@
+# Keep the build context lean and deterministic; the Dockerfile copies
+# node_modules from the deps stage and sources from the builder stage.
+.git
+.github
+node_modules
+.next
+out
+build
+dist
+coverage
+playwright-report
+test-results
+.embedded-pg
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store

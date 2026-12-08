@@ -1,4 +1,5 @@
 import { getFreshSession } from "./auth";
+import { logError } from "./logger";
 import type { Role } from "@prisma/client";
 
 export { ApiError } from "./errors";
@@ -27,8 +28,9 @@ export function handle<Ctx = unknown>(fn: Handler<Ctx>) {
       if (err instanceof ApiError) return Response.json({ error: err.message }, { status: err.status });
       const prismaCode = typeof err === "object" && err !== null && "code" in err ? String((err as { code: unknown }).code) : undefined;
       if (prismaCode === "P2002") return Response.json({ error: "That value already exists" }, { status: 409 });
+      if (prismaCode === "P2034") return Response.json({ error: "This record changed while you were editing; reload and try again" }, { status: 409 });
       if (prismaCode === "P2025") return Response.json({ error: "Record not found" }, { status: 404 });
-      console.error("[api]", err);
+      logError("api", err, { path: req.url });
       return Response.json({ error: "Something went wrong" }, { status: 500 });
     }
   };

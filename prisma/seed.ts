@@ -22,24 +22,45 @@ import { computeTotals, DEFAULT_BILLING } from "../src/lib/billing";
 
 const db = new PrismaClient();
 
-const rand = (min: number, max: number) => Math.floor(Math.random() * (max - min + 1)) + min;
+// Deterministic PRNG (mulberry32): re-running the seed on a fresh database
+// produces the same demo dataset instead of a new random one every time.
+let rngState = 42;
+function random() {
+  rngState |= 0;
+  rngState = (rngState + 0x6d2b79f5) | 0;
+  let t = Math.imul(rngState ^ (rngState >>> 15), 1 | rngState);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+
+const rand = (min: number, max: number) => Math.floor(random() * (max - min + 1)) + min;
 const pick = <T,>(arr: T[]): T => arr[rand(0, arr.length - 1)];
 
+// Calendar math in UTC: @db.Date values are UTC-midnight, and local-time
+// getters made seeded dates depend on the machine running the seed.
 function dateOnly(d: Date) {
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
 }
 function addDays(d: Date, days: number) {
   const n = new Date(d);
-  n.setDate(n.getDate() + days);
+  n.setUTCDate(n.getUTCDate() + days);
   return n;
 }
 function atTime(day: Date, minutes: number) {
   const t = new Date(day);
-  t.setHours(Math.floor(minutes / 60), minutes % 60, rand(0, 59), 0);
+  t.setUTCHours(Math.floor(minutes / 60), minutes % 60, rand(0, 59), 0);
   return t;
 }
 
 async function main() {
+  // This seed creates known-password demo logins (Admin@123 etc.). Refuse to
+  // run against a production environment unless explicitly opted in.
+  if (process.env.NODE_ENV === "production" && process.env.ALLOW_DEMO_SEED !== "true") {
+    throw new Error(
+      "Refusing to seed demo data in production (known passwords). " +
+      "Set ALLOW_DEMO_SEED=true only for a throwaway evaluation database.",
+    );
+  }
   const existing = await db.company.findUnique({ where: { code: "NUPUR-DEMO" } });
   if (existing) {
     console.log("✅ Demo data already seeded (company NUPUR-DEMO exists). Nothing to do.");
@@ -120,9 +141,9 @@ async function main() {
   }
 
   // Holidays
-  const y = new Date().getFullYear();
+  const y = new Date().getUTCFullYear();
   for (const [name, m, d] of [["Republic Day", 0, 26], ["Independence Day", 7, 15], ["Gandhi Jayanti", 9, 2], ["Diwali", 10, 1]] as const) {
-    await db.holiday.create({ data: { companyId: company.id, name, date: dateOnly(new Date(y, m, d)) } });
+    await db.holiday.create({ data: { companyId: company.id, name, date: dateOnly(new Date(Date.UTC(y, m, d))) } });
   }
 
   // Salary structure
@@ -212,7 +233,7 @@ async function main() {
   }
 
   // Leave balances (current year)
-  const year = new Date().getFullYear();
+  const year = new Date().getUTCFullYear();
   for (const e of employees) {
     for (const [code, entitled, cf] of [["CL", 12, 0], ["EL", 15, 5], ["SL", 7, 0], ["CO", 6, 0]] as const) {
       await db.leaveBalance.create({
@@ -261,7 +282,7 @@ async function main() {
       if (holidaySet.has(day.toDateString())) continue;
 
       // ~7% absent
-      if (Math.random() < 0.07) {
+      if (random() < 0.07) {
         await db.attendanceRecord.create({
           data: { companyId: company.id, employeeId: e.id, date: day, shiftTypeId: shift.id, status: "ABSENT" },
         });
@@ -269,7 +290,7 @@ async function main() {
       }
 
       // Check-in: sometimes late (10-30 min beyond start)
-      const lateRoll = Math.random();
+      const lateRoll = random();
       const lateMinutes = lateRoll < 0.16 ? rand(lateRules.graceMinutes + 2, lateRules.graceMinutes + 25) : rand(0, Math.min(5, lateRules.graceMinutes));
       const checkIn = atTime(day, parseHHMM(shift.startTime) + lateMinutes);
 
@@ -277,7 +298,7 @@ async function main() {
       if (lateComputation.isLate) monthLateCount++;
 
       // Overtime on ~28% of days: 40-110 extra minutes
-      const otRoll = Math.random();
+      const otRoll = random();
       const extraOt = otRoll < 0.28 ? rand(otRules.minMinutesPerBlock + 10, 110) : 0;
       const earlyLeave = otRoll > 0.9 ? rand(5, 20) : 0;
 
@@ -307,10 +328,10 @@ async function main() {
           shiftTypeId: shift.id,
           checkInAt: checkIn,
           checkOutAt: checkOut,
-          checkInGeoLat: 19.076 + Math.random() * 0.002,
-          checkInGeoLng: 72.8777 + Math.random() * 0.002,
-          checkOutGeoLat: 19.076 + Math.random() * 0.002,
-          checkOutGeoLng: 72.8777 + Math.random() * 0.002,
+          checkInGeoLat: 19.076 + random() * 0.002,
+          checkInGeoLng: 72.8777 + random() * 0.002,
+          checkOutGeoLat: 19.076 + random() * 0.002,
+          checkOutGeoLng: 72.8777 + random() * 0.002,
           source: pick(["PWA", "PWA", "BIOMETRIC"]),
           status,
           lateMinutes: lateComputation.lateMinutes,
@@ -385,7 +406,7 @@ async function main() {
   }
   for (const e of employees) {
     for (const name of ["Machine Operation", "Safety Induction", "Quality Checks", "Basic IT"]) {
-      if (Math.random() < 0.7) {
+      if (random() < 0.7) {
         await db.employeeSkill.create({
           data: { employeeId: e.id, skillId: skills[name], level: rand(2, 5), certifiedAt: addDays(new Date(), -rand(30, 400)) },
         });
@@ -399,7 +420,7 @@ async function main() {
   });
   for (const e of employees.slice(0, 8)) {
     await db.trainingAssignment.create({
-      data: { programId: training.id, employeeId: e.id, dueDate: addDays(new Date(), 14), completedAt: Math.random() < 0.5 ? addDays(new Date(), -rand(1, 10)) : null, score: rand(60, 98) },
+      data: { programId: training.id, employeeId: e.id, dueDate: addDays(new Date(), 14), completedAt: random() < 0.5 ? addDays(new Date(), -rand(1, 10)) : null, score: rand(60, 98) },
     });
   }
 
@@ -506,7 +527,7 @@ async function main() {
     const date = addDays(new Date(), -def.daysAgo);
     const totals = computeTotals(def.lines, { companyStateCode: "27", clientStateCode: def.code === "SUNRISE-ENGG" ? "29" : "27" });
     invSeq += 1;
-    const fy = date.getFullYear();
+    const fy = date.getUTCFullYear();
     const number = `INV-${fy}-${String(invSeq).padStart(4, "0")}`;
     const paid = def.status === "PAID" ? totals.total : def.paid;
     await db.invoice.create({

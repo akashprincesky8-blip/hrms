@@ -11,12 +11,18 @@ export const GET = handle(async (req: Request) => {
   const settings = await getCompanySettings(session.companyId);
   const month = url.searchParams.get("month") || currentMonth(new Date(), settings.timezone);
   if (!validMonth(month)) return jsonError("month must be a valid YYYY-MM value");
-  const isApprover = ["ADMIN", "HR", "MANAGER"].includes(session.role);
+  // Salary data is ADMIN/HR only: managers must not see every employee's
+  // net pay and components. The UI uses this flag for the run/export controls,
+  // which the POST /run route already restricts to ADMIN/HR.
+  const isApprover = ["ADMIN", "HR"].includes(session.role);
 
-  const runs = await db.payrollRun.findMany({
+  const allRuns = await db.payrollRun.findMany({
     where: { companyId: session.companyId },
     orderBy: { month: "desc" },
   });
+  // Employees get run months/status only — totalsJson carries company-wide
+  // gross/net payroll figures.
+  const runs = isApprover ? allRuns : allRuns.map(({ totalsJson: _totals, ...rest }) => { void _totals; return rest; });
 
   const payslips = await db.payslip.findMany({
     where: {
@@ -28,6 +34,7 @@ export const GET = handle(async (req: Request) => {
       payrollRun: { select: { month: true, status: true } },
     },
     orderBy: { netPay: "desc" },
+    take: 1000,
   });
 
   return Response.json({ runs, payslips, month, isApprover });
