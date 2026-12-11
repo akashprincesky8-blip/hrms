@@ -151,6 +151,14 @@ model Company {
   currency  String   @default("INR")
   timezone  String   @default("Asia/Kolkata")
   logoUrl   String?
+  isSuspended Boolean @default(false)
+  createdByPlatformAdminId String?
+  createdByPlatformAdmin PlatformAdmin? @relation(fields: [createdByPlatformAdminId], references: [id], onDelete: SetNull)
+  platformPlanId String?
+  platformPlan PlatformPlan? @relation(fields: [platformPlanId], references: [id], onDelete: SetNull)
+  trialEndsAt DateTime? @db.Date
+  paidUntil DateTime? @db.Date
+  billingCycle String @default("MONTHLY")
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -177,6 +185,45 @@ model Company {
   clients          Client[]
   invoices         Invoice[]
   tallySyncLogs    TallySyncLog[]
+}
+
+// Platform identities are separate from tenant users and have no tenant access.
+model PlatformAdmin {
+  id String @id @default(cuid())
+  slot Int @unique
+  name String
+  email String @unique
+  passwordHash String
+  isActive Boolean @default(true)
+  tokenVersion Int @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  organizations Company[]
+  auditLogs PlatformAuditLog[]
+}
+
+model PlatformPlan {
+  id String @id @default(cuid())
+  name String @unique
+  monthlyPrice Decimal @default(0) @db.Decimal(12, 2)
+  annualPrice Decimal @default(0) @db.Decimal(12, 2)
+  description String?
+  isActive Boolean @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  companies Company[]
+}
+
+model PlatformAuditLog {
+  id String @id @default(cuid())
+  adminId String
+  admin PlatformAdmin @relation(fields: [adminId], references: [id], onDelete: Restrict)
+  action String
+  companyId String?
+  details Json?
+  createdAt DateTime @default(now())
+  @@index([companyId, createdAt])
+  @@index([adminId, createdAt])
 }
 
 model CompanySettings {

@@ -16,6 +16,9 @@ async function sessionClaims(req: NextRequest) {
 
 export async function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;
+  // Platform pages use a separate cookie and enforce fresh authorization in
+  // their server page and APIs; tenant sessions never grant platform access.
+  if (pathname === "/platform" || pathname.startsWith("/platform/")) return NextResponse.next();
   const claims = await sessionClaims(req);
 
   if (pathname === "/login") {

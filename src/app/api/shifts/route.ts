@@ -1,8 +1,9 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { handle, requireAuth, jsonError } from "@/lib/api";
+import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
 import { dateOnlySchema } from "@/lib/validation";
-import { parseDateOnly } from "@/lib/utils";
+import { addCalendarDays, dateOnlyInTimeZone, parseDateOnly } from "@/lib/utils";
+import { getCompanySettings } from "@/lib/attendance";
 import { writeAudit } from "@/lib/audit";
 
 /** Shift types + current roster in one payload. */
@@ -16,10 +17,13 @@ export const GET = handle(async () => {
   });
 
   const isApprover = ["ADMIN", "HR", "MANAGER"].includes(session.role);
+  const canManage = ["ADMIN", "HR"].includes(session.role);
+  const settings = await getCompanySettings(session.companyId);
+  const today = dateOnlyInTimeZone(new Date(), settings.timezone);
   const assignments = await db.shiftAssignment.findMany({
     where: {
       ...(isApprover ? { employee: { companyId: session.companyId } } : { employeeId: session.employeeId ?? "" }),
-      OR: [{ endDate: null }, { endDate: { gte: new Date() } }],
+      OR: [{ endDate: null }, { endDate: { gte: today } }],
     },
     include: {
       employee: { select: { firstName: true, lastName: true, employeeCode: true } },
@@ -29,7 +33,7 @@ export const GET = handle(async () => {
     take: 200,
   });
 
-  return Response.json({ shiftTypes, assignments, isApprover });
+  return Response.json({ shiftTypes, assignments, isApprover, canManage });
 });
 
 const createSchema = z.object({
@@ -89,21 +93,30 @@ export const POST = handle(async (req: Request) => {
   ]);
   if (!employee || !shift) return jsonError("Employee or shift not found", 404);
   const startDate = parseDateOnly(d.startDate)!;
+  const settings = await getCompanySettings(session.companyId);
+  if (startDate < dateOnlyInTimeZone(new Date(), settings.timezone)) {
+    return jsonError("Backdated shift assignments are not supported; preserve historical payroll records", 409);
+  }
   const assignment = await db.$transaction(async (tx) => {
-  await tx.shiftAssignment.updateMany({
-    where: { employeeId: d.employeeId, employee: { companyId: session.companyId }, endDate: null },
-    data: { endDate: startDate },
-  });
-  const assignment = await tx.shiftAssignment.create({
-    data: {
-      employeeId: d.employeeId,
-      shiftTypeId: d.shiftTypeId,
-      startDate,
-    },
-    include: { shiftType: true, employee: { select: { firstName: true, lastName: true } } },
-  });
-  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "SHIFT_ASSIGNED", entity: "ShiftAssignment", entityId: assignment.id, meta: { employeeId: d.employeeId, shiftTypeId: d.shiftTypeId } }, tx);
-  return assignment;
+    // Serialize assignments for one employee so concurrent requests cannot
+    // both create overlapping roster entries.
+    await tx.$queryRaw`SELECT id FROM "Employee" WHERE id = ${d.employeeId} AND "companyId" = ${session.companyId} FOR UPDATE`;
+    const rows = await tx.shiftAssignment.findMany({
+      where: { employeeId: d.employeeId, employee: { companyId: session.companyId }, OR: [{ endDate: null }, { endDate: { gte: startDate } }] },
+      orderBy: { startDate: "asc" },
+    });
+    if (rows.some((row) => row.startDate >= startDate) || rows.length > 1) {
+      throw new ApiError(409, "A shift assignment already exists on or after this date; choose a later date");
+    }
+    if (rows.length === 1) {
+      await tx.shiftAssignment.update({ where: { id: rows[0].id }, data: { endDate: addCalendarDays(startDate, -1) } });
+    }
+    const created = await tx.shiftAssignment.create({
+      data: { employeeId: d.employeeId, shiftTypeId: d.shiftTypeId, startDate },
+      include: { shiftType: true, employee: { select: { firstName: true, lastName: true } } },
+    });
+    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "SHIFT_ASSIGNED", entity: "ShiftAssignment", entityId: created.id, meta: { employeeId: d.employeeId, shiftTypeId: d.shiftTypeId } }, tx);
+    return created;
   });
   return Response.json({ assignment }, { status: 201 });
 });
