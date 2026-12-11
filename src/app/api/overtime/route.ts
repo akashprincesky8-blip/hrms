@@ -81,10 +81,11 @@ export const POST = handle(async (req: Request) => {
   const settings = await getCompanySettings(session.companyId);
   if (!settings.otRules.enabled) return jsonError("Overtime is disabled for this company");
 
-  const log = await db.overtimeLog.create({
+  const log = await db.$transaction(async (tx) => {
+    const log = await tx.overtimeLog.create({
     data: {
       companyId: session.companyId,
-      employeeId: session.employeeId,
+      employeeId: session.employeeId!,
       date,
       plannedMinutes: d.plannedMinutes,
       reason: d.reason,
@@ -94,7 +95,9 @@ export const POST = handle(async (req: Request) => {
   await writeAudit({
     companyId: session.companyId, userId: session.sub, action: "OVERTIME_REQUESTED",
     entity: "OvertimeLog", entityId: log.id, meta: { plannedMinutes: d.plannedMinutes },
-  });
+  }, tx);
 
+    return log;
+  });
   return Response.json({ log }, { status: 201 });
 });

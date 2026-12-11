@@ -72,7 +72,7 @@ export const POST = handle(async (req: Request) => {
       invoice = await db.$transaction(async (tx) => {
         const existing = await tx.invoice.findMany({ where: { companyId: session.companyId }, select: { number: true } });
         const number = nextInvoiceNumber(date, billing.invoicePrefix, existing.map((item) => item.number));
-        return tx.invoice.create({
+        const invoice = await tx.invoice.create({
           data: {
             companyId: session.companyId, clientId: client.id, number, date, dueDate,
             subtotal: totals.subtotal, discount: totals.discount, cgst: totals.cgst, sgst: totals.sgst,
@@ -85,6 +85,8 @@ export const POST = handle(async (req: Request) => {
           },
           include: { client: { select: { code: true, name: true } }, lines: true },
         });
+        await writeAudit({ companyId: session.companyId, userId: session.sub, action: "INVOICE_CREATED", entity: "Invoice", entityId: invoice.id, meta: { number: invoice.number } }, tx);
+        return invoice;
       }, { isolationLevel: "Serializable" });
     } catch (error) {
       const code = typeof error === "object" && error !== null && "code" in error ? String((error as { code: unknown }).code) : undefined;
@@ -93,7 +95,6 @@ export const POST = handle(async (req: Request) => {
     }
   }
   if (!invoice) return jsonError("Could not reserve an invoice number; retry the request", 409);
-  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "INVOICE_CREATED", entity: "Invoice", entityId: invoice.id, meta: { number: invoice.number } });
   return Response.json({ invoice, totals: { isInterState: totals.isInterState, taxable: totals.taxable } }, { status: 201 });
 });
 

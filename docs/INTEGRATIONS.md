@@ -110,3 +110,17 @@ Covered: GST splitting and rounding, discount allocation, financial-year
 numbering, amount-in-words, XML envelope/ledger/voucher structure and
 escaping, round-off direction, Tally error-reply detection, and the SSRF
 endpoint guards (private-LAN allow-list, credential/port/scheme rejection).
+
+### Reconciling an uncertain Tally sync
+
+Sync claims invoices before contacting Tally. A timeout, partial import, crash,
+Tally error or failure to save the result leaves the claim in place and the
+invoices are not automatically retried. Inspect Tally's import log first.
+Administrators can list claimed invoice IDs and claim IDs in
+`GET /api/tally/status` (`pendingReconciliation`), then call
+`POST /api/tally/reconcile` with JSON `{ "claimId": "…", "invoiceIds": ["…"],
+"outcome": "IMPORTED" }` for invoices actually imported, or `NOT_IMPORTED` for
+those confirmed absent. Reconcile partial batches separately. Claims cannot be
+resolved until two minutes after creation, to avoid racing an in-flight request.
+Never mark an invoice absent without verifying it in Tally: retries can create
+duplicate vouchers. Only administrators can reconcile claims.

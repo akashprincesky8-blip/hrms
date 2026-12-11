@@ -4,7 +4,8 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: nupurhrms
-      # No default: set POSTGRES_PASSWORD in .env (compose fails fast otherwise).
+      # No default: use a URL-safe password (e.g. openssl rand -hex 24), since
+      # it is interpolated into DATABASE_URL below without URL encoding.
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env to a long random value}
       POSTGRES_DB: nupurhrms
       TZ: UTC

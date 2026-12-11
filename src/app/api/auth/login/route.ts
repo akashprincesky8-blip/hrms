@@ -5,7 +5,7 @@ import { db } from "@/lib/db";
 import { signSession, SESSION_COOKIE } from "@/lib/auth";
 import { handle, jsonError } from "@/lib/api";
 import { clientIp } from "@/lib/ratelimit";
-import { sharedRateLimit } from "@/lib/ratelimit-server";
+import { releaseRateLimit, sharedRateLimit } from "@/lib/ratelimit-server";
 import { writeAudit } from "@/lib/audit";
 
 const bodySchema = z.object({
@@ -30,14 +30,17 @@ export const POST = handle(async (req: Request) => {
   const ipKey = `login:${email}|${clientIp(req)}`;
   const emailKey = `login-email:${email}`;
 
-  // Peek first: only failed attempts consume quota, so a legitimate user
-  // behind a shared/NAT address is not locked out by successful sign-ins,
-  // and one source cannot trivially exhaust the per-email budget alone.
+  // Reserve before the expensive password check so concurrent attempts cannot
+  // all pass a stale read. Successful attempts return their reservation.
   const [ipLimit, emailLimit] = await Promise.all([
-    sharedRateLimit(ipKey, LOGIN_MAX_PER_IP, LOGIN_WINDOW_MS, { consume: false }),
-    sharedRateLimit(emailKey, LOGIN_MAX_PER_EMAIL, LOGIN_WINDOW_MS, { consume: false }),
+    sharedRateLimit(ipKey, LOGIN_MAX_PER_IP, LOGIN_WINDOW_MS),
+    sharedRateLimit(emailKey, LOGIN_MAX_PER_EMAIL, LOGIN_WINDOW_MS),
   ]);
   if (!ipLimit.allowed || !emailLimit.allowed) {
+    await Promise.all([
+      ipLimit.allowed ? releaseRateLimit(ipKey, ipLimit.windowStart) : Promise.resolve(),
+      emailLimit.allowed ? releaseRateLimit(emailKey, emailLimit.windowStart) : Promise.resolve(),
+    ]);
     const retryAfterSeconds = Math.max(ipLimit.retryAfterSeconds ?? 0, emailLimit.retryAfterSeconds ?? 0, 1);
     return Response.json(
       { error: `Too many sign-in attempts. Try again in ${retryAfterSeconds}s.` },
@@ -55,16 +58,14 @@ export const POST = handle(async (req: Request) => {
     user?.isActive ? user.passwordHash : DUMMY_PASSWORD_HASH,
   );
   if (!user?.isActive || !passwordOk) {
-    await Promise.all([
-      sharedRateLimit(ipKey, LOGIN_MAX_PER_IP, LOGIN_WINDOW_MS),
-      sharedRateLimit(emailKey, LOGIN_MAX_PER_EMAIL, LOGIN_WINDOW_MS),
-    ]);
     return jsonError("Invalid email or password", 401);
   }
 
-  await sharedRateLimit(ipKey, LOGIN_MAX_PER_IP, LOGIN_WINDOW_MS);
-  await db.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } });
-  await writeAudit({ companyId: user.companyId, userId: user.id, action: "LOGIN_SUCCESS", entity: "User", entityId: user.id });
+  await Promise.all([releaseRateLimit(ipKey, ipLimit.windowStart), releaseRateLimit(emailKey, emailLimit.windowStart)]);
+  await db.$transaction(async (tx) => {
+    await tx.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } });
+    await writeAudit({ companyId: user.companyId, userId: user.id, action: "LOGIN_SUCCESS", entity: "User", entityId: user.id }, tx);
+  });
 
   const name = user.employee
     ? `${user.employee.firstName} ${user.employee.lastName}`

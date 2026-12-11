@@ -1,11 +1,10 @@
 import { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
-import { handle, requireAuth, jsonError } from "@/lib/api";
+import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
 import { getCompanySettings } from "@/lib/attendance";
-import { aggregateLateMonth, computePayroll, type SalaryComponent } from "@/lib/rules";
+import { aggregateLateMonth, computePayroll, paidHalfDayFraction, isPayrollWorkingDay, type SalaryComponent } from "@/lib/rules";
 import { addCalendarDays, currentMonth, monthEnd, monthStart, weekStart } from "@/lib/utils";
 import { monthSchema } from "@/lib/validation";
-import { writeAudit } from "@/lib/audit";
 import { logError } from "@/lib/logger";
 import { z } from "zod";
 
@@ -27,8 +26,12 @@ export const DELETE = handle(async (req: Request) => {
   if (!(["DRAFT", "FAILED"].includes(run.status) || staleProcessing)) {
     return jsonError("Only draft, failed, or stale processing runs can be deleted", 409);
   }
-  await db.payrollRun.delete({ where: { id } });
-  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "PAYROLL_RUN_DELETED", entity: "PayrollRun", entityId: id, meta: { month: run.month, status: run.status } });
+  const deleted = await db.$transaction(async (tx) => {
+    const result = await tx.payrollRun.deleteMany({ where: { id, companyId: session.companyId, status: run.status, updatedAt: run.updatedAt } });
+    if (result.count === 1) await tx.auditLog.create({ data: { companyId: session.companyId, userId: session.sub, action: "PAYROLL_RUN_DELETED", entity: "PayrollRun", entityId: id, metaJson: { month: run.month, status: run.status } } });
+    return result;
+  });
+  if (deleted.count !== 1) return jsonError("Payroll run changed; reload and try again", 409);
   return Response.json({ ok: true });
 });
 
@@ -37,8 +40,8 @@ export const POST = handle(async (req: Request) => {
   const parsed = runSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError("Month must be a valid YYYY-MM value");
   const month = parsed.data.month;
-  const settings = await getCompanySettings(session.companyId);
-  if (month >= currentMonth(new Date(), settings.timezone)) {
+  const initialSettings = await getCompanySettings(session.companyId);
+  if (month >= currentMonth(new Date(), initialSettings.timezone)) {
     return jsonError("Payroll can only be run after the month has ended");
   }
 
@@ -50,7 +53,8 @@ export const POST = handle(async (req: Request) => {
     const lastActivity = existing.updatedAt ?? existing.createdAt;
     const stale = existing.status === "PROCESSING" && Date.now() - lastActivity.getTime() > 30 * 60 * 1000;
     if (!stale) return jsonError(`Payroll for ${month} already exists (status: ${existing.status})`, 409);
-    await db.payrollRun.delete({ where: { id: existing.id } });
+    const deleted = await db.payrollRun.deleteMany({ where: { id: existing.id, status: "PROCESSING", updatedAt: existing.updatedAt } });
+    if (deleted.count !== 1) return jsonError("Payroll run changed; reload and try again", 409);
   }
 
   const run = await db.payrollRun.create({ data: { companyId: session.companyId, month, status: "PROCESSING" } });
@@ -59,9 +63,13 @@ export const POST = handle(async (req: Request) => {
   const lastDay = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate()));
 
   try {
-    const payableStatuses = settings.otRules.requirePreApproval ? ["APPROVED"] : ["AUTO_DRAFT", "APPROVED"];
-    const [employees, existingAttendance, overtime, leaves, holidays] = await Promise.all([
-      db.employee.findMany({
+    // Read settings and every input from one PostgreSQL snapshot. Period
+    // guards prevent edits to attendance/leave/OT once PROCESSING is claimed.
+    const { settings, employees, existingAttendance, overtime, leaves, holidays } = await db.$transaction(async (tx) => {
+      const settings = await getCompanySettings(session.companyId, tx);
+      const payableStatuses = settings.otRules.requirePreApproval ? ["APPROVED"] : ["AUTO_DRAFT", "APPROVED"];
+      const [employees, existingAttendance, overtime, leaves, holidays] = await Promise.all([
+      tx.employee.findMany({
         where: {
           companyId: session.companyId,
           dateOfJoining: { lte: end },
@@ -70,24 +78,37 @@ export const POST = handle(async (req: Request) => {
         include: { salary: { include: { structure: true } }, defaultShift: true },
         orderBy: { employeeCode: "asc" },
       }),
-      db.attendanceRecord.findMany({
+      tx.attendanceRecord.findMany({
         where: { companyId: session.companyId, date: { gte: start, lte: end } },
         select: { employeeId: true, date: true, status: true, lateMinutes: true, workedMinutes: true, otMinutes: true },
       }),
-      db.overtimeLog.findMany({
+      tx.overtimeLog.findMany({
         where: { companyId: session.companyId, date: { gte: start, lte: end }, status: { in: payableStatuses as never } },
         orderBy: [{ employeeId: "asc" }, { date: "asc" }],
         select: { id: true, employeeId: true, date: true, actualMinutes: true, multiplier: true, status: true },
       }),
-      db.leaveRequest.findMany({
+      tx.leaveRequest.findMany({
         where: {
           employee: { companyId: session.companyId }, status: "APPROVED",
           startDate: { lte: end }, endDate: { gte: start },
         },
         include: { leaveType: { select: { name: true, isPaid: true } } },
       }),
-      db.holiday.findMany({ where: { companyId: session.companyId, date: { gte: start, lte: end } }, select: { date: true, isPaid: true } }),
-    ]);
+      tx.holiday.findMany({ where: { companyId: session.companyId, date: { gte: start, lte: end } }, select: { date: true, isPaid: true } }),
+      ]);
+      return { settings, employees, existingAttendance, overtime, leaves, holidays };
+    }, { isolationLevel: "RepeatableRead", timeout: 30_000 });
+
+    // Never apply a salary to dates before its declared effective date. The
+    // current model cannot prorate a mid-month change or reconstruct an old
+    // salary, so fail closed instead of silently generating wrong payslips.
+    const missingHistory = employees.filter((employee) => {
+      if (!employee.salary) return false;
+      const joined = new Date(Date.UTC(employee.dateOfJoining.getUTCFullYear(), employee.dateOfJoining.getUTCMonth(), employee.dateOfJoining.getUTCDate()));
+      const periodStart = joined > start ? joined : start;
+      return employee.salary.effectiveFrom > periodStart;
+    });
+    if (missingHistory.length) throw new ApiError(409, `Payroll needs verified salary history for ${missingHistory.length} employee(s); current salaries became effective after the payroll period started.`);
 
     const attendanceByEmployee = new Map<string, AttendanceRow[]>();
     for (const row of existingAttendance as AttendanceRow[]) {
@@ -121,8 +142,7 @@ export const POST = handle(async (req: Request) => {
       const joined = new Date(Date.UTC(employee.dateOfJoining.getUTCFullYear(), employee.dateOfJoining.getUTCMonth(), employee.dateOfJoining.getUTCDate()));
       for (let day = start; day <= lastDay; day = addCalendarDays(day, 1)) {
         const key = day.toISOString().slice(0, 10);
-        const weekOff = day.getUTCDay() === settings.weekOffDay && (employee.defaultShift?.workingDays ?? 6) < 7;
-        if (weekOff || holidaysSet.has(key)) continue;
+        if (!isPayrollWorkingDay(day, settings.weekOffDay, employee.defaultShift?.workingDays ?? 6, holidaysSet.has(key))) continue;
         fullMonthExpected++;
         if (day < joined || (employee.dateOfLeaving && day > employee.dateOfLeaving)) continue;
         expected++;
@@ -156,11 +176,15 @@ export const POST = handle(async (req: Request) => {
       const gross = basic + components.filter((component) => component.type === "EARNING")
         .reduce((sum, component) => sum + (component.calcType === "FIXED" ? component.value : basic * component.value / 100), 0);
       const records = attendanceByEmployee.get(employee.id) ?? [];
-      const fullWorked = records.filter((row) => ["PRESENT", "LATE", "HOLIDAY"].includes(row.status)).length;
+      const payableRecords = records.filter((row) => {
+        const key = row.date.toISOString().slice(0, 10);
+        return isPayrollWorkingDay(row.date, settings.weekOffDay, employee.defaultShift?.workingDays ?? 6, holidaysSet.has(key));
+      });
+      const fullWorked = payableRecords.filter((row) => ["PRESENT", "LATE", "HOLIDAY"].includes(row.status)).length;
       // Only actually-worked half days count as present: synthetic HALF_DAY
       // rows materialized for half-day leave (workedMinutes = 0) are paid
       // through paidLeaveDays below, and counting both would double-pay.
-      const halfWorked = records.filter((row) => row.status === "HALF_DAY" && row.workedMinutes > 0).length * 0.5;
+      const halfWorked = payableRecords.filter((row) => row.status === "HALF_DAY" && row.workedMinutes > 0).length * 0.5;
       const presentDays = fullWorked + halfWorked;
       // Days actually worked (workedMinutes > 0) must not also be paid as
       // leave: a regularization can legitimately overwrite an ON_LEAVE
@@ -172,7 +196,9 @@ export const POST = handle(async (req: Request) => {
       for (const leave of (leaveByEmployee.get(employee.id) ?? []).filter((item) => item.leaveType.isPaid)) {
         if (leave.isHalfDay) {
           const key = leave.startDate.toISOString().slice(0, 10);
-          if (leave.startDate >= start && leave.startDate <= lastDay && !workedDateSet.has(key)) paidLeaveDays += 0.5;
+          const row = records.find((item) => item.date.toISOString().slice(0, 10) === key);
+          // A worked half day and half-day paid leave complement each other.
+          if (leave.startDate >= start && leave.startDate <= lastDay) paidLeaveDays += paidHalfDayFraction(row?.status, row?.workedMinutes);
           continue;
         }
         const leaveStart = leave.startDate > start ? leave.startDate : start;
@@ -237,6 +263,8 @@ export const POST = handle(async (req: Request) => {
     await db.payrollRun.update({ where: { id: run.id }, data: { status: "PROCESSING" } });
 
     const finalRun = await db.$transaction(async (tx) => {
+      // The database payroll guard permits only this transaction to materialize payroll outputs.
+      await tx.$queryRaw`SELECT set_config('hrms.payroll_write', 'on', true)`;
       if (generatedAttendance.length) await tx.attendanceRecord.createMany({ data: generatedAttendance, skipDuplicates: true });
       if (payslipData.length) await tx.payslip.createMany({ data: payslipData });
       const payslips = await tx.payslip.findMany({ where: { payrollRunId: run.id }, select: { id: true, employeeId: true } });
@@ -257,6 +285,7 @@ export const POST = handle(async (req: Request) => {
           data: { actualMinutes: group.minutes, status: "PAID", payslipId: group.payslipId },
         });
       }
+      await tx.auditLog.create({ data: { companyId: session.companyId, userId: session.sub, action: "PAYROLL_COMPLETED", entity: "PayrollRun", entityId: run.id, metaJson: { month, employees: payslipData.length, totalNet: Math.round(totalNet) } } });
       return tx.payrollRun.update({
         where: { id: run.id },
         data: {
@@ -265,15 +294,12 @@ export const POST = handle(async (req: Request) => {
             employees: payslipData.length, totalGross: Math.round(totalGross),
             totalNet: Math.round(totalNet), totalOtPay: Math.round(totalOt),
             absencesMaterialized: generatedAttendance.filter((row) => row.status === "ABSENT").length,
+            settingsSnapshot: settings as unknown as Prisma.InputJsonObject,
           },
         },
       });
     });
 
-    await writeAudit({
-      companyId: session.companyId, userId: session.sub, action: "PAYROLL_COMPLETED",
-      entity: "PayrollRun", entityId: run.id, meta: { month, employees: payslipData.length, totalNet: Math.round(totalNet) },
-    });
     return Response.json({ run: finalRun, payslips: payslipData.length, totalNet: Math.round(totalNet) });
   } catch (error) {
     logError("payroll", error, { month, companyId: session.companyId });
@@ -281,6 +307,7 @@ export const POST = handle(async (req: Request) => {
       where: { id: run.id },
       data: { status: "FAILED", totalsJson: { error: "Payroll processing failed; review server logs and retry after deleting this failed run." } },
     }).catch(() => undefined);
+    if (error instanceof ApiError) return jsonError(error.message, error.status);
     return jsonError("Payroll failed safely; no payslips or overtime payments were committed", 500);
   }
 });

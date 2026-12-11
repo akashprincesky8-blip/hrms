@@ -577,6 +577,15 @@ model EmployeeSalary {
   effectiveFrom DateTime        @db.Date
 }
 
+// Internal serialization sentinel maintained by database triggers.
+model PayrollPeriodGuard {
+  companyId String
+  month     String
+  version   BigInt @default(0)
+
+  @@id([companyId, month])
+}
+
 model PayrollRun {
   id            String        @id @default(cuid())
   companyId     String
@@ -951,6 +960,8 @@ model Invoice {
   createdById      String?
   tallySyncedAt    DateTime?
   tallySyncVersion String?
+  tallySyncClaimId String?
+  tallySyncClaimedAt DateTime?
   createdAt        DateTime  @default(now())
   updatedAt        DateTime  @updatedAt
 
@@ -959,6 +970,7 @@ model Invoice {
   @@unique([companyId, number])
   @@index([companyId, status])
   @@index([companyId, date])
+  @@index([companyId, tallySyncClaimId])
 }
 
 model InvoiceLine {

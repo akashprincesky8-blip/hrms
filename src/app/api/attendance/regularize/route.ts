@@ -89,6 +89,7 @@ export const PATCH = handle(async (req: Request) => {
       data: { status, reviewerId: session.employeeId, reviewedAt: new Date(), reviewNote: note },
     });
     if (claimed.count !== 1) throw new ApiError(409, "This request was already reviewed");
+    await writeAudit({ companyId: session.companyId, userId: session.sub, action: `REGULARIZATION_${status}`, entity: "RegularizationRequest", entityId: id }, tx);
     if (!computed) return { record: null };
 
     const record = await tx.attendanceRecord.upsert({
@@ -130,17 +131,15 @@ export const PATCH = handle(async (req: Request) => {
         where: { employeeId: request.employeeId, date: request.date, status: { not: "PAID" } },
       });
     }
-    return { record };
-  });
-
-  await writeAudit({ companyId: session.companyId, userId: session.sub, action: `REGULARIZATION_${status}`, entity: "RegularizationRequest", entityId: id });
-  if (computed?.isEscalation) {
-    await notifyApprovers(session.companyId, {
+    if (computed.isEscalation) {
+      await notifyApprovers(session.companyId, {
       title: "Late-arrival escalation",
       body: `${request.employee.firstName} ${request.employee.lastName} reached ${priorLateCount + 1} late marks after regularization.`,
       link: "/reports", type: "ATTENDANCE",
-    });
-  }
+      }, tx);
+    }
+    return { record };
+  });
   const updated = await db.regularizationRequest.findUnique({ where: { id } });
   return Response.json({ request: updated, record: result.record });
 });

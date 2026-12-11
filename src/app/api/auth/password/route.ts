@@ -37,8 +37,10 @@ export const POST = handle(async (req: Request) => {
   const passwordHash = await bcrypt.hash(parsed.data.newPassword, 12);
   // Bumping tokenVersion revokes every other outstanding session for this user.
   const nextTokenVersion = (user.tokenVersion ?? 0) + 1;
-  await db.user.update({ where: { id: user.id }, data: { passwordHash, mustChangePassword: false, tokenVersion: nextTokenVersion } });
-  await writeAudit({ companyId: user.companyId, userId: user.id, action: "PASSWORD_CHANGED", entity: "User", entityId: user.id });
+  await db.$transaction(async (tx) => {
+    await tx.user.update({ where: { id: user.id }, data: { passwordHash, mustChangePassword: false, tokenVersion: nextTokenVersion } });
+    await writeAudit({ companyId: user.companyId, userId: user.id, action: "PASSWORD_CHANGED", entity: "User", entityId: user.id }, tx);
+  });
 
   const token = await signSession({ ...session, mustChangePassword: false, tokenVersion: nextTokenVersion });
   const response = NextResponse.json({ ok: true });

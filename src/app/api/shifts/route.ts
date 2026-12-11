@@ -61,7 +61,8 @@ export const POST = handle(async (req: Request) => {
 
   const d = parsed.data;
   if (d.action === "create") {
-    const shiftType = await db.shiftType.create({
+    const shiftType = await db.$transaction(async (tx) => {
+    const shiftType = await tx.shiftType.create({
       data: {
         companyId: session.companyId,
         name: d.name,
@@ -75,7 +76,9 @@ export const POST = handle(async (req: Request) => {
         color: d.color,
       },
     });
-    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "SHIFT_CREATED", entity: "ShiftType", entityId: shiftType.id, meta: { code: shiftType.code } });
+    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "SHIFT_CREATED", entity: "ShiftType", entityId: shiftType.id, meta: { code: shiftType.code } }, tx);
+    return shiftType;
+  });
     return Response.json({ shiftType }, { status: 201 });
   }
 
@@ -86,11 +89,12 @@ export const POST = handle(async (req: Request) => {
   ]);
   if (!employee || !shift) return jsonError("Employee or shift not found", 404);
   const startDate = parseDateOnly(d.startDate)!;
-  await db.shiftAssignment.updateMany({
+  const assignment = await db.$transaction(async (tx) => {
+  await tx.shiftAssignment.updateMany({
     where: { employeeId: d.employeeId, employee: { companyId: session.companyId }, endDate: null },
     data: { endDate: startDate },
   });
-  const assignment = await db.shiftAssignment.create({
+  const assignment = await tx.shiftAssignment.create({
     data: {
       employeeId: d.employeeId,
       shiftTypeId: d.shiftTypeId,
@@ -98,6 +102,8 @@ export const POST = handle(async (req: Request) => {
     },
     include: { shiftType: true, employee: { select: { firstName: true, lastName: true } } },
   });
-  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "SHIFT_ASSIGNED", entity: "ShiftAssignment", entityId: assignment.id, meta: { employeeId: d.employeeId, shiftTypeId: d.shiftTypeId } });
+  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "SHIFT_ASSIGNED", entity: "ShiftAssignment", entityId: assignment.id, meta: { employeeId: d.employeeId, shiftTypeId: d.shiftTypeId } }, tx);
+  return assignment;
+  });
   return Response.json({ assignment }, { status: 201 });
 });

@@ -218,7 +218,7 @@ async function main() {
     await db.employee.update({ where: { id: emp.id }, data: { userId: user.id } });
 
     await db.employeeSalary.create({
-      data: { employeeId: emp.id, structureId: structure.id, basicAmount: def.salary, effectiveFrom: dateOnly(new Date()) },
+      data: { employeeId: emp.id, structureId: structure.id, basicAmount: def.salary, effectiveFrom: dateOnly(emp.dateOfJoining) },
     });
 
     employees.push({ id: emp.id, def });

@@ -175,6 +175,10 @@ function rawPost(url: URL, body: string, agent: http.Agent | https.Agent, timeou
         res.on("error", reject);
       },
     );
+    // Socket timeout alone is an inactivity timeout; enforce an absolute
+    // deadline so a slow streaming peer cannot outlive reconciliation grace.
+    const deadline = setTimeout(() => req.destroy(new Error("Tally request timed out")), timeoutMs);
+    req.on("close", () => clearTimeout(deadline));
     req.on("timeout", () => {
       req.destroy(new Error("Tally request timed out"));
     });
@@ -193,7 +197,18 @@ export async function postTallyXml(endpoint: string, data: string): Promise<{ ok
   if (Buffer.byteLength(data, "utf8") > MAX_TALLY_XML_BYTES) {
     throw new ApiError(400, "Tally XML is larger than 5 MB — export smaller date ranges");
   }
-  const resolved = await resolveAllowedTallyEndpoint(endpoint);
+  // Bound DNS resolution as well as the HTTP request. On DNS timeout no
+  // request is started later, even if the resolver eventually completes.
+  let dnsTimer: ReturnType<typeof setTimeout> | undefined;
+  let resolved: ResolvedTallyEndpoint;
+  try {
+    resolved = await Promise.race([
+      resolveAllowedTallyEndpoint(endpoint),
+      new Promise<never>((_, reject) => { dnsTimer = setTimeout(() => reject(new ApiError(502, "Tally DNS resolution timed out")), 30_000); }),
+    ]);
+  } finally {
+    if (dnsTimer) clearTimeout(dnsTimer);
+  }
   const agent = resolved.url.startsWith("https:") ? resolved.httpsAgent : resolved.httpAgent;
 
   try {

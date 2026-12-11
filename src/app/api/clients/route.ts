@@ -52,9 +52,12 @@ export const POST = handle(async (req: Request) => {
   });
   if (exists) return jsonError(`A client with code "${data.code}" already exists`);
 
-  const client = await db.client.create({
+  const client = await db.$transaction(async (tx) => {
+    const client = await tx.client.create({
     data: { ...data, companyId: session.companyId, gstin: data.gstin?.trim().toUpperCase() || null },
   });
-  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "CLIENT_CREATED", entity: "Client", entityId: client.id, meta: { code: client.code } });
+  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "CLIENT_CREATED", entity: "Client", entityId: client.id, meta: { code: client.code } }, tx);
+    return client;
+  });
   return Response.json({ client }, { status: 201 });
 });

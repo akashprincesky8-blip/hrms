@@ -21,7 +21,7 @@ npm run demo                  # easiest: embedded PG + seed + dev server
 | `npm run typecheck` | strict TypeScript check |
 | `npm test` | Vitest unit tests (rule engines) |
 | `npm run build` | Prisma generate + production build |
-| `npm run db:push` / `db:migrate` / `db:seed` | Schema & seed |
+| `npm run db:deploy` / `db:migrate` / `db:seed` | Migrations & seed |
 
 ## Ground rules
 
@@ -47,3 +47,11 @@ Recruitment & performance UI · skills matrix UI · biometric device adapters ·
 ## License
 
 By contributing you agree that your contributions are licensed under the MIT License.
+
+Use committed migrations (`npm run db:deploy`) for local databases too. `db:push` does not install the SQL payroll guard triggers and is not a substitute for migrations.
+
+The unit suite also runs database-backed API tests using an isolated embedded
+PostgreSQL instance and a separate Prisma driver-adapter client. `npm test` and
+`npm run test:coverage` generate that test client automatically; they never use
+or reset your configured application database. The Playwright suite uses the
+seeded demo database described above.

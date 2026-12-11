@@ -13,6 +13,21 @@ test.describe("Authentication", () => {
     await expect(page).toHaveURL(/login/);
   });
 
+  test("successful logins do not exhaust the failed-attempt quota", async ({ request }) => {
+    for (let i = 0; i < 11; i++) {
+      const response = await request.post("/api/auth/login", { data: ADMIN });
+      expect(response.status()).toBe(200);
+    }
+  });
+
+  test("concurrent incorrect logins cannot bypass the attempt limit", async ({ request }) => {
+    const email = `limit-${Date.now()}@example.test`;
+    const responses = await Promise.all(Array.from({ length: 20 }, () => request.post("/api/auth/login", { data: { email, password: "incorrect" } })));
+    const statuses = responses.map((response) => response.status());
+    expect(statuses.filter((status) => status === 401).length).toBeLessThanOrEqual(10);
+    expect(statuses.some((status) => status === 429 || status === 409)).toBe(true);
+  });
+
   test("wrong password shows an error and stays on login", async ({ page }) => {
     await page.goto("/login");
     await page.getByLabel("Email", { exact: true }).fill(ADMIN.email);

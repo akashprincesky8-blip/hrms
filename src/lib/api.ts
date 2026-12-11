@@ -49,6 +49,7 @@ export function handle<Ctx = unknown>(fn: Handler<Ctx>) {
       if (!originAllowed(req)) return Response.json({ error: "Cross-origin request rejected" }, { status: 403 });
       return await fn(req, ctx);
     } catch (err) {
+      if (err instanceof Error && err.message.includes("HRMS_PAYROLL_PERIOD_LOCKED")) return Response.json({ error: "This payroll period is processing or completed" }, { status: 409 });
       if (err instanceof ApiError) return Response.json({ error: err.message }, { status: err.status });
       const prismaCode = typeof err === "object" && err !== null && "code" in err ? String((err as { code: unknown }).code) : undefined;
       if (prismaCode === "P2002") return Response.json({ error: "That value already exists" }, { status: 409 });

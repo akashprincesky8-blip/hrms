@@ -89,7 +89,7 @@ docker compose run --rm migrate npx prisma db seed
 ```bash
 npm ci
 cp .env.example .env        # set DATABASE_URL + a unique SESSION_SECRET
-npm run db:deploy           # apply committed migrations
+npm run db:deploy           # apply committed migrations (required for payroll guards)
 npm run db:seed             # optional demo data; never seed production
 npm run dev
 ```

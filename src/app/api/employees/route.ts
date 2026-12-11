@@ -94,7 +94,7 @@ export const POST = handle(async (req: Request) => {
     const user = passwordHash ? await tx.user.create({
       data: { email, passwordHash, role: "EMPLOYEE", companyId: session.companyId, mustChangePassword: true },
     }) : null;
-    return tx.employee.create({
+    const employee = await tx.employee.create({
       data: {
         companyId: session.companyId, employeeCode: input.employeeCode, firstName: input.firstName, lastName: input.lastName,
         email, phone: input.phone, gender: input.gender, dateOfBirth: input.dateOfBirth ? parseDateOnly(input.dateOfBirth) : null,
@@ -105,7 +105,8 @@ export const POST = handle(async (req: Request) => {
         uanNumber: input.uanNumber, pfNumber: input.pfNumber, esiNumber: input.esiNumber, userId: user?.id,
       },
     });
+    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "EMPLOYEE_CREATED", entity: "Employee", entityId: employee.id }, tx);
+    return employee;
   });
-  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "EMPLOYEE_CREATED", entity: "Employee", entityId: employee.id });
   return Response.json({ employee, temporaryPassword }, { status: 201 });
 });

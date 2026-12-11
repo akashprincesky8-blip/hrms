@@ -1,10 +1,9 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { handle, requireAuth, jsonError } from "@/lib/api";
+import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
 import { checkPunchGeoFence, getCompanySettings, isDateInLockedPayroll, isHoliday, PAYROLL_LOCKED_MESSAGE, resolveShift } from "@/lib/attendance";
 import { parseHHMM, computeLateArrival, graceMinutesForShift, shiftWindow } from "@/lib/rules";
 import { dateOnlyInTimeZone, monthStart } from "@/lib/utils";
-import { notifyApprovers, writeAudit } from "@/lib/audit";
 
 const bodySchema = z.object({
   lat: z.number().min(-90).max(90).optional(),
@@ -60,34 +59,25 @@ export const POST = handle(async (req: Request) => {
   const notes = [geo.note, late.isEscalation ? `Late-mark escalation: ${lateCount + 1} this month` : null]
     .filter(Boolean).join("; ") || null;
 
-  const record = await db.attendanceRecord.upsert({
-    where: { employeeId_date: { employeeId: session.employeeId, date: dateOnly } },
-    create: {
-      companyId: session.companyId, employeeId: session.employeeId, date: dateOnly,
-      shiftTypeId: shift?.id, checkInAt: now, checkInGeoLat: lat, checkInGeoLng: lng,
-      source: "PWA", status: holiday ? "HOLIDAY" : late.isLate ? "LATE" : "PRESENT",
-      lateMinutes: late.lateMinutes, notes,
-    },
-    update: {
-      checkInAt: now, checkInGeoLat: lat, checkInGeoLng: lng,
-      status: holiday ? "HOLIDAY" : late.isLate ? "LATE" : "PRESENT",
-      lateMinutes: late.lateMinutes, notes,
-    },
-    include: { shiftType: true },
-  });
-
-  await writeAudit({
-    companyId: session.companyId, userId: session.sub, action: "ATTENDANCE_CHECK_IN",
-    entity: "AttendanceRecord", entityId: record.id, meta: { date: dateOnly.toISOString().slice(0, 10), lateMinutes: late.lateMinutes },
-  });
-
-  if (late.isEscalation) {
-    await notifyApprovers(session.companyId, {
-      title: "Late-arrival escalation",
-      body: `${session.name} has ${lateCount + 1} late marks this month.`,
-      link: "/reports",
-      type: "ATTENDANCE",
+  const record = await db.$transaction(async (tx) => {
+    await tx.attendanceRecord.createMany({
+      data: [{ companyId: session.companyId, employeeId: session.employeeId!, date: dateOnly, shiftTypeId: shift?.id }],
+      skipDuplicates: true,
     });
-  }
+    const claimed = await tx.attendanceRecord.updateMany({
+      where: { employeeId: session.employeeId!, date: dateOnly, checkInAt: null, status: { not: "ON_LEAVE" } },
+      data: { checkInAt: now, checkInGeoLat: lat, checkInGeoLng: lng, shiftTypeId: shift?.id,
+        source: "PWA", status: holiday ? "HOLIDAY" : late.isLate ? "LATE" : "PRESENT", lateMinutes: late.lateMinutes, notes },
+    });
+    if (claimed.count !== 1) throw new ApiError(409, "Already checked in or approved leave exists for today");
+    const record = await tx.attendanceRecord.findUniqueOrThrow({ where: { employeeId_date: { employeeId: session.employeeId!, date: dateOnly } }, include: { shiftType: true } });
+    await tx.auditLog.create({ data: { companyId: session.companyId, userId: session.sub, action: "ATTENDANCE_CHECK_IN", entity: "AttendanceRecord", entityId: record.id, metaJson: { date: dateOnly.toISOString().slice(0, 10), lateMinutes: late.lateMinutes } } });
+    if (late.isEscalation) {
+      const users = await tx.user.findMany({ where: { companyId: session.companyId, isActive: true, role: { in: ["ADMIN", "HR", "MANAGER"] } }, select: { id: true } });
+      if (users.length) await tx.notification.createMany({ data: users.map((user) => ({ userId: user.id, title: "Late-arrival escalation", body: `${session.name} has ${lateCount + 1} late marks this month.`, link: "/reports", type: "ATTENDANCE" })) });
+    }
+    return record;
+  });
+
   return Response.json({ record, late });
 });

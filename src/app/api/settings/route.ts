@@ -107,14 +107,15 @@ export const PATCH = handle(async (req: Request) => {
   if (!parsed.success) return jsonError("Invalid settings");
 
   const d = parsed.data;
+  await db.$transaction(async (tx) => {
   if (d.name || d.timezone) {
-    await db.company.update({
+    await tx.company.update({
       where: { id: session.companyId },
       data: { ...(d.name ? { name: d.name } : {}), ...(d.timezone ? { timezone: d.timezone } : {}) },
     });
   }
 
-  await db.companySettings.upsert({
+  await tx.companySettings.upsert({
     where: { companyId: session.companyId },
     create: {
       companyId: session.companyId,
@@ -135,7 +136,8 @@ export const PATCH = handle(async (req: Request) => {
     },
   });
 
-  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "SETTINGS_UPDATED", entity: "CompanySettings", meta: { fields: Object.keys(d) } });
+  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "SETTINGS_UPDATED", entity: "CompanySettings", meta: { fields: Object.keys(d) } }, tx);
+  });
   const settings = await getCompanySettings(session.companyId);
   return Response.json({ settings });
 });

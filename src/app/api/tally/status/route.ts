@@ -13,11 +13,12 @@ export const GET = handle(async () => {
   const billing = await getBillingConfig(session.companyId);
   const endpoint = billing.tallyEndpoint || DEFAULT_TALLY_ENDPOINT;
 
-  const [reachability, clientCount, invoiceCount, unsyncedCount, logs] = await Promise.all([
+  const [reachability, clientCount, invoiceCount, unsyncedCount, claims, logs] = await Promise.all([
     checkTallyPort(endpoint),
     db.client.count({ where: { companyId: session.companyId, isActive: true } }),
     db.invoice.count({ where: { companyId: session.companyId, status: { in: ["ISSUED", "PARTIALLY_PAID", "PAID"] } } }),
-    db.invoice.count({ where: { companyId: session.companyId, status: { in: ["ISSUED", "PARTIALLY_PAID", "PAID"] }, tallySyncedAt: null } }),
+    db.invoice.count({ where: { companyId: session.companyId, status: { in: ["ISSUED", "PARTIALLY_PAID", "PAID"] }, tallySyncedAt: null, tallySyncClaimId: null } }),
+    db.invoice.findMany({ where: { companyId: session.companyId, tallySyncClaimId: { not: null } }, select: { id: true, number: true, tallySyncClaimId: true, tallySyncClaimedAt: true }, orderBy: { tallySyncClaimedAt: "asc" }, take: 500 }),
     db.tallySyncLog.findMany({ where: { companyId: session.companyId }, orderBy: { createdAt: "desc" }, take: 5 }),
   ]);
 
@@ -50,6 +51,7 @@ export const GET = handle(async () => {
       roundOffLedger: billing.roundOffLedger,
     },
     counts: { clients: clientCount, syncableInvoices: invoiceCount, pendingSync: unsyncedCount },
+    pendingReconciliation: claims,
     recentLogs: logs.map((l) => ({
       id: l.id,
       kind: l.kind,

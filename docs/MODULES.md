@@ -120,3 +120,16 @@ Legend: ✅ implemented in the MVP · 🔜 schema-ready, UI/flow on the roadmap
 - ✅ Late-escalation notifications and audit writes for payroll, approvals, settings, users, employees and invoices
 - 🔜 Document vault and broader event coverage
 - 🔜 In-app notification bell, WhatsApp/e-mail dispatch, push notifications via service worker, multi-company UI switcher, Hindi localization, dark mode
+
+### Payroll input history limitation
+
+Each payroll run reads inputs from one consistent database snapshot and stores
+its settings in the run totals. Salary structures, salaries, shifts and company
+policies are not yet fully effective-dated: a run for a past month uses the
+values configured when that run starts, not necessarily those in force during
+that month. Payroll refuses a run if an employee’s configured salary effective
+date is later than their first day in that payroll period; historical salaries
+and mid-month changes must be resolved before retrying. Confirm all other inputs
+before running payroll. Historical runs should not be
+used where this limitation would misstate pay; retain external source records
+until effective-dated history is implemented.

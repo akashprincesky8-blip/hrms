@@ -14,13 +14,15 @@
     "test": "vitest run",
     "test:e2e": "playwright test",
     "test:e2e:ui": "playwright test --ui",
-    "db:push": "prisma db push",
+    "db:push": "node -e \"console.error('db:push is disabled: use npm run db:deploy to install required SQL triggers'); process.exit(1)\"",
     "db:migrate": "prisma migrate dev",
     "db:seed": "tsx prisma/seed.ts",
     "demo": "node scripts/demo.mjs",
     "lint": "eslint . --max-warnings=0",
     "db:deploy": "prisma migrate deploy",
-    "test:coverage": "vitest run --coverage"
+    "test:coverage": "vitest run --coverage",
+    "pretest": "node scripts/generate-test-client.mjs",
+    "pretest:coverage": "node scripts/generate-test-client.mjs"
   },
   "dependencies": {
     "@prisma/client": "^6.2.0",
@@ -36,6 +38,7 @@
   },
   "devDependencies": {
     "@playwright/test": "^1.65.2",
+    "@prisma/adapter-pg": "^6.19.3",
     "@types/bcryptjs": "^2.4.6",
     "@types/node": "^26.6.11",
     "@types/pdfkit": "^0.17.7",

@@ -33,15 +33,21 @@ export const POST = handle(async (req: Request) => {
 
   const d = parsed.data;
   if (d.kind === "DEPARTMENT") {
-    const dept = await db.department.create({
+    const dept = await db.$transaction(async (tx) => {
+    const dept = await tx.department.create({
       data: { companyId: session.companyId, name: d.name, code: d.code.toUpperCase() },
     });
-    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "DEPARTMENT_CREATED", entity: "Department", entityId: dept.id });
+    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "DEPARTMENT_CREATED", entity: "Department", entityId: dept.id }, tx);
+    return dept;
+  });
     return Response.json({ department: dept }, { status: 201 });
   }
-  const desig = await db.designation.create({
+  const desig = await db.$transaction(async (tx) => {
+    const desig = await tx.designation.create({
     data: { companyId: session.companyId, title: d.name, level: d.level ?? 1 },
   });
-  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "DESIGNATION_CREATED", entity: "Designation", entityId: desig.id });
+  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "DESIGNATION_CREATED", entity: "Designation", entityId: desig.id }, tx);
+    return desig;
+  });
   return Response.json({ designation: desig }, { status: 201 });
 });
