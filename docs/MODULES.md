@@ -25,7 +25,8 @@ Legend: ✅ implemented in the MVP · 🔜 schema-ready, UI/flow on the roadmap
 - Shift resolution: roster → employee default → company first shift
 - **Late arrival detection** against shift start + grace period; monthly late-mark counting and HR escalation flags
 - Early-leave minutes, worked-minutes, half-day status when work < half the shift
-- **Regularization**: employee submits date + times + reason → approver approves → the exact punch-pair is recomputed through the same engines (late/OT/status), attendance marked regularized
+- **Regularization**: employee submits date + times + reason; employees can see request status and ADMIN/HR/MANAGER can approve or reject pending requests on Attendance. Approval recomputes late/OT/status and marks attendance regularized. Approved leave (including half-day) and paid overtime must be resolved before approval; payroll-locked periods cannot be changed.
+- The punch card shows the signed-in employee’s own company-local day, independent of the selected records month, and offers checkout for an eligible open overnight punch.
 - Manual sources supported in the data model (BIOMETRIC / MANUAL) for device integrations
 - 🔜 Biometric device sync (ZKTeco etc.), offline punch queue in the PWA, selfie punch, shift-based weekly-off calendars
 

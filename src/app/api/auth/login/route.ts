@@ -50,14 +50,14 @@ export const POST = handle(async (req: Request) => {
 
   const user = await db.user.findUnique({
     where: { email },
-    include: { employee: true },
+    include: { employee: true, company: { select: { isSuspended: true } } },
   });
 
   const passwordOk = await bcrypt.compare(
     body.data.password,
-    user?.isActive ? user.passwordHash : DUMMY_PASSWORD_HASH,
+    user?.isActive && !user.company?.isSuspended ? user.passwordHash : DUMMY_PASSWORD_HASH,
   );
-  if (!user?.isActive || !passwordOk) {
+  if (!user?.isActive || user.company?.isSuspended || !passwordOk) {
     return jsonError("Invalid email or password", 401);
   }
 

@@ -48,9 +48,9 @@ export async function getFreshSession(): Promise<SessionPayload | null> {
   if (!claims) return null;
   const user = await db.user.findUnique({
     where: { id: claims.sub },
-    include: { employee: true },
+    include: { employee: true, company: { select: { isSuspended: true } } },
   });
-  if (!user?.isActive) return null;
+  if (!user?.isActive || user.company?.isSuspended) return null;
   // Tokens issued before a password change/reset (or deactivation) carry an
   // older tokenVersion and stop verifying here. Tokens minted before this
   // column existed have no version claim and count as version 0.

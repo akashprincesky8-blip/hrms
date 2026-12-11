@@ -92,22 +92,38 @@ export const PATCH = handle(async (req: Request) => {
     await writeAudit({ companyId: session.companyId, userId: session.sub, action: `REGULARIZATION_${status}`, entity: "RegularizationRequest", entityId: id }, tx);
     if (!computed) return { record: null };
 
-    const record = await tx.attendanceRecord.upsert({
-      where: { employeeId_date: { employeeId: request.employeeId, date: request.date } },
-      create: {
-        companyId: session.companyId, employeeId: request.employeeId, date: request.date,
-        shiftTypeId: shift?.id, checkInAt: request.checkInAt, checkOutAt: request.checkOutAt,
-        source: "MANUAL", status: computed.status, lateMinutes: computed.lateMinutes,
-        earlyLeaveMinutes: computed.earlyLeaveMinutes, workedMinutes: computed.workedMinutes,
-        otMinutes: computed.otMinutes, isRegularized: true, notes: `Regularized: ${request.reason}`,
-      },
-      update: {
+    // Reject overlaps with full- or half-day approved leave. The request
+    // update above takes the period guard lock before this check.
+    const approvedLeave = await tx.leaveRequest.findFirst({
+      where: { employeeId: request.employeeId, employee: { companyId: session.companyId }, status: "APPROVED", startDate: { lte: request.date }, endDate: { gte: request.date } },
+      select: { id: true },
+    });
+    if (approvedLeave) throw new ApiError(409, "Approved leave exists for this date; cancel it before regularizing attendance");
+
+    // Claim the attendance row without overwriting approved leave. This is
+    // checked atomically against the current attendance row.
+    await tx.attendanceRecord.createMany({
+      data: [{ companyId: session.companyId, employeeId: request.employeeId, date: request.date }],
+      skipDuplicates: true,
+    });
+    const attendance = await tx.attendanceRecord.updateMany({
+      where: { companyId: session.companyId, employeeId: request.employeeId, date: request.date, status: { not: "ON_LEAVE" } },
+      data: {
         shiftTypeId: shift?.id, checkInAt: request.checkInAt, checkOutAt: request.checkOutAt,
         source: "MANUAL", status: computed.status, lateMinutes: computed.lateMinutes,
         earlyLeaveMinutes: computed.earlyLeaveMinutes, workedMinutes: computed.workedMinutes,
         otMinutes: computed.otMinutes, isRegularized: true, notes: `Regularized: ${request.reason}`,
       },
     });
+    if (attendance.count !== 1) throw new ApiError(409, "Approved leave exists for this date; cancel it before regularizing attendance");
+    const record = await tx.attendanceRecord.findUniqueOrThrow({
+      where: { employeeId_date: { employeeId: request.employeeId, date: request.date } },
+    });
+    const paidOvertime = await tx.overtimeLog.findFirst({
+      where: { companyId: session.companyId, employeeId: request.employeeId, date: request.date, status: "PAID" },
+      select: { id: true },
+    });
+    if (paidOvertime) throw new ApiError(409, "Paid overtime cannot be changed by regularization");
     if (computed.otMinutes > 0) {
       const approved = !settings.otRules.requirePreApproval;
       await tx.overtimeLog.upsert({

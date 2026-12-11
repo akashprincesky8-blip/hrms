@@ -1,6 +1,6 @@
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
-import { currentMonth, monthEnd, monthStart } from "@/lib/utils";
+import { addCalendarDays, currentMonth, dateOnlyInTimeZone, monthEnd, monthStart } from "@/lib/utils";
 import { validMonth } from "@/lib/validation";
 import { getCompanySettings } from "@/lib/attendance";
 
@@ -26,5 +26,22 @@ export const GET = handle(async (req: Request) => {
     },
     orderBy: [{ date: "desc" }, { employeeId: "asc" }], take: 500,
   });
-  return Response.json({ records, month, isApprover });
+  // The month list may contain other employees or a different month. The
+  // punch card must always reflect the signed-in employee's company-local day.
+  const today = dateOnlyInTimeZone(new Date(), settings.timezone);
+  const todayRecord = session.employeeId ? await db.attendanceRecord.findFirst({
+    where: { companyId: session.companyId, employeeId: session.employeeId, date: today },
+    include: { shiftType: true },
+  }) : null;
+  const now = new Date();
+  const openRecord = session.employeeId ? await db.attendanceRecord.findFirst({
+    where: {
+      companyId: session.companyId, employeeId: session.employeeId,
+      date: { in: [today, addCalendarDays(today, -1)] },
+      checkInAt: { not: null, gte: new Date(now.getTime() - 36 * 60 * 60 * 1000) }, checkOutAt: null,
+    },
+    orderBy: { date: "desc" },
+    include: { shiftType: true },
+  }) : null;
+  return Response.json({ records, month, isApprover, todayRecord, openRecord, today: today.toISOString().slice(0, 10) });
 });

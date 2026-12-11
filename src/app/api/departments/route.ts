@@ -20,10 +20,13 @@ export const GET = handle(async () => {
 });
 
 const createSchema = z.object({
-  name: z.string().min(1),
-  code: z.string().min(1),
+  name: z.string().trim().min(1),
+  code: z.string().trim().min(1).optional(),
   kind: z.enum(["DEPARTMENT", "DESIGNATION"]).default("DEPARTMENT"),
-  level: z.number().int().optional(),
+  level: z.number().int().min(1).optional(),
+}).refine((value) => value.kind !== "DEPARTMENT" || !!value.code, {
+  message: "Department code is required",
+  path: ["code"],
 });
 
 export const POST = handle(async (req: Request) => {
@@ -35,7 +38,7 @@ export const POST = handle(async (req: Request) => {
   if (d.kind === "DEPARTMENT") {
     const dept = await db.$transaction(async (tx) => {
     const dept = await tx.department.create({
-      data: { companyId: session.companyId, name: d.name, code: d.code.toUpperCase() },
+      data: { companyId: session.companyId, name: d.name, code: d.code!.toUpperCase() },
     });
     await writeAudit({ companyId: session.companyId, userId: session.sub, action: "DEPARTMENT_CREATED", entity: "Department", entityId: dept.id }, tx);
     return dept;

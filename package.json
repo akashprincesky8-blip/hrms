@@ -22,7 +22,8 @@
     "db:deploy": "prisma migrate deploy",
     "test:coverage": "vitest run --coverage",
     "pretest": "node scripts/generate-test-client.mjs",
-    "pretest:coverage": "node scripts/generate-test-client.mjs"
+    "pretest:coverage": "node scripts/generate-test-client.mjs",
+    "platform:provision": "tsx scripts/provision-platform-admin.ts"
   },
   "dependencies": {
     "@prisma/client": "^6.2.0",

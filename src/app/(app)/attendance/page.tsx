@@ -1,8 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { LogIn, LogOut, FileEdit, MapPin } from "lucide-react";
-import { api, post } from "@/lib/client";
+import { LogIn, LogOut, FileEdit, MapPin, Check, X } from "lucide-react";
+import { api, patch, post } from "@/lib/client";
 import { Card, Badge, Spinner, Modal, Field, EmptyState, statusTone } from "@/components/ui";
 import { fmtTime, fmtDate, fmtMinutes, todayISO, currentMonth } from "@/lib/utils";
 
@@ -22,6 +22,16 @@ interface Record {
   shiftType?: { name: string } | null;
 }
 
+interface Regularization {
+  id: string;
+  date: string;
+  checkInAt: string;
+  checkOutAt: string;
+  reason: string;
+  status: string;
+  employee?: { firstName: string; lastName: string; employeeCode: string };
+}
+
 export default function AttendancePage() {
   const [records, setRecords] = useState<Record[]>([]);
   const [isApprover, setIsApprover] = useState(false);
@@ -31,6 +41,10 @@ export default function AttendancePage() {
   const [punching, setPunching] = useState(false);
   const [regOpen, setRegOpen] = useState(false);
   const [todayRec, setTodayRec] = useState<Record | null>(null);
+  const [openRec, setOpenRec] = useState<Record | null>(null);
+  const [today, setToday] = useState(todayISO());
+  const [requests, setRequests] = useState<Regularization[]>([]);
+  const [reviewing, setReviewing] = useState<string | null>(null);
 
   const [regForm, setRegForm] = useState({ date: todayISO(), checkIn: "09:00", checkOut: "18:00", reason: "" });
   const [regMsg, setRegMsg] = useState<string | null>(null);
@@ -38,11 +52,16 @@ export default function AttendancePage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await api<{ records: Record[]; isApprover: boolean }>(`/api/attendance?month=${month}`);
+      const [data, regularizations] = await Promise.all([
+        api<{ records: Record[]; isApprover: boolean; todayRecord: Record | null; openRecord: Record | null; today: string }>(`/api/attendance?month=${month}`),
+        api<{ requests: Regularization[] }>("/api/attendance/regularize"),
+      ]);
       setRecords(data.records);
       setIsApprover(data.isApprover);
-      const today = data.records.find((r) => r.date?.startsWith(todayISO()));
-      setTodayRec(today ?? null);
+      setTodayRec(data.todayRecord);
+      setOpenRec(data.openRecord);
+      setToday(data.today);
+      setRequests(regularizations.requests);
       setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load");
@@ -90,8 +109,22 @@ export default function AttendancePage() {
     }
   }
 
-  const checkedIn = !!todayRec?.checkInAt;
-  const checkedOut = !!todayRec?.checkOutAt;
+  async function reviewRegularization(id: string, status: "APPROVED" | "REJECTED") {
+    setReviewing(id);
+    setError(null);
+    try {
+      await patch("/api/attendance/regularize", { id, status });
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not review request");
+    } finally {
+      setReviewing(null);
+    }
+  }
+
+  const punchRec = openRec ?? todayRec;
+  const checkedIn = !!punchRec?.checkInAt;
+  const checkedOut = !!punchRec?.checkOutAt;
 
   return (
     <div className="space-y-5">
@@ -109,13 +142,14 @@ export default function AttendancePage() {
       <Card>
         <div className="flex flex-wrap items-center gap-4">
           <div className="flex-1">
-            <p className="text-xs font-medium uppercase tracking-wide text-slate-400">Today · {fmtDate(new Date())}</p>
+            <p className="text-xs font-medium uppercase tracking-wide text-slate-400">Today · {fmtDate(today)}</p>
             <p className="mt-1 text-sm text-slate-600">
               {checkedIn ? (
                 <>
-                  Checked in at <b>{fmtTime(todayRec?.checkInAt)}</b>
-                  {todayRec && todayRec.lateMinutes > 0 && <Badge tone="red">Late {todayRec.lateMinutes}m</Badge>}
-                  {checkedOut && <> · Checked out at <b>{fmtTime(todayRec?.checkOutAt)}</b> · Worked <b>{fmtMinutes(todayRec?.workedMinutes ?? 0)}</b></>}
+                  Checked in at <b>{fmtTime(punchRec?.checkInAt)}</b>
+                  {openRec && !openRec.date.startsWith(today) && <> · Previous day ({fmtDate(openRec.date)})</>}
+                  {punchRec && punchRec.lateMinutes > 0 && <Badge tone="red">Late {punchRec.lateMinutes}m</Badge>}
+                  {checkedOut && <> · Checked out at <b>{fmtTime(punchRec?.checkOutAt)}</b> · Worked <b>{fmtMinutes(punchRec?.workedMinutes ?? 0)}</b></>}
                 </>
               ) : (
                 "Not checked in yet"
@@ -141,6 +175,31 @@ export default function AttendancePage() {
         <p className="mt-3 flex items-center gap-1.5 text-[11px] text-slate-400">
           <MapPin size={12} /> Punches capture your location (within the site geo-fence) for factory-floor accuracy.
         </p>
+      </Card>
+
+      <Card title={isApprover ? "Pending regularization requests" : "Your regularization requests"}>
+        {requests.length === 0 ? (
+          <EmptyState title={isApprover ? "No pending regularization requests" : "No regularization requests"} />
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {requests.map((request) => (
+              <div key={request.id} className="flex flex-wrap items-center gap-3 py-3">
+                <div className="min-w-0 flex-1">
+                  {isApprover && <p className="text-sm font-medium">{request.employee?.firstName} {request.employee?.lastName} <span className="text-xs text-slate-400">{request.employee?.employeeCode}</span></p>}
+                  <p className="text-xs text-slate-600">{fmtDate(request.date)} · {fmtTime(request.checkInAt)} – {fmtTime(request.checkOutAt)}</p>
+                  <p className="mt-1 text-xs text-slate-500">{request.reason}</p>
+                </div>
+                <Badge tone={statusTone(request.status)}>{request.status}</Badge>
+                {isApprover && request.status === "PENDING" && (
+                  <div className="flex gap-2">
+                    <button className="btn-primary !px-3 !py-1.5" disabled={reviewing !== null} onClick={() => reviewRegularization(request.id, "APPROVED")}><Check size={14} /> Approve</button>
+                    <button className="btn-secondary !px-3 !py-1.5" disabled={reviewing !== null} onClick={() => reviewRegularization(request.id, "REJECTED")}><X size={14} /> Reject</button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
       </Card>
 
       {/* Records */}

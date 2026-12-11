@@ -30,6 +30,7 @@ export default function ShiftsPage() {
   const [shiftTypes, setShiftTypes] = useState<ShiftType[]>([]);
   const [assignments, setAssignments] = useState<Assignment[]>([]);
   const [isApprover, setIsApprover] = useState(false);
+  const [canManage, setCanManage] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -47,11 +48,12 @@ export default function ShiftsPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await api<{ shiftTypes: ShiftType[]; assignments: Assignment[]; isApprover: boolean }>("/api/shifts");
+      const data = await api<{ shiftTypes: ShiftType[]; assignments: Assignment[]; isApprover: boolean; canManage: boolean }>("/api/shifts");
       setShiftTypes(data.shiftTypes);
       setAssignments(data.assignments);
       setIsApprover(data.isApprover);
-      if (data.isApprover) {
+      setCanManage(data.canManage);
+      if (data.canManage) {
         const empData = await api<{ employees: typeof employees }>("/api/employees");
         setEmployees(empData.employees);
       }
@@ -97,7 +99,7 @@ export default function ShiftsPage() {
           <h1 className="text-xl font-bold text-slate-800">Shifts & roster</h1>
           <p className="text-sm text-slate-500">General, morning, afternoon and night shifts for every industry</p>
         </div>
-        {isApprover && (
+        {canManage && (
           <div className="flex gap-2">
             <button className="btn-secondary" onClick={() => setAssignOpen(true)}>Assign shift</button>
             <button className="btn-primary" onClick={() => setCreateOpen(true)}><Plus size={15} /> New shift</button>
@@ -122,7 +124,7 @@ export default function ShiftsPage() {
             <div className="mt-2 flex flex-wrap gap-1.5 text-[11px] text-slate-400">
               <span className="rounded bg-slate-100 px-1.5 py-0.5">grace {s.graceMinutes}m</span>
               <span className="rounded bg-slate-100 px-1.5 py-0.5">{s.workingDays}d/week</span>
-              <span className="rounded bg-slate-100 px-1.5 py-0.5">{s._count.assignments} assigned</span>
+              <span className="rounded bg-slate-100 px-1.5 py-0.5">{s._count.assignments} assignments</span>
             </div>
           </Card>
         ))}
@@ -130,8 +132,7 @@ export default function ShiftsPage() {
       </div>
 
       {/* Roster */}
-      {isApprover && (
-        <Card title="Active roster">
+      <Card title={isApprover ? "Current and upcoming roster" : "Your current and upcoming roster"}>
           {assignments.length === 0 ? (
             <EmptyState title="No active assignments" />
           ) : (
@@ -158,8 +159,7 @@ export default function ShiftsPage() {
               </table>
             </div>
           )}
-        </Card>
-      )}
+      </Card>
 
       {/* Create shift modal */}
       <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Create shift type">
