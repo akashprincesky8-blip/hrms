@@ -3,7 +3,6 @@ import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
 import { getCompanySettings, isRangeInLockedPayroll, PAYROLL_LOCKED_MESSAGE } from "@/lib/attendance";
 import { addCalendarDays } from "@/lib/utils";
-import { writeAudit } from "@/lib/audit";
 
 type Ctx = { params: Promise<{ id: string }> };
 const reviewSchema = z.object({ status: z.enum(["APPROVED", "REJECTED", "CANCELLED"]), note: z.string().max(500).optional() });
@@ -20,7 +19,9 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
     include: { leaveType: true },
   });
   if (!request) return jsonError("Leave request not found", 404);
-  if (request.status !== "PENDING") return jsonError("This request was already reviewed", 409);
+  const reversing = request.status === "APPROVED" && status === "CANCELLED";
+  if (request.status !== "PENDING" && !reversing) return jsonError("This request was already reviewed", 409);
+  if (reversing && !["ADMIN", "HR"].includes(session.role)) return jsonError("Only HR or an administrator can reverse approved leave", 403);
   if (await isRangeInLockedPayroll(session.companyId, request.startDate, request.endDate)) {
     return jsonError(PAYROLL_LOCKED_MESSAGE, 409);
   }
@@ -30,7 +31,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   if (!isApprover && (!isOwner || status !== "CANCELLED")) {
     return jsonError("You can only cancel your own pending request", 403);
   }
-  if (isApprover && status === "CANCELLED" && !isOwner) return jsonError("Approvers should reject, not cancel, a request");
+  if (!reversing && isApprover && status === "CANCELLED" && !isOwner) return jsonError("Approvers should reject, not cancel, a request");
 
   const settings = await getCompanySettings(session.companyId);
   const holidays = status === "APPROVED" && !request.isHalfDay
@@ -49,7 +50,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
 
   await db.$transaction(async (tx) => {
     const claimed = await tx.leaveRequest.updateMany({
-      where: { id, status: "PENDING", employee: { companyId: session.companyId } },
+      where: { id, status: reversing ? "APPROVED" : "PENDING", employee: { companyId: session.companyId } },
       data: { status, reviewerId: session.employeeId, reviewedAt: new Date(), reviewNote: note },
     });
     if (claimed.count !== 1) throw new ApiError(409, "This request was already reviewed");
@@ -61,10 +62,24 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
     if (!balance) throw new ApiError(409, "Leave balance is missing; repair it before reviewing this request");
     await tx.leaveBalance.update({
       where: { id: balance.id },
-      data: status === "APPROVED"
+      data: reversing ? { used: { decrement: request.days } } : status === "APPROVED"
         ? { pending: { decrement: request.days }, used: { increment: request.days } }
         : { pending: { decrement: request.days } },
     });
+
+    if (reversing) {
+      // Remove only untouched rows this approval created. Worked or manually
+      // edited attendance must be preserved for HR to reconcile.
+      const approvalNote = request.isHalfDay
+        ? `Approved half-day ${request.leaveType.name}: ${request.reason}`
+        : `Approved ${request.leaveType.name}: ${request.reason}`;
+      await tx.attendanceRecord.deleteMany({ where: {
+        companyId: session.companyId, employeeId: request.employeeId,
+        date: { gte: request.startDate, lte: request.endDate },
+        status: request.isHalfDay ? "HALF_DAY" : "ON_LEAVE", notes: approvalNote,
+        checkInAt: null, checkOutAt: null, workedMinutes: 0, isRegularized: false,
+      } });
+    }
 
     // Never overwrite a worked/punched day. Conflicts remain visible for HR to resolve.
     if (attendanceDays.length) {
@@ -84,11 +99,8 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
         skipDuplicates: true,
       });
     }
-  });
-
-  await writeAudit({
-    companyId: session.companyId, userId: session.sub, action: `LEAVE_${status}`,
-    entity: "LeaveRequest", entityId: id, meta: { employeeId: request.employeeId, days: Number(request.days) },
+    await tx.auditLog.create({ data: { companyId: session.companyId, userId: session.sub, action: `LEAVE_${status}`,
+      entity: "LeaveRequest", entityId: id, metaJson: { employeeId: request.employeeId, days: Number(request.days) } } });
   });
   const updated = await db.leaveRequest.findUnique({ where: { id }, include: { leaveType: true } });
   return Response.json({ request: updated });

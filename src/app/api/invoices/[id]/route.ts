@@ -3,7 +3,6 @@ import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
 import { dateOnlySchema } from "@/lib/validation";
 import { parseDateOnly } from "@/lib/utils";
-import { writeAudit } from "@/lib/audit";
 
 type Ctx = { params: Promise<{ id: string }> };
 async function findCompanyInvoice(companyId: string, id: string) {
@@ -35,6 +34,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   const { id } = await ctx.params;
   const invoice = await findCompanyInvoice(session.companyId, id);
   if (!invoice) return jsonError("Invoice not found", 404);
+  if (invoice.tallySyncClaimId) return jsonError("Reconcile the pending Tally sync before editing this invoice", 409);
   const parsed = patchSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(parsed.error.issues[0]?.message || "Invalid invoice update");
   const input = parsed.data;
@@ -78,17 +78,18 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   // pass the amountPaid/total checks on stale reads.
   const updated = await db.$transaction(async (tx) => {
     const fresh = await tx.invoice.findFirst({ where: { id, companyId: session.companyId } });
-    if (!fresh || fresh.status !== invoice.status || Number(fresh.amountPaid) !== currentPaid) {
+    if (!fresh || fresh.tallySyncClaimId || fresh.status !== invoice.status || Number(fresh.amountPaid) !== currentPaid) {
       throw new Error("INVOICE_CONFLICT");
     }
-    return tx.invoice.update({ where: { id }, data });
+    const updated = await tx.invoice.update({ where: { id }, data });
+    await tx.auditLog.create({ data: { companyId: session.companyId, userId: session.sub, action: "INVOICE_UPDATED", entity: "Invoice", entityId: id, metaJson: { fields: Object.keys(data), status: updated.status } } });
+    return updated;
   }, { isolationLevel: "Serializable" }).catch((error: unknown) => {
     if (error instanceof Error && error.message === "INVOICE_CONFLICT") {
       throw new ApiError(409, "This invoice changed while you were editing; reload and try again");
     }
     throw error;
   });
-  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "INVOICE_UPDATED", entity: "Invoice", entityId: id, meta: { fields: Object.keys(data), status: updated.status } });
   return Response.json({ invoice: updated });
 });
 
@@ -98,7 +99,10 @@ export const DELETE = handle<Ctx>(async (_req, ctx) => {
   const invoice = await findCompanyInvoice(session.companyId, id);
   if (!invoice) return jsonError("Invoice not found", 404);
   if (invoice.status !== "DRAFT") return jsonError("Only draft invoices can be deleted; cancel issued ones instead");
-  await db.invoice.delete({ where: { id } });
-  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "INVOICE_DELETED", entity: "Invoice", entityId: id, meta: { number: invoice.number } });
+  await db.$transaction(async (tx) => {
+    const deleted = await tx.invoice.deleteMany({ where: { id, companyId: session.companyId, status: "DRAFT" } });
+    if (deleted.count !== 1) throw new ApiError(409, "Invoice changed; reload and try again");
+    await tx.auditLog.create({ data: { companyId: session.companyId, userId: session.sub, action: "INVOICE_DELETED", entity: "Invoice", entityId: id, metaJson: { number: invoice.number } } });
+  });
   return Response.json({ ok: true });
 });

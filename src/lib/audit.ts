@@ -8,8 +8,8 @@ export async function writeAudit(input: {
   entity: string;
   entityId?: string;
   meta?: Record<string, unknown>;
-}) {
-  return db.auditLog.create({
+}, client: Pick<Prisma.TransactionClient, "auditLog"> = db) {
+  return client.auditLog.create({
     data: {
       companyId: input.companyId,
       userId: input.userId,
@@ -38,13 +38,13 @@ export async function visibleAnnouncementsWhere(companyId: string, employeeId: s
   };
 }
 
-export async function notifyApprovers(companyId: string, input: { title: string; body?: string; link?: string; type?: string }) {
-  const users = await db.user.findMany({
+export async function notifyApprovers(companyId: string, input: { title: string; body?: string; link?: string; type?: string }, client: Pick<Prisma.TransactionClient, "user" | "notification"> = db) {
+  const users = await client.user.findMany({
     where: { companyId, isActive: true, role: { in: ["ADMIN", "HR", "MANAGER"] } },
     select: { id: true },
   });
   if (!users.length) return;
-  await db.notification.createMany({
+  await client.notification.createMany({
     data: users.map((user) => ({ userId: user.id, ...input })),
   });
 }

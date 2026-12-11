@@ -46,7 +46,8 @@ export const POST = handle(async (req: Request) => {
   });
   if (existing) return jsonError("A holiday already exists on this date");
 
-  const holiday = await db.holiday.create({
+  const holiday = await db.$transaction(async (tx) => {
+    const holiday = await tx.holiday.create({
     data: {
       companyId: session.companyId,
       name: d.name,
@@ -55,7 +56,9 @@ export const POST = handle(async (req: Request) => {
       isPaid: d.isPaid,
     },
   });
-  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "HOLIDAY_CREATED", entity: "Holiday", entityId: holiday.id, meta: { date: d.date } });
+  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "HOLIDAY_CREATED", entity: "Holiday", entityId: holiday.id, meta: { date: d.date } }, tx);
+    return holiday;
+  });
   return Response.json({ holiday }, { status: 201 });
 });
 
@@ -69,7 +72,9 @@ export const DELETE = handle(async (req: Request) => {
     return jsonError("Holiday not found", 404);
   }
 
-  await db.holiday.delete({ where: { id } });
-  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "HOLIDAY_DELETED", entity: "Holiday", entityId: id });
+  await db.$transaction(async (tx) => {
+    await tx.holiday.delete({ where: { id } });
+    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "HOLIDAY_DELETED", entity: "Holiday", entityId: id }, tx);
+  });
   return Response.json({ ok: true });
 });

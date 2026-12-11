@@ -1,5 +1,5 @@
 import { db } from "./db";
-import type { ShiftType } from "@prisma/client";
+import type { Prisma, ShiftType } from "@prisma/client";
 import {
   aggregateLateMonth,
   computeLateArrival,
@@ -32,8 +32,8 @@ function asRules<T>(value: unknown, fallback: T): T {
   return fallback;
 }
 
-export async function getCompanySettings(companyId: string): Promise<ResolvedSettings> {
-  const company = await db.company.findUnique({
+export async function getCompanySettings(companyId: string, client: Pick<Prisma.TransactionClient, "company"> = db): Promise<ResolvedSettings> {
+  const company = await client.company.findUnique({
     where: { id: companyId },
     include: { settings: true },
   });
@@ -221,7 +221,7 @@ export async function monthlyLateSummary(employeeId: string, start: Date, end: D
  */
 export async function isPayrollMonthLocked(companyId: string, month: string): Promise<boolean> {
   const run = await db.payrollRun.findFirst({
-    where: { companyId, month, status: { in: ["COMPLETED", "LOCKED"] } },
+    where: { companyId, month, status: { in: ["PROCESSING", "COMPLETED", "LOCKED"] } },
     select: { id: true },
   });
   return !!run;
@@ -236,14 +236,14 @@ export async function isRangeInLockedPayroll(companyId: string, start: Date, end
     where: {
       companyId,
       month: { gte: start.toISOString().slice(0, 7), lte: end.toISOString().slice(0, 7) },
-      status: { in: ["COMPLETED", "LOCKED"] },
+      status: { in: ["PROCESSING", "COMPLETED", "LOCKED"] },
     },
     select: { id: true },
   });
   return !!run;
 }
 
-export const PAYROLL_LOCKED_MESSAGE = "This date falls in a completed payroll month and can no longer be changed";
+export const PAYROLL_LOCKED_MESSAGE = "This date falls in a payroll month that is processing or completed and cannot be changed";
 
 export function distanceMeters(lat1: number, lng1: number, lat2: number, lng2: number): number {
   const R = 6371000;

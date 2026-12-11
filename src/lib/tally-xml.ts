@@ -202,3 +202,17 @@ export function tallyReplyHasErrors(reply: string): boolean {
   if (/<ERRORS(?:\s[^>]*)?>\s*0*[1-9]\d*\s*<\/ERRORS\s*>/i.test(reply)) return true;
   return false;
 }
+
+/** A successful HTTP response is insufficient; require a complete import count. */
+export function tallyReplyConfirmsImport(reply: string, expected: number): boolean {
+  const count = (tag: string): number | null => {
+    const match = reply.match(new RegExp(`<${tag}\\s*>\\s*(\\d+)\\s*</${tag}\\s*>`, "i"));
+    return match ? Number(match[1]) : null;
+  };
+  const created = count("CREATED");
+  const altered = count("ALTERED");
+  const errors = count("ERRORS");
+  const ignored = count("IGNORED");
+  return created !== null && altered !== null && errors === 0 && (ignored === null || ignored === 0)
+    && created + altered === expected && !tallyReplyHasErrors(reply);
+}

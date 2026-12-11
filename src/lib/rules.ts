@@ -356,6 +356,20 @@ function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
+/** Whether a calendar date belongs to the payroll working-day denominator. */
+export function isPayrollWorkingDay(date: Date, weekOffDay: number, workingDays: number, paidHoliday: boolean): boolean {
+  return !paidHoliday && !(workingDays < 7 && date.getUTCDay() === weekOffDay);
+}
+
+/** Portion of an approved paid half-day that does not overlap worked time. */
+export function paidHalfDayFraction(status?: string, workedMinutes = 0): number {
+  if (status && ["PRESENT", "LATE", "HOLIDAY"].includes(status)) return 0;
+  // A worked half-day occupies the other half; a leave-only half-day has
+  // no attendance time but is still entitled to half a day of paid leave.
+  if (status === "HALF_DAY" && workedMinutes > 0) return 0.5;
+  return 0.5;
+}
+
 export function computePayroll(input: PayrollInput): PayrollResult {
   const r = input.rules;
   const perDay = input.gross / r.workingDaysPerMonth;

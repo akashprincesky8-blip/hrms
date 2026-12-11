@@ -4,7 +4,6 @@ import { handle, requireAuth, jsonError } from "@/lib/api";
 import { dateOnlySchema } from "@/lib/validation";
 import { dateOnlyInTimeZone, parseDateOnly } from "@/lib/utils";
 import { getCompanySettings } from "@/lib/attendance";
-import { writeAudit } from "@/lib/audit";
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -85,19 +84,20 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
     return jsonError("Referenced department, designation, location, manager, or shift does not belong to this company", 400);
   }
 
-  const employee = await db.employee.update({
+  const employee = await db.$transaction(async (tx) => {
+    const employee = await tx.employee.update({
     where: { id },
     data: {
       ...d,
       dateOfBirth: d.dateOfBirth ? parseDateOnly(d.dateOfBirth) : undefined,
-      dateOfLeaving: d.dateOfLeaving === null ? null : d.dateOfLeaving ? parseDateOnly(d.dateOfLeaving) : (d.status === "EXITED" && existing.status !== "EXITED" ? dateOnlyInTimeZone(new Date(), (await getCompanySettings(session.companyId)).timezone) : undefined),
+      dateOfLeaving: d.dateOfLeaving === null ? null : d.dateOfLeaving ? parseDateOnly(d.dateOfLeaving) : (d.status === "EXITED" && existing.status !== "EXITED" ? dateOnlyInTimeZone(new Date(), (await getCompanySettings(session.companyId)).timezone) : d.status && d.status !== "EXITED" && existing.status === "EXITED" ? null : undefined),
     },
   });
 
   // Keep the login in sync with employment status: exiting deactivates,
   // re-activating restores it (HR can flip status back from the UI).
   if (existing.userId && d.status && d.status !== existing.status) {
-    await db.user.update({
+    await tx.user.update({
       where: { id: existing.userId },
       data: {
         isActive: d.status !== "EXITED",
@@ -107,7 +107,9 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
     });
   }
 
-  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "EMPLOYEE_UPDATED", entity: "Employee", entityId: id, meta: { fields: Object.keys(d) } });
+    await tx.auditLog.create({ data: { companyId: session.companyId, userId: session.sub, action: "EMPLOYEE_UPDATED", entity: "Employee", entityId: id, metaJson: { fields: Object.keys(d) } } });
+    return employee;
+  });
   return Response.json({ employee });
 });
 
@@ -127,16 +129,11 @@ export const DELETE = handle<Ctx>(async (_req, ctx) => {
    * must survive for statutory compliance. Deactivate the login as well.
    */
   const settings = await getCompanySettings(session.companyId);
-  const [updated] = await db.$transaction([
-    db.employee.update({
-      where: { id },
-      data: { status: "EXITED", dateOfLeaving: dateOnlyInTimeZone(new Date(), settings.timezone) },
-    }),
-    ...(employee.userId
-      ? [db.user.update({ where: { id: employee.userId }, data: { isActive: false, tokenVersion: { increment: 1 } } })]
-      : []),
-  ]);
-
-  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "EMPLOYEE_EXITED", entity: "Employee", entityId: id });
+  const updated = await db.$transaction(async (tx) => {
+    const updated = await tx.employee.update({ where: { id }, data: { status: "EXITED", dateOfLeaving: dateOnlyInTimeZone(new Date(), settings.timezone) } });
+    if (employee.userId) await tx.user.update({ where: { id: employee.userId }, data: { isActive: false, tokenVersion: { increment: 1 } } });
+    await tx.auditLog.create({ data: { companyId: session.companyId, userId: session.sub, action: "EMPLOYEE_EXITED", entity: "Employee", entityId: id } });
+    return updated;
+  });
   return Response.json({ employee: updated });
 });

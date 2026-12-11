@@ -26,6 +26,8 @@ export interface RateLimitResult {
   /** Seconds until the caller may retry (only set when blocked). */
   retryAfterSeconds?: number;
   remaining: number;
+  /** Identifies the fixed window used for an atomic reservation. */
+  windowStart?: Date;
 }
 
 /**

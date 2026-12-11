@@ -1,9 +1,8 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { handle, requireAuth, jsonError } from "@/lib/api";
+import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
 import { checkPunchGeoFence, computePunchPair, getCompanySettings, isDateInLockedPayroll, PAYROLL_LOCKED_MESSAGE, resolveShift } from "@/lib/attendance";
 import { addCalendarDays, dateOnlyInTimeZone, monthStart } from "@/lib/utils";
-import { writeAudit } from "@/lib/audit";
 
 const bodySchema = z.object({
   lat: z.number().min(-90).max(90).optional(),
@@ -62,6 +61,11 @@ export const POST = handle(async (req: Request) => {
   const notes = [computed.notes, geo.note].filter(Boolean).join("; ") || null;
 
   const updated = await db.$transaction(async (tx) => {
+    const claim = await tx.attendanceRecord.updateMany({
+      where: { id: record.id, checkOutAt: null, checkInAt: record.checkInAt },
+      data: { checkOutAt: now },
+    });
+    if (claim.count !== 1) throw new ApiError(409, "This check-in has already been closed or changed");
     if (computed.otMinutes > 0 && settings.otRules.autoDetectFromAttendance) {
       const approved = !settings.otRules.requirePreApproval;
       await tx.overtimeLog.upsert({
@@ -90,7 +94,7 @@ export const POST = handle(async (req: Request) => {
         },
       });
     }
-    return tx.attendanceRecord.update({
+    const updated = await tx.attendanceRecord.update({
       where: { id: record.id },
       data: {
         checkOutAt: now, checkOutGeoLat: lat, checkOutGeoLng: lng,
@@ -100,11 +104,8 @@ export const POST = handle(async (req: Request) => {
       },
       include: { shiftType: true },
     });
-  });
-
-  await writeAudit({
-    companyId: session.companyId, userId: session.sub, action: "ATTENDANCE_CHECK_OUT",
-    entity: "AttendanceRecord", entityId: record.id, meta: { workedMinutes: computed.workedMinutes, otMinutes: computed.otMinutes },
+    await tx.auditLog.create({ data: { companyId: session.companyId, userId: session.sub, action: "ATTENDANCE_CHECK_OUT", entity: "AttendanceRecord", entityId: record.id, metaJson: { workedMinutes: computed.workedMinutes, otMinutes: computed.otMinutes } } });
+    return updated;
   });
 
   return Response.json({ record: updated, computed: { ...computed, notes } });

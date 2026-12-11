@@ -83,6 +83,8 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
       },
       include: { employee: { select: { firstName: true, lastName: true } } },
     });
+    await writeAudit({ companyId: session.companyId, userId: session.sub, action: `OVERTIME_${status}`,
+      entity: "OvertimeLog", entityId: id, meta: { actualMinutes: updatedLog.actualMinutes } }, tx);
     return { conflict: false as const, log: updatedLog };
   }, { isolationLevel: "Serializable" }).catch((error: unknown) => {
     if (error instanceof Error && error.message === "OT_MINIMUM") {
@@ -96,9 +98,5 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
 
   if (result.conflict) return jsonError("This overtime entry can no longer be reviewed", 409);
   const updated = result.log;
-  await writeAudit({
-    companyId: session.companyId, userId: session.sub, action: `OVERTIME_${status}`,
-    entity: "OvertimeLog", entityId: id, meta: { actualMinutes: updated.actualMinutes },
-  });
   return Response.json({ log: updated });
 });

@@ -28,6 +28,7 @@ export default function LeavePage() {
   const [requests, setRequests] = useState<Request[]>([]);
   const [pending, setPending] = useState<Request[]>([]);
   const [isApprover, setIsApprover] = useState(false);
+  const [canReverseApproved, setCanReverseApproved] = useState(false);
   const [viewerEmployeeId, setViewerEmployeeId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -38,12 +39,13 @@ export default function LeavePage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await api<{ leaveTypes: LeaveType[]; balances: Balance[]; requests: Request[]; pending: Request[]; isApprover: boolean; viewerEmployeeId: string | null }>("/api/leave");
+      const data = await api<{ leaveTypes: LeaveType[]; balances: Balance[]; requests: Request[]; pending: Request[]; isApprover: boolean; canReverseApproved: boolean; viewerEmployeeId: string | null }>("/api/leave");
       setTypes(data.leaveTypes);
       setBalances(data.balances);
       setRequests(data.requests);
       setPending(data.pending);
       setIsApprover(data.isApprover);
+      setCanReverseApproved(data.canReverseApproved);
       setViewerEmployeeId(data.viewerEmployeeId);
       setError(null);
     } catch (e) {
@@ -174,7 +176,7 @@ export default function LeavePage() {
                     <td className="td"><Badge tone={statusTone(r.status)}>{r.status}</Badge></td>
                     <td className="td max-w-[180px] truncate text-xs text-slate-500">{r.reason}</td>
                     <td className="td">
-                      {r.status === "PENDING" && r.employeeId === viewerEmployeeId && (
+                      {((r.status === "PENDING" && r.employeeId === viewerEmployeeId) || (r.status === "APPROVED" && canReverseApproved)) && (
                         <button className="btn-secondary !px-2.5 !py-1.5" onClick={() => cancel(r.id)}>Cancel</button>
                       )}
                     </td>

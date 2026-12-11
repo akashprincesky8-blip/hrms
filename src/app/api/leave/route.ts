@@ -5,7 +5,6 @@ import { getCompanySettings, isRangeInLockedPayroll, PAYROLL_LOCKED_MESSAGE } fr
 import { dateOnlySchema } from "@/lib/validation";
 import { addCalendarDays, parseDateOnly, todayISO } from "@/lib/utils";
 import { computeOpeningBalance } from "@/lib/leave";
-import { writeAudit } from "@/lib/audit";
 
 export const GET = handle(async () => {
   const session = await requireAuth();
@@ -28,7 +27,7 @@ export const GET = handle(async () => {
     }),
   ]);
 
-  return Response.json({ leaveTypes, balances, requests, pending: isApprover ? requests.filter((r) => r.status === "PENDING") : [], isApprover, viewerEmployeeId: session.employeeId, year });
+  return Response.json({ leaveTypes, balances, requests, pending: isApprover ? requests.filter((r) => r.status === "PENDING") : [], isApprover, canReverseApproved: ["ADMIN", "HR"].includes(session.role), viewerEmployeeId: session.employeeId, year });
 });
 
 const applySchema = z.object({
@@ -49,20 +48,12 @@ export const POST = handle(async (req: Request) => {
   if (input.isHalfDay && start.getTime() !== end.getTime()) return jsonError("Half-day leave must use the same start and end date");
   if (await isRangeInLockedPayroll(session.companyId, start, end)) return jsonError(PAYROLL_LOCKED_MESSAGE, 409);
 
-  const [leaveType, settings, holidays, overlap] = await Promise.all([
+  const [leaveType, settings, holidays] = await Promise.all([
     db.leaveType.findFirst({ where: { id: input.leaveTypeId, companyId: session.companyId } }),
     getCompanySettings(session.companyId),
     db.holiday.findMany({ where: { companyId: session.companyId, date: { gte: start, lte: end } }, select: { date: true } }),
-    db.leaveRequest.findFirst({
-      where: {
-        employeeId: session.employeeId, status: { in: ["PENDING", "APPROVED"] },
-        startDate: { lte: end }, endDate: { gte: start },
-      },
-      select: { id: true },
-    }),
   ]);
   if (!leaveType) return jsonError("Leave type not found", 404);
-  if (overlap) return jsonError("This request overlaps an existing pending or approved leave", 409);
 
   const holidaySet = new Set(holidays.map((h) => h.date.toISOString().slice(0, 10)));
   let workingDays = 0;
@@ -74,6 +65,11 @@ export const POST = handle(async (req: Request) => {
   const year = start.getUTCFullYear();
 
   const request = await db.$transaction(async (tx) => {
+    const overlap = await tx.leaveRequest.findFirst({
+      where: { employeeId: session.employeeId!, status: { in: ["PENDING", "APPROVED"] }, startDate: { lte: end }, endDate: { gte: start } },
+      select: { id: true },
+    });
+    if (overlap) throw new ApiError(409, "This request overlaps an existing pending or approved leave");
     let balance = await tx.leaveBalance.findUnique({
       where: { employeeId_leaveTypeId_year: { employeeId: session.employeeId!, leaveTypeId: leaveType.id, year } },
     });
@@ -121,6 +117,7 @@ export const POST = handle(async (req: Request) => {
       include: { leaveType: true },
     });
     await tx.leaveBalance.update({ where: { id: balance.id }, data: { pending: { increment: days } } });
+    await tx.auditLog.create({ data: { companyId: session.companyId, userId: session.sub, action: "LEAVE_REQUESTED", entity: "LeaveRequest", entityId: created.id, metaJson: { days: Number(created.days), leaveTypeId: leaveType.id } } });
     return created;
   }, { isolationLevel: "Serializable" }).catch((error: unknown) => {
     const message = error instanceof Error ? error.message : "";
@@ -129,11 +126,6 @@ export const POST = handle(async (req: Request) => {
       throw new ApiError(400, `Insufficient balance: available ${available} days`);
     }
     throw error;
-  });
-
-  await writeAudit({
-    companyId: session.companyId, userId: session.sub, action: "LEAVE_REQUESTED",
-    entity: "LeaveRequest", entityId: request.id, meta: { days: Number(request.days), leaveTypeId: leaveType.id },
   });
 
   return Response.json({ request }, { status: 201 });

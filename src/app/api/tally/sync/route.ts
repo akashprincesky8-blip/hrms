@@ -1,9 +1,10 @@
 import { z } from "zod";
+import { randomUUID } from "node:crypto";
 import { db } from "@/lib/db";
-import { handle, requireAuth, jsonError } from "@/lib/api";
+import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
 import { getBillingConfig } from "@/lib/billing-server";
 import { postTallyXml, MAX_TALLY_XML_BYTES } from "@/lib/tally-client";
-import { envelope, voucherXml, isTallyVersion, type TallyVersion } from "@/lib/tally-xml";
+import { envelope, voucherXml, isTallyVersion, tallyReplyConfirmsImport, type TallyVersion } from "@/lib/tally-xml";
 import { dateOnlySchema } from "@/lib/validation";
 import { parseDateOnly } from "@/lib/utils";
 
@@ -53,7 +54,7 @@ export const POST = handle(async (req: Request) => {
       companyId: session.companyId,
       date: { gte: fromDay, lt: new Date(toDay.getTime() + 86_400_000) },
       status: { in: ["ISSUED", "PARTIALLY_PAID", "PAID"] },
-      tallySyncedAt: null,
+      tallySyncedAt: null, tallySyncClaimId: null,
     },
     include: {
       client: { select: { code: true, name: true } },
@@ -101,9 +102,22 @@ export const POST = handle(async (req: Request) => {
     return jsonError("Sync payload exceeds the 5 MB XML limit; use a smaller date range", 413);
   }
 
+  // Claim every invoice before sending. A crash, timeout, partial import, or
+  // failed local commit leaves the claim in place for manual reconciliation.
+  const claimId = randomUUID();
+  await db.$transaction(async (tx) => {
+    for (const invoice of invoices) {
+      const claim = await tx.invoice.updateMany({
+        where: { id: invoice.id, companyId: session.companyId, tallySyncedAt: null, tallySyncClaimId: null, updatedAt: invoice.updatedAt, status: { in: ["ISSUED", "PARTIALLY_PAID", "PAID"] } },
+        data: { tallySyncClaimId: claimId, tallySyncClaimedAt: new Date() },
+      });
+      if (claim.count !== 1) throw new ApiError(409, "Invoices changed or are already being synced; reload and try again");
+    }
+  });
+
   try {
     const result = await postTallyXml(endpoint, xml);
-    if (!result.ok) {
+    if (!result.ok || !tallyReplyConfirmsImport(result.body, invoices.length)) {
       await db.tallySyncLog.create({
         data: {
           companyId: session.companyId,
@@ -112,17 +126,17 @@ export const POST = handle(async (req: Request) => {
           kind: "SYNC",
           status: "ERROR",
           voucherCount: 0,
-          message: `Tally reported import errors (HTTP ${result.status}). Review the Tally import log before retrying.`,
+          message: `Tally import was incomplete or unconfirmed (HTTP ${result.status}). Review the Tally import log before retrying.`,
           initiatedById: session.sub,
         },
       });
-      return jsonError("Tally reported import errors. Review the Tally import log before retrying.", 502);
+      return jsonError(`Tally import was incomplete or unconfirmed. Reconcile claim ${claimId} against the Tally import log before retrying.`, 502);
     }
 
     const now = new Date();
     await db.$transaction([
       ...invoices.map((inv) =>
-        db.invoice.update({ where: { id: inv.id }, data: { tallySyncedAt: now, tallySyncVersion: version } }),
+        db.invoice.update({ where: { id: inv.id }, data: { tallySyncedAt: now, tallySyncVersion: version, tallySyncClaimId: null, tallySyncClaimedAt: null } }),
       ),
       db.tallySyncLog.create({
         data: {
@@ -161,7 +175,7 @@ export const POST = handle(async (req: Request) => {
         initiatedById: session.sub,
       },
     });
-    return jsonError(message, err instanceof Error && "status" in err ? Number((err as { status?: number }).status) || 502 : 502);
+    return jsonError(`${message}. Reconcile claim ${claimId} against Tally before retrying`, err instanceof Error && "status" in err ? Number((err as { status?: number }).status) || 502 : 502);
   }
 });
 

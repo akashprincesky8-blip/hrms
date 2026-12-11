@@ -53,7 +53,8 @@ export const PATCH = handle(async (req: Request) => {
   const temporaryPassword = input.resetPassword ? `Np!${randomBytes(9).toString("base64url")}` : undefined;
   const passwordHash = temporaryPassword ? await bcrypt.hash(temporaryPassword, 12) : undefined;
   const revokeSessions = !!passwordHash || input.isActive === false;
-  const user = await db.user.update({
+  const user = await db.$transaction(async (tx) => {
+    const user = await tx.user.update({
     where: { id: target.id },
     data: {
       ...(input.role ? { role: input.role } : {}),
@@ -67,6 +68,8 @@ export const PATCH = handle(async (req: Request) => {
   await writeAudit({
     companyId: session.companyId, userId: session.sub, action: "USER_UPDATED", entity: "User", entityId: user.id,
     meta: { role: input.role, isActive: input.isActive, passwordReset: !!passwordHash },
+  }, tx);
+    return user;
   });
   return Response.json({ user, temporaryPassword });
 });

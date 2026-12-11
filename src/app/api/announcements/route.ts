@@ -36,7 +36,8 @@ export const POST = handle(async (req: Request) => {
     if (!department) return jsonError("Department not found", 404);
   }
 
-  const announcement = await db.announcement.create({
+  const announcement = await db.$transaction(async (tx) => {
+    const announcement = await tx.announcement.create({
     data: {
       companyId: session.companyId,
       title: d.title,
@@ -49,8 +50,10 @@ export const POST = handle(async (req: Request) => {
   await writeAudit({
     companyId: session.companyId, userId: session.sub, action: "ANNOUNCEMENT_CREATED",
     entity: "Announcement", entityId: announcement.id, meta: { audience: d.audience },
-  });
+  }, tx);
 
+    return announcement;
+  });
   return Response.json({ announcement }, { status: 201 });
 });
 
@@ -64,7 +67,9 @@ export const DELETE = handle(async (req: Request) => {
     return jsonError("Announcement not found", 404);
   }
 
-  await db.announcement.delete({ where: { id } });
-  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "ANNOUNCEMENT_DELETED", entity: "Announcement", entityId: id });
+  await db.$transaction(async (tx) => {
+    await tx.announcement.delete({ where: { id } });
+    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "ANNOUNCEMENT_DELETED", entity: "Announcement", entityId: id }, tx);
+  });
   return Response.json({ ok: true });
 });

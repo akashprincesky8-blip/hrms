@@ -1,6 +1,8 @@
 import { defineConfig } from "vitest/config";
+import { resolve } from "node:path";
 
 export default defineConfig({
+  resolve: { alias: { "@": resolve(__dirname, "src") } },
   test: {
     // Unit tests only — E2E specs live under tests/e2e and run via Playwright.
     include: ["tests/**/*.test.ts"],
