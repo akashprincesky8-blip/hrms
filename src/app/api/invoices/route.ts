@@ -1,13 +1,15 @@
 import { z } from "zod";
+import type { InvoiceStatus } from "@prisma/client";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { computeTotals, nextInvoiceNumber, isValidGstin, stateCodeFromGstin } from "@/lib/billing";
 import { getBillingConfig } from "@/lib/billing-server";
-import { dateOnlySchema } from "@/lib/validation";
+import { dateOnlySchema, paginationMeta, parsePagination } from "@/lib/validation";
 import { parseDateOnly } from "@/lib/utils";
 import { writeAudit } from "@/lib/audit";
 
 const MAX_LINES = 100;
+const INVOICE_STATUSES = ["DRAFT", "ISSUED", "PARTIALLY_PAID", "PAID", "CANCELLED"] as const satisfies readonly InvoiceStatus[];
 
 export const GET = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR", "MANAGER"]);
@@ -20,18 +22,28 @@ export const GET = handle(async (req: Request) => {
   const to = toValue ? parseDateOnly(toValue) : null;
   if (fromValue && !from) return jsonError("from must be a valid YYYY-MM-DD date");
   if (toValue && !to) return jsonError("to must be a valid YYYY-MM-DD date");
+  const page = parsePagination(url, { defaultPageSize: 200, maxPageSize: 500 });
+  if (!page) return jsonError("page and pageSize must be positive integers (pageSize ≤ 500)");
+  // Typed status filter: an unknown value narrows to undefined (list everything)
+  // without casting an arbitrary string into the Prisma enum.
+  const statusFilter = INVOICE_STATUSES.find((candidate) => candidate === status);
 
-  const invoices = await db.invoice.findMany({
-    where: {
-      companyId: session.companyId,
-      ...(status && ["DRAFT", "ISSUED", "PARTIALLY_PAID", "PAID", "CANCELLED"].includes(status) ? { status: status as never } : {}),
-      ...(clientId ? { clientId } : {}),
-      ...(from || to ? { date: { ...(from ? { gte: from } : {}), ...(to ? { lte: to } : {}) } } : {}),
-    },
-    include: { client: { select: { code: true, name: true, gstin: true, state: true } } },
-    orderBy: [{ date: "desc" }, { createdAt: "desc" }], take: 200,
-  });
-  return Response.json({ invoices });
+  const where = {
+    companyId: session.companyId,
+    ...(statusFilter ? { status: statusFilter } : {}),
+    ...(clientId ? { clientId } : {}),
+    ...(from || to ? { date: { ...(from ? { gte: from } : {}), ...(to ? { lte: to } : {}) } } : {}),
+  };
+  const [invoices, total] = await Promise.all([
+    db.invoice.findMany({
+      where,
+      include: { client: { select: { code: true, name: true, gstin: true, state: true } } },
+      orderBy: [{ date: "desc" }, { createdAt: "desc" }],
+      skip: page.skip, take: page.take,
+    }),
+    db.invoice.count({ where }),
+  ]);
+  return Response.json({ invoices, ...paginationMeta(total, page.page, page.pageSize) });
 });
 
 const lineSchema = z.object({

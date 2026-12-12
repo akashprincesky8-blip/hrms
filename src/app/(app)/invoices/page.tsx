@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { FileText, Plus, Users, RefreshCw, Download, CheckCircle2, XCircle, Receipt, AlertTriangle, GraduationCap, Upload } from "lucide-react";
-import { api, post, patch, del } from "@/lib/client";
+import { api, post, patch, del, register } from "@/lib/client";
 import { Card, Badge, Spinner, Modal, Field, EmptyState, StatCard } from "@/components/ui";
 import { fmtMoney, fmtDate, todayISO, fmtInstantDate } from "@/lib/utils";
 import { GST_RATES } from "@/lib/billing";
@@ -115,9 +115,10 @@ export default function InvoicesPage() {
     setLoading(true);
     try {
       // Managers may read invoices and clients but not the Tally status, so
-      // a refused status call must not blank the whole page.
+      // a refused status call must not blank the whole page. `register` walks
+      // every page so invoices beyond the first 200 stay reachable.
       const [inv, cl, tl] = await Promise.all([
-        api<{ invoices: InvoiceRow[] }>("/api/invoices"),
+        register<{ invoices: InvoiceRow[] }, "invoices">("/api/invoices", "invoices"),
         api<{ clients: ClientRow[] }>("/api/clients"),
         api<TallyStatus>("/api/tally/status").catch(() => null),
       ]);

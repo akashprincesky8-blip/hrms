@@ -28,6 +28,7 @@
   },
   "dependencies": {
     "@prisma/client": "^6.2.0",
+    "@simplewebauthn/browser": "^14.2.0",
     "@simplewebauthn/server": "^14.2.0",
     "@vladmandic/face-api": "^1.7.15",
     "bcryptjs": "^2.4.3",

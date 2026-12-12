@@ -19,7 +19,9 @@ export default defineConfig({
       // without being brittle. Vitest 4's AST-aware v8 remapping counts
       // branches differently from Vitest 2 (same code measured 86% branch
       // before, 69% now; statements went 62% -> 71%), hence the new numbers.
-      thresholds: { statements: 65, branches: 64, functions: 65, lines: 68 },
+      // Ratcheted up once the security-route/scoping suites landed
+      // (measured 74/70/70/77 at the time); never lower these.
+      thresholds: { statements: 70, branches: 68, functions: 68, lines: 73 },
     },
   },
 });

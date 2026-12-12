@@ -43,6 +43,35 @@ semver-ish with `0.x` while the product is in MVP.
   (previously a new employee saw "No leave balances" until they applied).
 - Invoice line items have column headings (Description, HSN/SAC, Qty,
   Rate, GST).
+- **Passkey punches work end to end**: `GET /api/webauthn/authenticate`
+  mints the PWA challenge, check-in/check-out verify the assertion, and the
+  office kiosk attaches a `KIOSK_PUNCH` assertion when the policy sets
+  `passkeyRequired`. The shared terminal's code+PIN session is exempt (its
+  PIN already is a second factor), so enabling the policy no longer locks
+  anyone out of punching.
+- **Session secret hardening**: only `next dev` and the unit suite may fall
+  back to the built-in development secret; production *and any other explicit
+  `NODE_ENV`* refuse missing, known-demo, or shorter-than-32-character
+  `SESSION_SECRET` values at startup.
+- **Signed AI chat history**: assistant turns are accepted back only with the
+  HMAC the server issued with the reply, so a client cannot fabricate
+  "assistant" messages to steer the model.
+- **Shared toast notifications** (`toast.error/success/info` +
+  `<ToastHost/>` in the root layout): sign-out failures on the HRMS shell and
+  the platform console now surface instead of silently bouncing.
+- The office-device rate limit uses the shared PostgreSQL limiter like every
+  other production throttle (was per-process in memory).
+- `GET /api/invoices` is paginated (`page`/`pageSize`, `totalPages` in the
+  response) and the invoices page walks every page, so records past the first
+  200 are reachable again.
+- Overtime status filters are typed as `OvertimeStatus` instead of cast with
+  `as never`, so a typo'd status fails the build instead of silently changing
+  payroll/report filtering.
+- New integration tests for the users guards, cron-secret reminders, device
+  keys, audit access, Tally reconciliation, the Postgres rate limiter and the
+  passkey policy; new unit tests for team scoping, report rows, geo-fence
+  maths and AI history signatures. CI's audit gate now fails on **high**
+  advisories (was critical-only).
 - Deep, chapter-wise Hinglish tutorial (15 chapters, one file per chapter
   plus a full video with chapter markers).
 - Hinglish narrated walkthrough video, a platform-admin video and a

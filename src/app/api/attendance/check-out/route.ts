@@ -47,6 +47,7 @@ export const POST = handle(async (req: Request) => {
       role: session.role,
       name: session.name,
       operatorEmployeeId: session.employeeId,
+      loginMethod: session.loginMethod ?? null,
     },
     target.id,
     {

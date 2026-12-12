@@ -7,8 +7,8 @@ import {
   aiComplete,
   assistantSystemPrompt,
   trimHistory,
-  type AiChatMessage,
 } from "@/lib/ai";
+import { signAssistantMessage, verifyAssistantMessage } from "@/lib/ai-history";
 import { dateOnlyInTimeZone, monthStart, todayISO } from "@/lib/utils";
 import { getCompanySettings } from "@/lib/attendance";
 
@@ -23,6 +23,9 @@ const chatSchema = z.object({
       z.object({
         role: z.enum(["user", "assistant"]),
         content: z.string().min(1).max(1200),
+        /** HMAC the server attached to its reply; unsigned assistant turns
+         *  are dropped before the history reaches the model. */
+        sig: z.string().max(200).optional(),
       })
     )
     .min(1)
@@ -60,7 +63,7 @@ async function buildFacts(
     );
 
     const otMonth = await db.overtimeLog.aggregate({
-      where: { companyId, date: { gte: monthStartDate }, status: { in: ["AUTO_DRAFT", "APPROVED", "PAID"] as never } },
+      where: { companyId, date: { gte: monthStartDate }, status: { in: ["AUTO_DRAFT", "APPROVED", "PAID"] } },
       _sum: { actualMinutes: true },
     });
     facts.push(`Overtime logged this month: ${Math.round(((otMonth._sum.actualMinutes ?? 0) / 60) * 10) / 10} hours`);
@@ -69,7 +72,7 @@ async function buildFacts(
     const pendingRegularizations = await db.regularizationRequest.count({
       where: { employee: { companyId }, status: "PENDING" },
     });
-    const pendingOt = await db.overtimeLog.count({ where: { companyId, status: { in: ["PENDING", "AUTO_DRAFT"] as never } } });
+    const pendingOt = await db.overtimeLog.count({ where: { companyId, status: { in: ["PENDING", "AUTO_DRAFT"] } } });
     facts.push(`Pending approvals: ${pendingLeaves} leave, ${pendingRegularizations} regularization, ${pendingOt} overtime requests`);
 
     const departments = await db.department.findMany({
@@ -149,7 +152,13 @@ export const POST = handle(async (req: Request) => {
 
   const parsed = chatSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError("Invalid conversation payload");
-  const history = trimHistory(parsed.data.messages as AiChatMessage[]);
+  // User turns are the caller's own words; assistant turns are only kept when
+  // they carry the signature this server issued with the reply, so a client
+  // cannot fabricate history to steer the model.
+  const trusted = parsed.data.messages.filter(
+    (message) => message.role === "user" || verifyAssistantMessage(message.content, message.sig),
+  );
+  const history = trimHistory(trusted);
   const last = history[history.length - 1];
   if (!last || last.role !== "user") return jsonError("The last message must be from you");
 
@@ -166,8 +175,9 @@ export const POST = handle(async (req: Request) => {
       today: todayISO(new Date(), settings.timezone),
       facts,
     }),
-    messages: history,
+    // Signatures are for the next request's authenticity check, not the model.
+    messages: history.map(({ role, content }) => ({ role, content })),
   });
 
-  return Response.json({ reply });
+  return Response.json({ reply, sig: signAssistantMessage(reply) });
 });

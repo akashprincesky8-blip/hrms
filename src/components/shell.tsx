@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { PwaRegister } from "./pwa-register";
+import { toast } from "./ui";
 import dynamic from "next/dynamic";
 
 // Floating AI widget: load after first paint so it stays off the critical
@@ -79,7 +80,13 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
   }, []);
 
   async function logout() {
-    await fetch("/api/auth/logout", { method: "POST" });
+    // A failed sign-out must be visible: navigating anyway would just bounce
+    // straight back to the dashboard on the still-valid cookie.
+    const response = await fetch("/api/auth/logout", { method: "POST" }).catch(() => null);
+    if (!response?.ok) {
+      toast.error("Sign-out failed. Check your connection and try again.");
+      return;
+    }
     navigator.serviceWorker?.controller?.postMessage({ type: "PURGE_PRIVATE_DATA" });
     if ("caches" in window) await caches.keys().then((keys) => Promise.all(keys.map((key) => caches.delete(key))));
     router.replace("/login");

@@ -64,7 +64,7 @@ export const GET = handle(async () => {
   const absentToday = explicitAbsent + missedShift;
 
   const otMonth = await db.overtimeLog.aggregate({
-    where: { ...ownScope, companyId: session.companyId, date: { gte: month }, status: { in: ["AUTO_DRAFT", "APPROVED", "PAID"] as never } },
+    where: { ...ownScope, companyId: session.companyId, date: { gte: month }, status: { in: ["AUTO_DRAFT", "APPROVED", "PAID"] } },
     _sum: { actualMinutes: true },
   });
 
@@ -91,7 +91,7 @@ export const GET = handle(async () => {
     }) : Promise.resolve(null),
     isApprover ? db.regularizationRequest.count({ where: { employee: { companyId: session.companyId }, status: "PENDING" } }) : Promise.resolve(0),
     isApprover ? db.leaveRequest.count({ where: { employee: { companyId: session.companyId }, status: "PENDING" } }) : Promise.resolve(0),
-    isApprover ? db.overtimeLog.count({ where: { companyId: session.companyId, status: { in: ["PENDING", "AUTO_DRAFT"] as never } } }) : Promise.resolve(0),
+    isApprover ? db.overtimeLog.count({ where: { companyId: session.companyId, status: { in: ["PENDING", "AUTO_DRAFT"] } } }) : Promise.resolve(0),
     db.announcement.findMany({ where: await visibleAnnouncementsWhere(session.companyId, session.employeeId ?? null, session.role), orderBy: { publishedAt: "desc" }, take: 3 }),
     db.holiday.findFirst({ where: { companyId: session.companyId, date: { gte: dateOnly } }, orderBy: { date: "asc" } }),
     db.notification.findMany({ where: { userId: session.sub, isRead: false }, orderBy: { createdAt: "desc" }, take: 5 }),

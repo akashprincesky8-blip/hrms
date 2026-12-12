@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { AuthenticationResponseJSON } from "@simplewebauthn/server";
 import { db } from "@/lib/db";
 import { ApiError, handle, jsonError } from "@/lib/api";
 import { getCompanySettings, distanceMeters } from "@/lib/attendance";
@@ -6,6 +7,7 @@ import { resolveBiometricPolicy } from "@/lib/biometrics";
 import { performCheckIn, performCheckOut } from "@/lib/punch";
 import { dateOnlyInTimeZone, todayISO } from "@/lib/utils";
 import { authenticateDevice, buddySecretValid, signIdentity, verifyIdentity } from "@/lib/kiosk";
+import { ChallengePurpose, completeAuthentication } from "@/lib/webauthn";
 
 /**
  * Office-kiosk punch endpoint.
@@ -54,6 +56,8 @@ const punchSchema = z.object({
   identity: z.string().min(10),
   moment: z.enum(["IN", "OUT"]),
   evidence: z.unknown(),
+  /** Optional passkey assertion minted by `/api/punch/passkey` (purpose KIOSK_PUNCH). */
+  passkey: z.unknown().optional(),
   /** Optional buddy verification: the operator's own face. */
   operator: z.object({ code: z.string().trim().min(1), secret: z.string().min(6).max(200) }).optional(),
   lat: z.number().min(-90).max(90).optional(),
@@ -90,6 +94,23 @@ export const POST = handle(async (req: Request) => {
     select: { id: true, firstName: true, lastName: true, employeeCode: true, userId: true },
   });
   if (!employee) throw new ApiError(404, "Employee is not active");
+
+  // When the company policy demands a passkey, the kiosk fetched options from
+  // /api/punch/passkey (challenge purpose KIOSK_PUNCH) and the phone produced
+  // this assertion; verify it here, before any attendance rule runs.
+  let passkey: { verifiedAt: Date; credentialId: string; userVerified: boolean } | null = null;
+  if (d.passkey !== undefined && d.passkey !== null) {
+    if (!employee.userId) throw new ApiError(400, "This employee has no account for passkey verification");
+    const assertion = z.object({ response: z.unknown() }).safeParse(d.passkey);
+    if (!assertion.success) return jsonError("Invalid fingerprint response");
+    passkey = await completeAuthentication({
+      request: req,
+      userId: employee.userId,
+      companyId: device.companyId,
+      response: assertion.data.response as AuthenticationResponseJSON,
+      purpose: ChallengePurpose.kioskPunch,
+    });
+  }
 
   // Kiosk geofence: the shared device's own coordinates, not the employee phone.
   const coords = { lat: device.latitude ?? undefined, lng: device.longitude ?? undefined, accuracy: d.accuracy };
@@ -135,7 +156,7 @@ export const POST = handle(async (req: Request) => {
     accuracy: d.accuracy,
     deviceCode: device.code,
     evidence: d.evidence,
-    passkey: null,
+    passkey,
   };
   try {
     if (d.moment === "IN") {

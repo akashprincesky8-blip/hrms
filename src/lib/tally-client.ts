@@ -14,6 +14,7 @@ import net from "node:net";
 import dns from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
+import type { LookupFunction } from "node:net";
 import { ApiError } from "./errors";
 import { tallyReplyHasErrors } from "./tally-xml";
 
@@ -93,14 +94,6 @@ export interface ResolvedTallyEndpoint {
   httpsAgent: https.Agent;
 }
 
-interface PinnedLookupOptions {
-  all?: boolean;
-}
-
-type LookupCallback = (err: NodeJS.ErrnoException | null, addr?: string, family?: number) => void;
-
-type LookupAllCallback = (err: NodeJS.ErrnoException | null, addresses?: { address: string; family: number }[]) => void;
-
 /**
  * Resolve the hostname once and pin both validation and connection to the
  * first address that passed the private-LAN check (DNS-rebinding defence).
@@ -128,23 +121,27 @@ export async function resolveAllowedTallyEndpoint(endpoint: string): Promise<Res
 
   const pinned = addresses[0];
   // Never delegate the socket lookup back to the system resolver — always
-  // answer with the validated address, whatever DNS says later.
-  const lookup = (host: string, options: PinnedLookupOptions, cb: LookupCallback | LookupAllCallback): void => {
+  // answer with the validated address, whatever DNS says later. Typed as the
+  // socket lookup signature Node actually calls, so the agents type-check
+  // without casts.
+  const lookup: LookupFunction = (host, options, cb) => {
     if (stripIpBrackets(host).toLowerCase() !== hostname) {
-      (cb as LookupCallback)(new Error("Unexpected hostname while connecting to Tally") as NodeJS.ErrnoException);
+      // The socket type requires an address even on the error path; callers
+      // branch on `err` first, so the placeholder is never used.
+      cb(new Error("Unexpected hostname while connecting to Tally"), "", 0);
       return;
     }
-    if (options && options.all) {
-      (cb as LookupAllCallback)(null, [{ address: pinned.address, family: pinned.family }]);
+    if (options.all) {
+      cb(null, [{ address: pinned.address, family: pinned.family }]);
       return;
     }
-    (cb as LookupCallback)(null, pinned.address, pinned.family);
+    cb(null, pinned.address, pinned.family);
   };
 
   return {
     url: url.toString(),
-    httpAgent: new http.Agent({ lookup: lookup as never, keepAlive: false }),
-    httpsAgent: new https.Agent({ lookup: lookup as never, keepAlive: false }),
+    httpAgent: new http.Agent({ lookup, keepAlive: false }),
+    httpsAgent: new https.Agent({ lookup, keepAlive: false }),
   };
 }
 

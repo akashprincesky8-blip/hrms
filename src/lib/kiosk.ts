@@ -9,7 +9,8 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { db } from "./db";
 import { ApiError } from "./errors";
-import { rateLimit, clientIp } from "./ratelimit";
+import { clientIp } from "./ratelimit";
+import { sharedRateLimit } from "./ratelimit-server";
 import { sessionSecret } from "./session-secret";
 
 const DEVICE_RATE_LIMIT = 240;
@@ -17,7 +18,9 @@ const DEVICE_RATE_LIMIT = 240;
 /** Resolve the calling device from `x-device-key`, with a per-IP budget. */
 export async function authenticateDevice(req: Request) {
   const key = req.headers.get("x-device-key") ?? "";
-  const limit = rateLimit(`kiosk:${clientIp(req)}:${key.slice(0, 12)}`, DEVICE_RATE_LIMIT, 60_000);
+  // Postgres-backed like every other production throttle, so the budget holds
+  // across replicas and restarts instead of being per-process.
+  const limit = await sharedRateLimit(`kiosk:${clientIp(req)}:${key.slice(0, 12)}`, DEVICE_RATE_LIMIT, 60_000);
   if (!limit.allowed) throw new ApiError(429, "Too many requests from this device. Wait a minute.");
   if (!key.startsWith("pdev_")) throw new ApiError(401, "Device key missing");
   const keyHash = createHash("sha256").update(key).digest("hex");

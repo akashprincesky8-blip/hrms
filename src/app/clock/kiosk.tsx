@@ -16,6 +16,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Camera, CameraOff, CheckCircle2, Clock3, Fingerprint, Loader2, LogIn, LogOut, RefreshCw, ShieldCheck, XCircle } from "lucide-react";
+import { startAuthentication } from "@simplewebauthn/browser";
 import { captureFace, loadEnrolled, matchDescriptor, startCamera, stopCamera, type EnrolledFace, type FaceCapture } from "@/lib/face-client";
 import { Badge } from "@/components/ui";
 
@@ -165,6 +166,18 @@ export default function KioskScreen() {
         quality: captured.quality,
       });
       const moment = decideMoment(employee);
+      // Company policy may demand a passkey on every punch: fetch a
+      // KIOSK_PUNCH challenge for this employee and let the authenticator
+      // (this device's fingerprint/face unlock) produce the assertion.
+      let passkey: unknown;
+      if (info.policy.passkeyRequired) {
+        const res = await fetch(`/api/punch/passkey?code=${encodeURIComponent(employee.code)}`, {
+          headers: { "x-device-key": deviceKey },
+        });
+        const data = await res.json().catch(() => ({})) as { error?: string; options?: Parameters<typeof startAuthentication>[0]["optionsJSON"] };
+        if (!res.ok || !data.options) throw new Error(data.error || "Passkey verification is required for this punch");
+        passkey = await startAuthentication({ optionsJSON: data.options });
+      }
       const punch = await callJson("/api/punch", {
         action: "punch",
         identity: identify.identity,
@@ -178,6 +191,7 @@ export default function KioskScreen() {
           templateId: employee.templateId,
           stationId: info.device.code,
         },
+        ...(passkey ? { passkey } : {}),
       });
       setResult(punch as unknown as PunchResponse);
       setPhase("done");

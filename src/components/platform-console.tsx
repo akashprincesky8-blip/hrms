@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Building2, Check, CreditCard, LockKeyhole, Plus, Search, ShieldCheck, Users, X } from "lucide-react";
 import { api, patch, post } from "@/lib/client";
-import { Modal, Field } from "@/components/ui";
+import { Modal, Field, toast } from "@/components/ui";
 
 type Plan = { id: string; name: string; monthlyPrice: string; annualPrice: string; description: string | null; isActive: boolean };
 type Organization = { id: string; name: string; code: string; createdAt: string; isSuspended: boolean; trialEndsAt: string | null; paidUntil: string | null; billingCycle: string; platformPlan: { id: string; name: string } | null; createdByPlatformAdmin: { name: string; email: string } | null; users: { id: string; email: string; isActive: boolean }[]; _count: { employees: number; users: number }; modules: Record<string, boolean> };
@@ -65,7 +65,13 @@ export default function PlatformConsole({ admin }: { admin: { name: string; emai
   return <main className="min-h-screen bg-[#f3f6fa] text-slate-800">
     <header className="border-b border-slate-200 bg-white"><div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-5 py-5 lg:px-8">
       <div className="flex items-center gap-3"><div className="grid h-11 w-11 place-items-center rounded-xl bg-teal-700 text-white"><ShieldCheck size={22} /></div><div><p className="text-[11px] font-bold uppercase tracking-[.16em] text-teal-700">Nypun HRMS</p><h1 className="text-lg font-bold text-slate-900">Platform Admin</h1><p className="text-xs text-slate-500">{admin.name} · {admin.email}</p></div></div>
-      <nav className="flex flex-wrap items-center gap-1 rounded-xl bg-slate-100 p-1" aria-label="Platform sections">{([['organizations','Organizations'],['plans','Plans'],['activity','Activity'],['security','Security']] as const).map(([key,label]) => <button key={key} onClick={() => setTab(key)} className={`rounded-lg px-3 py-2 text-xs font-semibold ${tab === key ? 'bg-white text-teal-700 shadow-sm' : 'text-slate-500 hover:text-slate-900'}`}>{label}</button>)}<button className="px-3 py-2 text-xs font-medium text-slate-500" onClick={async () => { await post('/api/platform/logout', {}); window.location.assign('/platform/login'); }}>Sign out</button></nav>
+      <nav className="flex flex-wrap items-center gap-1 rounded-xl bg-slate-100 p-1" aria-label="Platform sections">{([['organizations','Organizations'],['plans','Plans'],['activity','Activity'],['security','Security']] as const).map(([key,label]) => <button key={key} onClick={() => setTab(key)} className={`rounded-lg px-3 py-2 text-xs font-semibold ${tab === key ? 'bg-white text-teal-700 shadow-sm' : 'text-slate-500 hover:text-slate-900'}`}>{label}</button>)}<button className="px-3 py-2 text-xs font-medium text-slate-500" onClick={async () => {
+  // A failed sign-out must say so: redirecting on a still-valid cookie would
+  // just bounce back to this console.
+  try { await post('/api/platform/logout', {}); }
+  catch { toast.error("Sign-out failed. Check your connection and try again."); return; }
+  window.location.assign('/platform/login');
+}}>Sign out</button></nav>
     </div></header>
     <div className="mx-auto max-w-7xl space-y-5 px-5 py-8 lg:px-8">
       {error && <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">{error}</div>}{notice && <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-800">{notice}</div>}

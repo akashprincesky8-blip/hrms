@@ -118,6 +118,13 @@ export interface PresenceGateInput {
   passkey?: { verifiedAt: Date; credentialId: string; userVerified: boolean } | null;
   deviceCode?: string | null;
   /**
+   * How the caller signed in. The shared terminal's code+PIN session already
+   * presented a second factor and has no per-employee authenticator, so it is
+   * exempt from the company's passkey requirement (password sessions and the
+   * office kiosk are not).
+   */
+  loginMethod?: "password" | "code" | null;
+  /**
    * The office device is configured for face attendance. This is a device
    * setting, not a passkey requirement: the kiosk has no per-employee
    * authenticator, so demanding one would lock everyone out.
@@ -153,7 +160,7 @@ export async function verifyPresence(input: PresenceGateInput): Promise<Presence
   }
 
   const needsFace = input.policy.faceRequired || isBuddy || !!input.deviceRequiresFace;
-  const needsPasskey = input.policy.passkeyRequired;
+  const needsPasskey = input.policy.passkeyRequired && input.loginMethod !== "code";
 
   if (needsFace && evidence?.method !== "FACE") {
     throw new ApiError(400, "Look at the camera to verify your face before punching.");

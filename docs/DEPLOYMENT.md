@@ -48,7 +48,7 @@ Back up the database before baselining. New installations should only run `migra
 | --- | --- | --- |
 | `DATABASE_URL` | yes (non-Compose) | PostgreSQL connection string |
 | `POSTGRES_PASSWORD` | yes (Compose) | Postgres password; Compose refuses to start without it and interpolates it into `DATABASE_URL` |
-| `SESSION_SECRET` | production | JWT key; production refuses missing, known-demo, or shorter-than-32-character values |
+| `SESSION_SECRET` | yes (anything outside `development`/`test`) | JWT key; production and any other explicit `NODE_ENV` refuse missing, known-demo, or shorter-than-32-character values. Only `next dev` and the unit suite may fall back to the built-in dev secret |
 | `TZ` | recommended (`UTC`) | Process timezone. Company calendar math uses `Company.timezone`, not this value |
 | `TRUST_PROXY_HEADERS` | no (`false`) | Set `true` only behind a proxy that strips client-supplied forwarding headers |
 | `ZAI_API_KEY` / SDK config | no | Optional credentials for Nypun AI |
@@ -57,6 +57,9 @@ Back up the database before baselining. New installations should only run `migra
 | `DOCUMENT_KEY_HEX` | for documents/attachments | 64 hex characters (32 bytes) from a cryptographic generator. Encrypts employee documents and internal task attachments; back it up separately from PostgreSQL. Losing it makes those files unrecoverable |
 | `COMPLIANCE_REVIEWERS` | for Indian pay policies | Comma-separated Admin user IDs allowed to approve compensation schedules. Without it no schedule can be approved |
 | `CRON_SECRET` | for task reminders | 32+ random characters sent as `Authorization: Bearer …` to `POST /api/tasks/reminders` by your scheduler |
+| `WEBAUTHN_RP_ID` | no | Registrable domain for passkeys (e.g. `hr.example.com`). Unset = request host, which works for localhost and LAN hostnames |
+| `WEBAUTHN_ORIGIN` | no | Exact WebAuthn origin when TLS terminates on another hostname; defaults to `https://<WEBAUTHN_RP_ID>` when that is set |
+| `ALLOW_DEMO_SEED` | no | `true` lets `prisma/seed.ts` run against `NODE_ENV=production`; for throwaway evaluation databases only |
 
 ## 5. Continuous integration
 

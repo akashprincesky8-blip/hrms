@@ -19,8 +19,8 @@ jobs:
           cache: npm
       - name: Install locked dependencies
         run: npm ci
-      - name: Audit dependencies (critical)
-        run: npm audit --audit-level=critical
+      - name: Audit dependencies (high)
+        run: npm audit --audit-level=high
       - name: Generate and validate Prisma client
         run: npx prisma generate && npx prisma validate
         env:

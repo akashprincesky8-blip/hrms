@@ -1,8 +1,77 @@
 "use client";
 
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
+
+// ---------- Shared toast notifications ----------
+//
+// One lightweight, dependency-free channel for feedback that must be seen even
+// when the inline banner is off-screen (or absent). Call `toast.error(...)` /
+// `toast.success(...)` from anywhere; `<ToastHost />` (mounted in the root
+// layout) renders and expires the queue. Calls made before the host mounts are
+// dropped rather than thrown, so server-adjacent code never crashes.
+
+type ToastKind = "error" | "success" | "info";
+interface ToastItem { id: number; kind: ToastKind; message: string }
+type ToastListener = (item: ToastItem) => void;
+
+const toastListeners = new Set<ToastListener>();
+let toastSeq = 0;
+
+function dispatchToast(kind: ToastKind, message: string) {
+  const item: ToastItem = { id: ++toastSeq, kind, message };
+  toastListeners.forEach((listener) => listener(item));
+}
+
+export const toast = {
+  error: (message: string) => dispatchToast("error", message),
+  success: (message: string) => dispatchToast("success", message),
+  info: (message: string) => dispatchToast("info", message),
+};
+
+const TOAST_MS = 5000;
+
+export function ToastHost() {
+  const [items, setItems] = useState<ToastItem[]>([]);
+  const timers = useRef<number[]>([]);
+
+  useEffect(() => {
+    const listener: ToastListener = (item) => {
+      setItems((prev) => [...prev.slice(-3), item]);
+      const timer = window.setTimeout(() => {
+        setItems((prev) => prev.filter((existing) => existing.id !== item.id));
+      }, TOAST_MS);
+      timers.current.push(timer);
+    };
+    toastListeners.add(listener);
+    const pending = timers.current;
+    return () => {
+      toastListeners.delete(listener);
+      pending.forEach((timer) => window.clearTimeout(timer));
+    };
+  }, []);
+
+  if (items.length === 0) return null;
+  return (
+    <div aria-live="polite" className="pointer-events-none fixed right-4 top-4 z-[100] flex w-[min(92vw,360px)] flex-col gap-2">
+      {items.map((item) => (
+        <div
+          key={item.id}
+          role="status"
+          className={cn(
+            "pointer-events-auto rounded-xl border px-4 py-3 text-sm shadow-lg",
+            item.kind === "error" && "border-red-200 bg-red-50 text-red-700",
+            item.kind === "success" && "border-emerald-200 bg-emerald-50 text-emerald-700",
+            item.kind === "info" && "border-slate-200 bg-white text-slate-700",
+          )}
+        >
+          {item.message}
+        </div>
+      ))}
+    </div>
+  );
+}
 
 export function Card({ children, className, title, subtitle, action }: {
   children?: ReactNode;

@@ -4,13 +4,20 @@ import { addCalendarDays, currentMonth, dateOnlyInTimeZone, monthEnd, monthStart
 import { remainingLate } from "@/lib/payroll-inputs";
 import { parsePagination, paginationMeta, validMonth } from "@/lib/validation";
 import { getCompanySettings } from "@/lib/attendance";
+import { resolveBiometricPolicy } from "@/lib/biometrics";
 
 export const GET = handle(async (req: Request) => {
   // The shared terminal reads only the signed-in employee's own punch card, so
   // a code + PIN session is accepted here and nowhere else in the data APIs.
   const session = await requireAuth(undefined, { allowCodeSession: true });
   const url = new URL(req.url);
-  const settings = await getCompanySettings(session.companyId);
+  const [settings, biometricRow] = await Promise.all([
+    getCompanySettings(session.companyId),
+    db.companySettings.findUnique({ where: { companyId: session.companyId }, select: { biometricJson: true } }),
+  ]);
+  // The punch card tells the client whether a passkey assertion must be
+  // gathered before check-in/check-out when the policy demands one.
+  const passkeyRequired = resolveBiometricPolicy(biometricRow?.biometricJson).passkeyRequired;
   const month = url.searchParams.get("month") || currentMonth(new Date(), settings.timezone);
   if (!validMonth(month)) return jsonError("month must be a valid YYYY-MM value");
   const employeeId = url.searchParams.get("employeeId") || undefined;
@@ -50,5 +57,5 @@ export const GET = handle(async (req: Request) => {
     orderBy: { date: "desc" },
     include: { shiftType: true },
   }) : null;
-  return Response.json({ records: records.map(r => ({ ...r, own: r.employeeId === session.employeeId, remainingLate: remainingLate(r,settings.lateRules.graceMinutes) })), ...paginationMeta(total,page.page,page.pageSize), month, isApprover, todayRecord, openRecord, today: today.toISOString().slice(0, 10), timezone: settings.timezone });
+  return Response.json({ records: records.map(r => ({ ...r, own: r.employeeId === session.employeeId, remainingLate: remainingLate(r,settings.lateRules.graceMinutes) })), ...paginationMeta(total,page.page,page.pageSize), month, isApprover, todayRecord, openRecord, today: today.toISOString().slice(0, 10), timezone: settings.timezone, passkeyRequired });
 });
