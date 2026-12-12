@@ -2,6 +2,8 @@
 
 All endpoints are JSON over HTTP. Authentication uses the `nupurhrms_session` httpOnly cookie set by `POST /api/auth/login`. Errors return `{ "error": "message" }` with status `400` (validation), `401` (no session), `403` (role), `404` (missing), `409` (conflict) or `500`.
 
+Session JWTs are purpose-bound: terminal tokens are rejected by ordinary APIs even if replayed under the normal cookie.
+
 Roles required are shown per endpoint; "any" = any authenticated role.
 
 ## Pay policies, settlements, contractor invoices and tasks
@@ -9,8 +11,8 @@ Roles required are shown per endpoint; "any" = any authenticated role.
 | Method | Endpoint | Roles | Notes |
 | --- | --- | --- | --- |
 | GET/POST | `/api/compensation` | HR, ADMIN | Effective-dated Indian compensation proposals (state, category, notification references, eligibility, PF/ESI/PT rates, employer benefits). Approval needs `COMPLIANCE_REVIEWERS` (comma-separated Admin user IDs) and an independent reviewer. `403` when the caller is not a designated reviewer |
-| GET | `/api/settlements/preview?code=` | ADMIN, HR | Read-only statutory gratuity: calendar service, five-year eligibility (4 y + 240 days counts), 15/26 of verified monthly basic+DA per completed year, ₹20,00,000 ceiling. Returns the human-readable basis; writes nothing |
-| GET/POST | `/api/settlements` | ADMIN (+HR to prepare) | Exit handover and full-and-final settlement. Preparation requires an exited employee, the final month's paid payroll and returned assets. `GET ?id=&type=handover\|settlement` streams the PDF |
+| GET | `/api/settlements/preview?code=` | ADMIN, HR | Read-only statutory gratuity: calendar service, five-year eligibility by default (4 y + 240 days requires reviewed `GRATUITY_ALLOW_240_DAYS=true`), 15/26 of verified monthly basic+DA per payable year (fractions exceeding six months round up), ₹20,00,000 ceiling. DA uses earning code `DA` in the salary structure. Missing verified wages returns `409`. Returns the human-readable basis; writes nothing |
+| GET/POST | `/api/settlements` | ADMIN (+HR to prepare) | Exit handover and full-and-final settlement. Preparation requires an exited employee, the final month's paid payroll and returned assets. Gratuity above the computed entitlement is refused (`409`); discretionary additions use `other`. `GET ?id=&type=handover\|settlement` streams the PDF |
 | GET/POST | `/api/contractors/invoices` | ADMIN, HR | Provider invoices. Approval (independent Admin) reconciles every rostered worker to that month's payslip. `pay` records a completed bank payment with `paidOn`. A gratuity amount above the statutory figure for that employee is refused (`409`) and the statutory figure is stored with the breakdown |
 | GET | `/api/contractors/invoices/pdf?id=` | ADMIN, HR | Provider invoice PDF |
 | GET | `/api/tasks` `/api/tasks/...` | ADMIN, HR | Internal HR tasks, private comments, submit/review, reminders (Admin) and `POST /api/tasks/reminders` for a scheduler using `CRON_SECRET` |

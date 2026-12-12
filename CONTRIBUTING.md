@@ -55,3 +55,9 @@ PostgreSQL instance and a separate Prisma driver-adapter client. `npm test` and
 `npm run test:coverage` generate that test client automatically; they never use
 or reset your configured application database. The Playwright suite uses the
 seeded demo database described above.
+
+For authentication changes, retain tests that exercise real JWT signing, cookie
+selection, `getFreshSession` and `requireAuth` against the isolated PostgreSQL DB
+(`tests/session-boundary.integration.test.ts`). Mocking `getFreshSession` is useful
+for route scoping tests but cannot prove session-purpose isolation or revocation.
+Run `npm run lint` and `npm run test:coverage` as well as typecheck before review.

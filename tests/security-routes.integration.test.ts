@@ -197,6 +197,20 @@ describe("user administration guards", () => {
     await shared.db.user.update({ where: { id: "u2" }, data: { isActive: true, role: "ADMIN" } });
   });
 
+  it("serializes concurrent removals so one active admin survives", async () => {
+    try {
+      shared.sub = "u1";
+      const first = call(patchUser, jsonRequest("http://localhost/api/users", "PATCH", { userId: "u2", isActive: false }));
+      shared.sub = "u2";
+      const second = call(patchUser, jsonRequest("http://localhost/api/users", "PATCH", { userId: "u1", role: "EMPLOYEE" }));
+      const results = await Promise.all([first, second]);
+      expect(results.map(r => r.status).sort()).toEqual([200, 400]);
+      expect(await shared.db.user.count({where:{companyId:"c",role:"ADMIN",isActive:true}})).toBe(1);
+    } finally {
+      await shared.db.user.updateMany({where:{id:{in:["u1","u2"]}},data:{isActive:true,role:"ADMIN"}});
+    }
+  });
+
   it("changes roles and writes an audit trail", async () => {
     const res = await call(patchUser, jsonRequest("http://localhost/api/users", "PATCH", { userId: "u3", role: "MANAGER" }));
     expect(res.status).toBe(200);
