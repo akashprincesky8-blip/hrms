@@ -1,6 +1,6 @@
 import {resolveTerms,employerCosts} from "@/lib/compensation";
 import { compensation, assertStatutoryEnabled, remainingLate } from "@/lib/payroll-inputs";
-import { Prisma } from "@prisma/client";
+import { Prisma, type OvertimeStatus } from "@prisma/client";
 import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
 import { getCompanySettings } from "@/lib/attendance";
@@ -85,7 +85,7 @@ export const POST = handle(async (req: Request) => {
       const dues = await tx.advanceDue.findMany({where:{date:start,runId:null,settlementId:null,advance:{employee:{companyId:session.companyId},paidAt:{not:null}}}});
       const gatePasses = await tx.gatePass.findMany({where:{attendance:{companyId:session.companyId},date:pending.date,status:{in:["PENDING","APPROVED"]}}});
       if(gatePasses.some(p=>!p.returnAt))throw new ApiError(409,"Resolve outstanding gate passes first");
-      const payableStatuses = settings.otRules.requirePreApproval ? ["APPROVED"] : ["AUTO_DRAFT", "APPROVED"];
+      const payableStatuses: OvertimeStatus[] = settings.otRules.requirePreApproval ? ["APPROVED"] : ["AUTO_DRAFT", "APPROVED"];
       const [employees, existingAttendance, overtime, leaves, holidays] = await Promise.all([
       tx.employee.findMany({
         where: {
@@ -108,7 +108,7 @@ export const POST = handle(async (req: Request) => {
       }),
       tx.overtimeLog.findMany({
         where: { companyId: session.companyId, OR: [
-          {date: { gte: start, lte: end }, status: { in: payableStatuses as never }},
+          {date: { gte: start, lte: end }, status: { in: payableStatuses }},
           {date: { gte: weekStart(start), lt: start }, status: { in: ["AUTO_DRAFT", "APPROVED", "PAID"] }},
         ] },
         orderBy: [{ employeeId: "asc" }, { date: "asc" }],

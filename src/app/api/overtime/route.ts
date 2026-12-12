@@ -1,5 +1,6 @@
 import { teamScope } from "@/lib/workforce";
 import { z } from "zod";
+import type { OvertimeStatus } from "@prisma/client";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
 import { getCompanySettings, isDateInLockedPayroll, PAYROLL_LOCKED_MESSAGE } from "@/lib/attendance";
@@ -37,12 +38,12 @@ export const GET = handle(async (req: Request) => {
     ? logs.filter((l) => l.status === "PENDING" || l.status === "AUTO_DRAFT")
     : [];
 
-  const paidableStatuses = settings.otRules.requirePreApproval ? ["APPROVED", "PAID"] : ["AUTO_DRAFT", "APPROVED", "PAID"];
+  const paidableStatuses: OvertimeStatus[] = settings.otRules.requirePreApproval ? ["APPROVED", "PAID"] : ["AUTO_DRAFT", "APPROVED", "PAID"];
   const monthApprovedMinutes = await db.overtimeLog.aggregate({
     where: {
       ...employeeScope,
       date: { gte: monthStart(month), lte: monthEnd(month) },
-      status: { in: paidableStatuses as never },
+      status: { in: paidableStatuses },
     },
     _sum: { actualMinutes: true },
   });

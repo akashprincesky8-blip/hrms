@@ -28,4 +28,30 @@ describe("session security", () => {
     vi.stubEnv("SESSION_SECRET", "short");
     expect(() => sessionSecret()).toThrow(/at least 32 characters/);
   });
+
+  it("refuses the public dev secret and missing secrets outside dev/test", () => {
+    // A staging/preview host that names its NODE_ENV must not silently sign
+    // sessions with the secret committed to this repository.
+    vi.stubEnv("NODE_ENV", "staging");
+    vi.stubEnv("SESSION_SECRET", "");
+    expect(() => sessionSecret()).toThrow(/at least 32 characters/);
+    vi.stubEnv("SESSION_SECRET", "nupurhrms-dev-secret-change-in-production");
+    expect(() => sessionSecret()).toThrow(/at least 32 characters/);
+    vi.stubEnv("SESSION_SECRET", "too-short");
+    expect(() => sessionSecret()).toThrow(/at least 32 characters/);
+  });
+
+  it("accepts a strong secret in any environment", () => {
+    vi.stubEnv("NODE_ENV", "staging");
+    vi.stubEnv("SESSION_SECRET", "a-strong-secret-with-plenty-of-characters");
+    expect(sessionSecret()).toEqual(new TextEncoder().encode("a-strong-secret-with-plenty-of-characters"));
+  });
+
+  it("falls back to the built-in dev secret only under development", () => {
+    vi.stubEnv("NODE_ENV", "development");
+    vi.stubEnv("SESSION_SECRET", "");
+    expect(sessionSecret()).toEqual(new TextEncoder().encode("nupurhrms-dev-secret-change-in-production"));
+    vi.stubEnv("NODE_ENV", "test");
+    expect(sessionSecret()).toEqual(new TextEncoder().encode("nupurhrms-dev-secret-change-in-production"));
+  });
 });

@@ -1,5 +1,6 @@
 import { teamScope } from "@/lib/workforce";
 import { z } from "zod";
+import type { OvertimeStatus } from "@prisma/client";
 import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
 import { getCompanySettings, isDateInLockedPayroll, isHoliday, PAYROLL_LOCKED_MESSAGE } from "@/lib/attendance";
@@ -56,7 +57,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
     if (status === "APPROVED") {
       approvedMinutes = roundTo(actualMinutes ?? (log.actualMinutes || log.plannedMinutes || 0), settings.otRules.roundingMinutes);
       if (approvedMinutes < settings.otRules.minMinutesPerBlock) throw new Error("OT_MINIMUM");
-      const payable = ["APPROVED", "PAID"] as never[];
+      const payable: OvertimeStatus[] = ["APPROVED", "PAID"];
       const [weekUsed, monthUsed] = await Promise.all([
         tx.overtimeLog.aggregate({
           where: { companyId: session.companyId, employeeId: log.employeeId, id: { not: id }, date: { gte: weekStart(log.date), lte: log.date }, status: { in: payable } },

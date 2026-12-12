@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { LogIn, LogOut, FileEdit, MapPin, Check, X } from "lucide-react";
+import { startAuthentication } from "@simplewebauthn/browser";
 import { register, api, patch, post } from "@/lib/client";
 import { Card, Badge, Spinner, Modal, Field, EmptyState, statusTone } from "@/components/ui";
 import { fmtTime, fmtDate, fmtMinutes, todayISO, currentMonth } from "@/lib/utils";
@@ -60,6 +61,7 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
   const [lateMessage,setLateMessage] = useState("");
   const [requests, setRequests] = useState<Regularization[]>([]);
   const [reviewing, setReviewing] = useState<string | null>(null);
+  const [passkeyRequired, setPasskeyRequired] = useState(false);
 
   const [regForm, setRegForm] = useState({ date: todayISO(), checkIn: "09:00", checkOut: "18:00", reason: "" });
   const [regMsg, setRegMsg] = useState<string | null>(null);
@@ -68,7 +70,7 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
     setLoading(true);
     try {
       const [data, regularizations, late] = await Promise.all([
-        register<{ records: Record[]; isApprover: boolean; todayRecord: Record | null; openRecord: Record | null; today: string; timezone?: string }, "records">(`/api/attendance?month=${month}&self=${Number(self)}`, "records"),
+        register<{ records: Record[]; isApprover: boolean; todayRecord: Record | null; openRecord: Record | null; today: string; timezone?: string; passkeyRequired?: boolean }, "records">(`/api/attendance?month=${month}&self=${Number(self)}`, "records"),
         api<{ requests: Regularization[] }>(`/api/attendance/regularize?self=${Number(self)}`),
         api<{ requests: LateRequest[] }>(`/api/attendance/late-adjustments?month=${month}&self=${Number(self)}`),
       ]);
@@ -79,6 +81,7 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
       setOpenRec(data.openRecord);
       setToday(data.today);
       setTz(data.timezone);
+      setPasskeyRequired(!!data.passkeyRequired);
       setRequests(regularizations.requests);
       setError(null);
     } catch (e) {
@@ -107,7 +110,16 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
     setError(null);
     try {
       const coords = await getCoords();
-      await post(`/api/attendance/check-${kind}`, coords ?? {});
+      // NB: this file declares its own `Record` interface, so use an index
+      // signature rather than the built-in Record<K, V> utility type here.
+      const body: { [key: string]: unknown } = { ...(coords ?? {}) };
+      // When the company policy demands a passkey, ask this phone's own
+      // fingerprint/face unlock for an assertion before posting the punch.
+      if (passkeyRequired) {
+        const { options } = await api<{ options: Parameters<typeof startAuthentication>[0]["optionsJSON"] }>("/api/webauthn/authenticate");
+        body.passkey = await startAuthentication({ optionsJSON: options });
+      }
+      await post(`/api/attendance/check-${kind}`, body);
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Punch failed");

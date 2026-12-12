@@ -49,6 +49,8 @@ interface Actor {
   name: string;
   /** The signed-in user's own employee, when HR/Admin verifies a coworker. */
   operatorEmployeeId?: string | null;
+  /** How the caller authenticated; a terminal code session is passkey-exempt. */
+  loginMethod?: "password" | "code" | null;
 }
 
 async function presenceGate(input: {
@@ -75,6 +77,7 @@ async function presenceGate(input: {
     passkey: body.passkey ?? null,
     deviceCode: body.deviceCode ?? null,
     deviceRequiresFace: device?.requireFace,
+    loginMethod: actor.loginMethod ?? null,
   });
   if (device && device.requireFace && presence.method !== "FACE" && presence.method !== "PASSKEY") {
     throw new ApiError(403, "This office device needs a face scan or fingerprint");

@@ -13,6 +13,9 @@ import { cn } from "@/lib/utils";
 interface Msg {
   role: "user" | "assistant";
   content: string;
+  /** Server-issued HMAC for assistant turns; echoed back so the API can tell
+   *  real replies from client-fabricated history. */
+  sig?: string;
 }
 
 const APPROVER_CHIPS = [
@@ -57,11 +60,11 @@ export function AiAssistant({ role }: { role: string }) {
     setMessages(history);
     setBusy(true);
     try {
-      const data = await api<{ reply: string }>("/api/ai/assistant", {
+      const data = await api<{ reply: string; sig?: string }>("/api/ai/assistant", {
         method: "POST",
         body: JSON.stringify({ messages: history.slice(-12) }),
       });
-      setMessages([...history, { role: "assistant", content: data.reply }]);
+      setMessages([...history, { role: "assistant", content: data.reply, sig: data.sig }]);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Nypun AI could not reply");
     }

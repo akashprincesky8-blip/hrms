@@ -13,6 +13,14 @@ test.describe("App pages (admin)", () => {
     { path: "/employees", heading: /employee/i },
     { path: "/reports", heading: /report/i },
     { path: "/settings", heading: /settings/i },
+    { path: "/settlements", heading: /exit & settlement/i },
+    { path: "/finance", heading: /expenses & advances/i },
+    { path: "/contractors", heading: /contractors/i },
+    { path: "/tasks", heading: /hr & admin tasks/i },
+    { path: "/field", heading: /client sites & gate passes/i },
+    { path: "/documents", heading: /private documents/i },
+    { path: "/compensation", heading: /pay policies & benefits/i },
+    { path: "/change-password", heading: /change password/i },
   ];
 
   for (const p of pages) {
@@ -24,6 +32,16 @@ test.describe("App pages (admin)", () => {
       await expect(page.getByText(/application error/i)).toHaveCount(0);
     });
   }
+
+  test("non-contractors are redirected away from the labour portal", async ({ page }) => {
+    // /supplier is contractor-only by design: the middleware sends any other
+    // signed-in user back to the dashboard (session from the auth setup).
+    await page.goto("/dashboard");
+    await expect(page).toHaveURL(/\/dashboard/);
+    await page.goto("/supplier");
+    await expect(page).toHaveURL(/\/dashboard/);
+    await expect(page.locator("main")).not.toContainText(/supplier portal/i);
+  });
 
   test("sidebar navigation contains all modules", async ({ page }) => {
     await page.goto("/dashboard");

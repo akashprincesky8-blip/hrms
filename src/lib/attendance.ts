@@ -1,5 +1,5 @@
 import { db } from "./db";
-import type { Prisma, ShiftType } from "@prisma/client";
+import type { OvertimeStatus, Prisma, ShiftType } from "@prisma/client";
 import {
   aggregateLateMonth,
   computeLateArrival,
@@ -144,7 +144,7 @@ export async function computePunchPair(opts: {
   }
 
   // Caps need prior paid/payable usage, not just the current punch.
-  const payableStatuses = settings.otRules.requirePreApproval
+  const payableStatuses: OvertimeStatus[] = settings.otRules.requirePreApproval
     ? ["APPROVED", "PAID"]
     : ["AUTO_DRAFT", "APPROVED", "PAID"];
   const week = weekStart(opts.date);
@@ -155,7 +155,7 @@ export async function computePunchPair(opts: {
         employeeId: opts.employeeId,
         companyId: opts.companyId,
         date: { gte: week, lt: opts.date },
-        status: { in: payableStatuses as never },
+        status: { in: payableStatuses },
       },
       _sum: { actualMinutes: true },
     }),
@@ -164,7 +164,7 @@ export async function computePunchPair(opts: {
         employeeId: opts.employeeId,
         companyId: opts.companyId,
         date: { gte: month, lt: opts.date },
-        status: { in: payableStatuses as never },
+        status: { in: payableStatuses },
       },
       _sum: { actualMinutes: true },
     }),
