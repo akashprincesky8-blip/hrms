@@ -39,7 +39,7 @@ test.describe("Authentication", () => {
 
   test("admin signs in, sees the dashboard, and signs out", async ({ page }) => {
     await login(page);
-    await expect(page.getByText("NupurHRMS").first()).toBeVisible();
+    await expect(page.getByText("Nypun HRMS").first()).toBeVisible();
     // dashboard KPI cards are rendered
     await expect(page.locator("main")).toContainText(/employee|attendance|present/i);
     await logout(page);

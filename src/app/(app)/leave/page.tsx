@@ -120,7 +120,7 @@ export default function LeavePage() {
             </Card>
           );
         })}
-        {balances.length === 0 && <EmptyState title="No leave balances" hint="Balances are created by HR / yearly accrual" />}
+        {balances.length === 0 && <EmptyState title="No leave balances" hint="HR adds leave types in Settings → Leave types" />}
       </div>
 
       {/* Approvals */}

@@ -23,4 +23,16 @@ test.describe("RBAC (employee role)", () => {
     await expect(page.locator("aside").getByText("Invoices")).toHaveCount(0);
     await expect(page.locator("aside").getByText("Settings")).toHaveCount(0);
   });
+
+  test("employee opening a restricted page by URL lands on the dashboard", async ({ page }) => {
+    for (const path of ["/invoices", "/employees", "/reports", "/settings"]) {
+      await page.goto(path);
+      await expect(page).toHaveURL(/\/dashboard$/);
+    }
+  });
+
+  test("employee cannot push Tally masters", async ({ request }) => {
+    const res = await request.post("/api/tally/masters", { data: {} });
+    expect([401, 403]).toContain(res.status());
+  });
 });

@@ -54,9 +54,14 @@ export function Modal({ open, onClose, title, children, wide }: {
   wide?: boolean;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
+  // Callers pass inline arrow functions, so onClose changes on every render.
+  // Keep it in a ref: if the effect depended on it, each keystroke in a form
+  // inside the modal would re-run the effect and steal focus from the input.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onCloseRef.current();
     window.addEventListener("keydown", onKey);
     // Lock background scroll (mobile) and move focus into the dialog so
     // keyboard/screen-reader users land inside it; restore on close.
@@ -69,7 +74,7 @@ export function Modal({ open, onClose, title, children, wide }: {
       document.body.style.overflow = previousOverflow;
       previouslyFocused?.focus?.();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
   return (

@@ -13,7 +13,7 @@ import { dateOnlyInTimeZone, monthStart, todayISO } from "@/lib/utils";
 import { getCompanySettings } from "@/lib/attendance";
 
 /**
- * POST /api/ai/assistant — Nupur AI chat, grounded in role-scoped company data.
+ * POST /api/ai/assistant — Nypun AI chat, grounded in role-scoped company data.
  * Employees get a personal snapshot; approvers get a company-wide one.
  */
 

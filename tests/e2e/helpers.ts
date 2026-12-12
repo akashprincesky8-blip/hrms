@@ -1,8 +1,8 @@
 import type { Page } from "@playwright/test";
 
-export const ADMIN = { email: "admin@nupurhrms.dev", password: "Admin@123" };
-export const HR = { email: "hr@nupurhrms.dev", password: "Hr@123" };
-export const WORKER = { email: "worker1@nupurhrms.dev", password: "Worker@123" };
+export const ADMIN = { email: "admin@nypunhrms.dev", password: "Admin@123" };
+export const HR = { email: "hr@nypunhrms.dev", password: "Hr@123" };
+export const WORKER = { email: "worker1@nypunhrms.dev", password: "Worker@123" };
 
 /** Sign in through the UI and wait for the app shell. */
 export async function login(page: Page, creds = ADMIN) {

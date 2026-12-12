@@ -1,11 +1,11 @@
-# Contributing to NupurHRMS
+# Contributing to Nypun HRMS
 
 Thanks for helping build the best HR platform for every industry!
 
 ## Dev setup
 
 ```bash
-git clone <repo-url> && cd nupur-hrms
+git clone <repo-url> && cd nypun-hrms
 npm ci
 cp .env.example .env          # set DATABASE_URL + SESSION_SECRET
 npm run demo                  # easiest: embedded PG + seed + dev server

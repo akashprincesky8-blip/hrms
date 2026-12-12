@@ -1,5 +1,5 @@
 /**
- * NupurHRMS seed — demo company: a manufacturing plant + office.
+ * Nypun HRMS seed — demo company: a manufacturing plant + office.
  * Creates org structure, shifts, 12 employees with logins, 30 days of
  * realistic attendance (late arrivals, overtime, night shifts), leave,
  * payroll setup and manufacturing extras (contractor, safety, PPE, skills).
@@ -18,7 +18,13 @@ import {
   DEFAULT_PAYROLL_RULES,
   type SalaryComponent,
 } from "../src/lib/rules";
-import { computeTotals, DEFAULT_BILLING } from "../src/lib/billing";
+import { computeTotals, DEFAULT_BILLING, nextInvoiceNumber } from "../src/lib/billing";
+import { dateOnlyInTimeZone, zonedDateTimeToUtc } from "../src/lib/utils";
+
+/** The demo company's timezone. Punch instants are generated from wall-clock
+ *  shift times in this zone, so the seed gives the same data on a UTC server
+ *  and on a developer laptop set to IST (or anywhere else). */
+const COMPANY_TZ = "Asia/Kolkata";
 
 const db = new PrismaClient();
 
@@ -46,10 +52,11 @@ function addDays(d: Date, days: number) {
   n.setUTCDate(n.getUTCDate() + days);
   return n;
 }
+/** Wall-clock minutes after midnight on a calendar day, in COMPANY_TZ, as a
+ *  UTC instant. Minutes past 1440 roll into the next day (overnight shifts). */
 function atTime(day: Date, minutes: number) {
-  const t = new Date(day);
-  t.setUTCHours(Math.floor(minutes / 60), minutes % 60, rand(0, 59), 0);
-  return t;
+  const midnight = zonedDateTimeToUtc(day.toISOString().slice(0, 10), "00:00", COMPANY_TZ)!;
+  return new Date(midnight.getTime() + minutes * 60_000 + rand(0, 59) * 1000);
 }
 
 async function main() {
@@ -61,19 +68,19 @@ async function main() {
       "Set ALLOW_DEMO_SEED=true only for a throwaway evaluation database.",
     );
   }
-  const existing = await db.company.findUnique({ where: { code: "NUPUR-DEMO" } });
+  const existing = await db.company.findUnique({ where: { code: "NYPUN-DEMO" } });
   if (existing) {
-    console.log("✅ Demo data already seeded (company NUPUR-DEMO exists). Nothing to do.");
+    console.log("✅ Demo data already seeded (company NYPUN-DEMO exists). Nothing to do.");
     return;
   }
 
-  console.log("🌱 Seeding NupurHRMS demo...");
+  console.log("🌱 Seeding Nypun HRMS demo...");
 
   const company = await db.company.create({
     data: {
-      name: "Nupur Industries Demo",
-      code: "NUPUR-DEMO",
-      legalName: "Nupur Industries Demo Pvt Ltd",
+      name: "Nypun Industries Demo",
+      code: "NYPUN-DEMO",
+      legalName: "Nypun Industries Demo Pvt Ltd",
       country: "IN",
       currency: "INR",
       timezone: "Asia/Kolkata",
@@ -90,10 +97,10 @@ async function main() {
 
   // Locations (geo-fenced punch zones)
   const plant = await db.location.create({
-    data: { companyId: company.id, name: "Plant 1 — Gate A", address: " MIDC Industrial Area, Pune", geoLat: 19.076, geoLng: 72.8777, geoFenceRadiusM: 300 },
+    data: { companyId: company.id, name: "Plant 1 — Gate A", address: "MIDC Bhosari Industrial Area, Pune", geoLat: 18.6346, geoLng: 73.8467, geoFenceRadiusM: 300 },
   });
   const office = await db.location.create({
-    data: { companyId: company.id, name: "Head Office", address: "B-7, Business Park, Pune", geoLat: 19.1136, geoLng: 72.8697, geoFenceRadiusM: 150 },
+    data: { companyId: company.id, name: "Head Office", address: "B-7, Business Park, Hinjewadi, Pune", geoLat: 18.5913, geoLng: 73.7389, geoFenceRadiusM: 150 },
   });
 
   // Departments & designations
@@ -168,18 +175,18 @@ async function main() {
     dept: string; desig: string; shift: string; location: string; salary: number; type?: "PERMANENT" | "CONTRACT";
   }
   const empDefs: EmpDef[] = [
-    { code: "NUP001", first: "Priya", last: "Sharma", email: "admin@nupurhrms.dev", password: "Admin@123", role: "ADMIN", dept: "PROD", desig: "Plant Manager", shift: "GEN", location: "plant", salary: 65000 },
-    { code: "NUP002", first: "Anjali", last: "Mehta", email: "hr@nupurhrms.dev", password: "Hr@123", role: "HR", dept: "HRD", desig: "HR Executive", shift: "GEN", location: "office", salary: 38000 },
-    { code: "NUP003", first: "Ravi", last: "Patel", email: "manager@nupurhrms.dev", password: "Manager@123", role: "MANAGER", dept: "PROD", desig: "Line Supervisor", shift: "A", location: "plant", salary: 42000 },
-    { code: "NUP004", first: "Vikram", last: "Singh", email: "worker1@nupurhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "MNT", desig: "Maintenance Technician", shift: "B", location: "plant", salary: 26000 },
-    { code: "NUP005", first: "Amit", last: "Kumar", email: "amit.kumar@nupurhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "PROD", desig: "Operator", shift: "A", location: "plant", salary: 21000 },
-    { code: "NUP006", first: "Sunita", last: "Devi", email: "sunita.devi@nupurhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "PROD", desig: "Operator", shift: "B", location: "plant", salary: 21000 },
-    { code: "NUP007", first: "Manoj", last: "Yadav", email: "manoj.yadav@nupurhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "PROD", desig: "Operator", shift: "C", location: "plant", salary: 22000, type: "CONTRACT" },
-    { code: "NUP008", first: "Kavita", last: "Joshi", email: "kavita.joshi@nupurhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "QUAL", desig: "QC Inspector", shift: "A", location: "plant", salary: 28000 },
-    { code: "NUP009", first: "Deepak", last: "Nair", email: "deepak.nair@nupurhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "PROD", desig: "Operator", shift: "B", location: "plant", salary: 21500 },
-    { code: "NUP010", first: "Rekha", last: "Gupta", email: "rekha.gupta@nupurhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "FIN", desig: "Finance Manager", shift: "GEN", location: "office", salary: 55000 },
-    { code: "NUP011", first: "Sanjay", last: "Mishra", email: "sanjay.mishra@nupurhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "PROD", desig: "Operator", shift: "A", location: "plant", salary: 20500, type: "CONTRACT" },
-    { code: "NUP012", first: "Pooja", last: "Iyer", email: "pooja.iyer@nupurhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "HRD", desig: "HR Executive", shift: "GEN", location: "office", salary: 32000 },
+    { code: "NYP001", first: "Priya", last: "Sharma", email: "admin@nypunhrms.dev", password: "Admin@123", role: "ADMIN", dept: "PROD", desig: "Plant Manager", shift: "GEN", location: "plant", salary: 65000 },
+    { code: "NYP002", first: "Anjali", last: "Mehta", email: "hr@nypunhrms.dev", password: "Hr@123", role: "HR", dept: "HRD", desig: "HR Executive", shift: "GEN", location: "office", salary: 38000 },
+    { code: "NYP003", first: "Ravi", last: "Patel", email: "manager@nypunhrms.dev", password: "Manager@123", role: "MANAGER", dept: "PROD", desig: "Line Supervisor", shift: "A", location: "plant", salary: 42000 },
+    { code: "NYP004", first: "Vikram", last: "Singh", email: "worker1@nypunhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "MNT", desig: "Maintenance Technician", shift: "B", location: "plant", salary: 26000 },
+    { code: "NYP005", first: "Amit", last: "Kumar", email: "amit.kumar@nypunhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "PROD", desig: "Operator", shift: "A", location: "plant", salary: 21000 },
+    { code: "NYP006", first: "Sunita", last: "Devi", email: "sunita.devi@nypunhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "PROD", desig: "Operator", shift: "B", location: "plant", salary: 21000 },
+    { code: "NYP007", first: "Manoj", last: "Yadav", email: "manoj.yadav@nypunhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "PROD", desig: "Operator", shift: "C", location: "plant", salary: 22000, type: "CONTRACT" },
+    { code: "NYP008", first: "Kavita", last: "Joshi", email: "kavita.joshi@nypunhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "QUAL", desig: "QC Inspector", shift: "A", location: "plant", salary: 28000 },
+    { code: "NYP009", first: "Deepak", last: "Nair", email: "deepak.nair@nypunhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "PROD", desig: "Operator", shift: "B", location: "plant", salary: 21500 },
+    { code: "NYP010", first: "Rekha", last: "Gupta", email: "rekha.gupta@nypunhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "FIN", desig: "Finance Manager", shift: "GEN", location: "office", salary: 55000 },
+    { code: "NYP011", first: "Sanjay", last: "Mishra", email: "sanjay.mishra@nypunhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "PROD", desig: "Operator", shift: "A", location: "plant", salary: 20500, type: "CONTRACT" },
+    { code: "NYP012", first: "Pooja", last: "Iyer", email: "pooja.iyer@nypunhrms.dev", password: "Worker@123", role: "EMPLOYEE", dept: "HRD", desig: "HR Executive", shift: "GEN", location: "office", salary: 32000 },
   ];
 
   const employees: { id: string; def: EmpDef }[] = [];
@@ -225,9 +232,9 @@ async function main() {
   }
 
   // Manager: Ravi Patel supervises production operators
-  const supervisor = employees.find((e) => e.def.code === "NUP003")!;
+  const supervisor = employees.find((e) => e.def.code === "NYP003")!;
   for (const e of employees) {
-    if (["NUP005", "NUP006", "NUP007", "NUP009", "NUP011"].includes(e.def.code)) {
+    if (["NYP005", "NYP006", "NYP007", "NYP009", "NYP011"].includes(e.def.code)) {
       await db.employee.update({ where: { id: e.id }, data: { managerId: supervisor.id } });
     }
   }
@@ -243,8 +250,8 @@ async function main() {
   }
 
   // Sample leave requests
-  const amit = employees.find((e) => e.def.code === "NUP005")!;
-  const sunita = employees.find((e) => e.def.code === "NUP006")!;
+  const amit = employees.find((e) => e.def.code === "NYP005")!;
+  const sunita = employees.find((e) => e.def.code === "NYP006")!;
   await db.leaveRequest.create({
     data: {
       employeeId: amit.id, leaveTypeId: leaveTypes["CL"], startDate: addDays(new Date(), 3), endDate: addDays(new Date(), 4),
@@ -262,24 +269,39 @@ async function main() {
   const otRules = DEFAULT_OT_RULES;
   const lateRules = DEFAULT_LATE_RULES;
   const holidaySet = new Set(
-    (await db.holiday.findMany({ where: { companyId: company.id } })).map((h) => h.date.toDateString())
+    (await db.holiday.findMany({ where: { companyId: company.id } })).map((h) => h.date.toISOString().slice(0, 10))
   );
+  const seedNow = new Date();
+  const companyToday = dateOnlyInTimeZone(seedNow, COMPANY_TZ);
 
   let lateMarksTotal = 0;
   let otLogsTotal = 0;
+  // Cover the whole previous month as well, so the demo can run a complete
+  // payroll for it (a rolling 30-day window left its first days as LOP).
+  const attendanceStart = new Date(Date.UTC(companyToday.getUTCFullYear(), companyToday.getUTCMonth() - 1, 1));
+  const attendanceDays = Math.round((companyToday.getTime() - attendanceStart.getTime()) / 86_400_000);
 
   for (const e of employees) {
     const shift = shifts[e.def.shift];
     const win = shiftWindow(shift.startTime, shift.endTime);
+    const site = e.def.location === "office" ? office : plant;
     let monthLateCount = 0;
+    let lateMonth = -1;
 
-    for (let i = 29; i >= 0; i--) {
-      const day = dateOnly(addDays(new Date(), -i));
-      const dow = day.getDay();
+    for (let i = attendanceDays; i >= 0; i--) {
+      const day = addDays(companyToday, -i);
+      if (day.getUTCMonth() !== lateMonth) {
+        // late-mark escalation counts per calendar month
+        lateMarksTotal += monthLateCount;
+        monthLateCount = 0;
+        lateMonth = day.getUTCMonth();
+      }
+      const dow = day.getUTCDay();
       const isSunday = dow === 0;
-      const isSaturday = dow === 6 && e.def.shift === "GEN"; // office: 5-day week
-      if (isSunday || isSaturday) continue;
-      if (holidaySet.has(day.toDateString())) continue;
+      // One company-wide weekly off (Sunday), matching CompanySettings.weekOffDays
+      // that payroll uses; a 5-day office week would show Saturdays as LOP.
+      if (isSunday) continue;
+      if (holidaySet.has(day.toISOString().slice(0, 10))) continue;
 
       // ~7% absent
       if (random() < 0.07) {
@@ -293,8 +315,10 @@ async function main() {
       const lateRoll = random();
       const lateMinutes = lateRoll < 0.16 ? rand(lateRules.graceMinutes + 2, lateRules.graceMinutes + 25) : rand(0, Math.min(5, lateRules.graceMinutes));
       const checkIn = atTime(day, parseHHMM(shift.startTime) + lateMinutes);
+      // Today: nobody has punched in for a shift that has not started yet.
+      if (checkIn > seedNow) continue;
 
-      const lateComputation = computeLateArrival(parseHHMM(shift.startTime), checkIn, lateRules, monthLateCount);
+      const lateComputation = computeLateArrival(parseHHMM(shift.startTime), checkIn, lateRules, monthLateCount, COMPANY_TZ, win.end);
       if (lateComputation.isLate) monthLateCount++;
 
       // Overtime on ~28% of days: 40-110 extra minutes
@@ -303,9 +327,11 @@ async function main() {
       const earlyLeave = otRoll > 0.9 ? rand(5, 20) : 0;
 
       const checkOutMinutes = win.start + win.scheduledMinutes + extraOt - earlyLeave;
-      const checkOut = atTime(day, checkOutMinutes);
+      const plannedCheckOut = atTime(day, checkOutMinutes);
+      // A shift still in progress has an open punch (no check-out yet).
+      const checkOut = plannedCheckOut > seedNow ? null : plannedCheckOut;
 
-      const workedMinutes = Math.round((checkOut.getTime() - checkIn.getTime()) / 60000);
+      const workedMinutes = checkOut ? Math.round((checkOut.getTime() - checkIn.getTime()) / 60000) : 0;
 
       const ot = computeOvertime({
         shiftStart: win.start,
@@ -328,10 +354,11 @@ async function main() {
           shiftTypeId: shift.id,
           checkInAt: checkIn,
           checkOutAt: checkOut,
-          checkInGeoLat: 19.076 + random() * 0.002,
-          checkInGeoLng: 72.8777 + random() * 0.002,
-          checkOutGeoLat: 19.076 + random() * 0.002,
-          checkOutGeoLng: 72.8777 + random() * 0.002,
+          // Punches land inside the employee's own geo-fence (±~100 m).
+          checkInGeoLat: site.geoLat! + (random() - 0.5) * 0.0015,
+          checkInGeoLng: site.geoLng! + (random() - 0.5) * 0.0015,
+          checkOutGeoLat: checkOut ? site.geoLat! + (random() - 0.5) * 0.0015 : null,
+          checkOutGeoLng: checkOut ? site.geoLng! + (random() - 0.5) * 0.0015 : null,
           source: pick(["PWA", "PWA", "BIOMETRIC"]),
           status,
           lateMinutes: lateComputation.lateMinutes,
@@ -522,13 +549,13 @@ async function main() {
     },
   ];
 
-  let invSeq = 0;
+  const issuedNumbers: string[] = [];
   for (const def of invoiceDefs) {
-    const date = addDays(new Date(), -def.daysAgo);
+    const date = addDays(dateOnlyInTimeZone(new Date(), COMPANY_TZ), -def.daysAgo);
     const totals = computeTotals(def.lines, { companyStateCode: "27", clientStateCode: def.code === "SUNRISE-ENGG" ? "29" : "27" });
-    invSeq += 1;
-    const fy = date.getUTCFullYear();
-    const number = `INV-${fy}-${String(invSeq).padStart(4, "0")}`;
+    // Same PREFIX-FY-#### numbering the app uses (Indian financial year).
+    const number = nextInvoiceNumber(date, DEFAULT_BILLING.invoicePrefix, issuedNumbers);
+    issuedNumbers.push(number);
     const paid = def.status === "PAID" ? totals.total : def.paid;
     await db.invoice.create({
       data: {
@@ -558,11 +585,8 @@ async function main() {
   console.log("✅ Seed complete:");
   console.log(`   • ${employees.length} employees (12 login accounts)`);
   console.log("   • 3 billing clients, 3 sample invoices (paid+synced / issued / draft)");
-  console.log(`   • 30 days attendance, ${lateMarksTotal} late marks, ${otLogsTotal} overtime logs`);
-  console.log("   • Sign in: admin@nupurhrms.dev / Admin@123 · hr@nupurhrms.dev / Hr@123 · worker1@nupurhrms.dev / Worker@123");
-  console.log(`   • ${employees.length} employees (12 login accounts)`);
-  console.log(`   • 30 days attendance, ${lateMarksTotal} late marks, ${otLogsTotal} overtime logs`);
-  console.log("   • Sign in: admin@nupurhrms.dev / Admin@123 · hr@nupurhrms.dev / Hr@123 · worker1@nupurhrms.dev / Worker@123");
+  console.log(`   • ${attendanceDays + 1} days attendance (from ${attendanceStart.toISOString().slice(0, 10)}), ${lateMarksTotal} late marks, ${otLogsTotal} overtime logs`);
+  console.log("   • Sign in: admin@nypunhrms.dev / Admin@123 · hr@nypunhrms.dev / Hr@123 · worker1@nypunhrms.dev / Worker@123");
 }
 
 main()

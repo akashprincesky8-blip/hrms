@@ -43,6 +43,7 @@ export default function AttendancePage() {
   const [todayRec, setTodayRec] = useState<Record | null>(null);
   const [openRec, setOpenRec] = useState<Record | null>(null);
   const [today, setToday] = useState(todayISO());
+  const [tz, setTz] = useState<string | undefined>(undefined);
   const [requests, setRequests] = useState<Regularization[]>([]);
   const [reviewing, setReviewing] = useState<string | null>(null);
 
@@ -53,7 +54,7 @@ export default function AttendancePage() {
     setLoading(true);
     try {
       const [data, regularizations] = await Promise.all([
-        api<{ records: Record[]; isApprover: boolean; todayRecord: Record | null; openRecord: Record | null; today: string }>(`/api/attendance?month=${month}`),
+        api<{ records: Record[]; isApprover: boolean; todayRecord: Record | null; openRecord: Record | null; today: string; timezone?: string }>(`/api/attendance?month=${month}`),
         api<{ requests: Regularization[] }>("/api/attendance/regularize"),
       ]);
       setRecords(data.records);
@@ -61,6 +62,7 @@ export default function AttendancePage() {
       setTodayRec(data.todayRecord);
       setOpenRec(data.openRecord);
       setToday(data.today);
+      setTz(data.timezone);
       setRequests(regularizations.requests);
       setError(null);
     } catch (e) {
@@ -141,15 +143,17 @@ export default function AttendancePage() {
       {/* Punch card */}
       <Card>
         <div className="flex flex-wrap items-center gap-4">
-          <div className="flex-1">
+          <div className="min-w-[220px] flex-1">
             <p className="text-xs font-medium uppercase tracking-wide text-slate-400">Today · {fmtDate(today)}</p>
             <p className="mt-1 text-sm text-slate-600">
               {checkedIn ? (
                 <>
-                  Checked in at <b>{fmtTime(punchRec?.checkInAt)}</b>
+                  Checked in at <b>{fmtTime(punchRec?.checkInAt, tz)}</b>
                   {openRec && !openRec.date.startsWith(today) && <> · Previous day ({fmtDate(openRec.date)})</>}
-                  {punchRec && punchRec.lateMinutes > 0 && <Badge tone="red">Late {punchRec.lateMinutes}m</Badge>}
-                  {checkedOut && <> · Checked out at <b>{fmtTime(punchRec?.checkOutAt)}</b> · Worked <b>{fmtMinutes(punchRec?.workedMinutes ?? 0)}</b></>}
+                  {punchRec && punchRec.lateMinutes > 0 && (punchRec.status === "PRESENT"
+                    ? <Badge tone="slate">+{punchRec.lateMinutes}m (within grace)</Badge>
+                    : <Badge tone="red">Late {punchRec.lateMinutes}m</Badge>)}
+                  {checkedOut && <> · Checked out at <b>{fmtTime(punchRec?.checkOutAt, tz)}</b> · Worked <b>{fmtMinutes(punchRec?.workedMinutes ?? 0)}</b></>}
                 </>
               ) : (
                 "Not checked in yet"
@@ -186,7 +190,7 @@ export default function AttendancePage() {
               <div key={request.id} className="flex flex-wrap items-center gap-3 py-3">
                 <div className="min-w-0 flex-1">
                   {isApprover && <p className="text-sm font-medium">{request.employee?.firstName} {request.employee?.lastName} <span className="text-xs text-slate-400">{request.employee?.employeeCode}</span></p>}
-                  <p className="text-xs text-slate-600">{fmtDate(request.date)} · {fmtTime(request.checkInAt)} – {fmtTime(request.checkOutAt)}</p>
+                  <p className="text-xs text-slate-600">{fmtDate(request.date)} · {fmtTime(request.checkInAt, tz)} – {fmtTime(request.checkOutAt, tz)}</p>
                   <p className="mt-1 text-xs text-slate-500">{request.reason}</p>
                 </div>
                 <Badge tone={statusTone(request.status)}>{request.status}</Badge>
@@ -230,10 +234,12 @@ export default function AttendancePage() {
                     <td className="td">{fmtDate(r.date)}</td>
                     <td className="td">{r.shiftType?.name ?? "—"}</td>
                     <td className="td">
-                      {fmtTime(r.checkInAt)}
-                      {r.lateMinutes > 0 && <span className="ml-1 text-xs text-red-500">+{r.lateMinutes}m</span>}
+                      {fmtTime(r.checkInAt, tz)}
+                      {r.lateMinutes > 0 && (
+                        <span className={`ml-1 text-xs ${r.status === "PRESENT" ? "text-slate-400" : "text-red-500"}`} title={r.status === "PRESENT" ? "Within the grace period" : "Late arrival"}>+{r.lateMinutes}m</span>
+                      )}
                     </td>
-                    <td className="td">{fmtTime(r.checkOutAt)}</td>
+                    <td className="td">{fmtTime(r.checkOutAt, tz)}</td>
                     <td className="td">
                       <Badge tone={statusTone(r.status)}>{r.status}</Badge>
                       {r.isRegularized && <span className="ml-1 text-[10px] text-slate-400">(reg.)</span>}
@@ -252,7 +258,7 @@ export default function AttendancePage() {
       <Modal open={regOpen} onClose={() => setRegOpen(false)} title="Regularize attendance">
         <div className="space-y-3">
           <Field label="Date">
-            <input type="date" className="input" value={regForm.date} onChange={(e) => setRegForm({ ...regForm, date: e.target.value })} />
+            <input type="date" className="input" max={today} value={regForm.date} onChange={(e) => setRegForm({ ...regForm, date: e.target.value })} />
           </Field>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <Field label="Check-in time">

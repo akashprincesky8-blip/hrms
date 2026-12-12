@@ -1,4 +1,4 @@
-# NupurHRMS — API Reference
+# Nypun HRMS — API Reference
 
 All endpoints are JSON over HTTP. Authentication uses the `nupurhrms_session` httpOnly cookie set by `POST /api/auth/login`. Errors return `{ "error": "message" }` with status `400` (validation), `401` (no session), `403` (role), `404` (missing), `409` (conflict) or `500`.
 
@@ -59,9 +59,13 @@ Roles required are shown per endpoint; "any" = any authenticated role.
 
 | Method | Endpoint | Roles | Notes |
 | --- | --- | --- | --- |
-| GET | `/api/leave` | any | Types, own balances, requests, `viewerEmployeeId`; approvers get pending queue |
+| GET | `/api/leave` | any | Types, own balances (types not used yet this year appear with `projected: true` and their opening balance), requests, `viewerEmployeeId`; approvers get pending queue |
 | POST | `/api/leave` | any (with employee) | `{ leaveTypeId, startDate, endDate, isHalfDay?, reason }`; balance-guarded |
-| PATCH | `/api/leave/requests/:id` | ADMIN, HR, MANAGER (any status) or **owner (CANCELLED only)** | `{ status: APPROVED \| REJECTED \| CANCELLED, note? }`; moves balance, marks attendance `ON_LEAVE`. Employees may cancel their own pending requests |
+| PATCH | `/api/leave/requests/:id` | ADMIN, HR, MANAGER (any status) or **owner (CANCELLED only)** | `{ status: APPROVED \| REJECTED \| CANCELLED, note? }`; moves balance, marks attendance `ON_LEAVE`. Employees may cancel their own pending requests; managers and HR cannot approve/reject their own (`403`) |
+| GET | `/api/leave/types` | any | Leave types with `requestCount`, `balanceCount` |
+| POST | `/api/leave/types` | ADMIN, HR | `{ name, code, annualQuota?, accrualPerMonth?, isCarryForward?, maxCarryForward?, isEncashable?, requiresDocument?, isPaid? }`; code unique per company |
+| PATCH | `/api/leave/types?id=` | ADMIN, HR | Any of the above; affects balances opened afterwards |
+| DELETE | `/api/leave/types?id=` | ADMIN, HR | `409` if any request or balance uses it |
 
 ## Payroll
 
@@ -77,7 +81,7 @@ Roles required are shown per endpoint; "any" = any authenticated role.
 | --- | --- | --- | --- |
 | GET | `/api/reports?month=YYYY-MM&type=attendance\|late\|overtime` | ADMIN, HR, MANAGER | Per-employee monthly rows (CSV-ready) |
 
-## AI (Nupur AI — GLM-powered)
+## AI (Nypun AI — GLM-powered)
 
 All AI endpoints return `503` with a friendly message when the GLM service is unreachable or credentials are not configured, and `429` with `Retry-After` when the per-user rate limit trips.
 
@@ -122,6 +126,10 @@ All AI endpoints return `503` with a friendly message when the GLM service is un
 | GET | `/api/holidays?year=YYYY` | any | Company holiday calendar for the year |
 | POST | `/api/holidays` | ADMIN, HR | `{ name, date "YYYY-MM-DD", region?, isPaid? }`; unique per company+date |
 | DELETE | `/api/holidays?id=` | ADMIN, HR | Removes a holiday |
+| GET | `/api/locations` | any | Work locations with `employeeCount`, `hasGeoFence`; coordinates only for ADMIN/HR |
+| POST | `/api/locations` | ADMIN, HR | `{ name, address?, geoLat?, geoLng?, geoFenceRadiusM 25–5000 (default 200) }`; lat/lng together |
+| PATCH | `/api/locations?id=` | ADMIN, HR | Any of the above; `null` lat+lng removes the fence |
+| DELETE | `/api/locations?id=` | ADMIN, HR | `409` while employees are assigned |
 | GET | `/api/announcements` | any | Latest 20 announcements visible to the caller: company-wide plus own-department posts (ADMIN/HR see all) |
 | POST | `/api/announcements` | ADMIN, HR | `{ title, body, audience?: "ALL" \| "DEPARTMENT", departmentId? }`; department must belong to this company |
 | DELETE | `/api/announcements?id=` | ADMIN, HR | Removes an announcement |

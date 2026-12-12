@@ -3,6 +3,7 @@ import { handle, requireAuth } from "@/lib/api";
 import { getBillingConfig } from "@/lib/billing-server";
 import { checkTallyPort, DEFAULT_TALLY_ENDPOINT } from "@/lib/tally-client";
 import { TALLY_VERSIONS } from "@/lib/tally-xml";
+import { accountLedgerDefinitions, fetchTallyCompanies, fetchTallyLedgerNames, ledgerNamesFrom, missingNames } from "@/lib/tally-server";
 
 /**
  * GET: Tally connection status + effective configuration, so the UI can show
@@ -19,8 +20,26 @@ export const GET = handle(async () => {
     db.invoice.count({ where: { companyId: session.companyId, status: { in: ["ISSUED", "PARTIALLY_PAID", "PAID"] } } }),
     db.invoice.count({ where: { companyId: session.companyId, status: { in: ["ISSUED", "PARTIALLY_PAID", "PAID"] }, tallySyncedAt: null, tallySyncClaimId: null } }),
     db.invoice.findMany({ where: { companyId: session.companyId, tallySyncClaimId: { not: null } }, select: { id: true, number: true, tallySyncClaimId: true, tallySyncClaimedAt: true }, orderBy: { tallySyncClaimedAt: "asc" }, take: 500 }),
-    db.tallySyncLog.findMany({ where: { companyId: session.companyId }, orderBy: { createdAt: "desc" }, take: 5 }),
+    db.tallySyncLog.findMany({ where: { companyId: session.companyId, kind: { not: "STATUS" } }, orderBy: { createdAt: "desc" }, take: 6 }),
   ]);
+
+  // Read-only look inside Tally: which companies are open and which of the
+  // ledgers a push needs are still missing (party ledgers for active clients
+  // plus the Sales/GST/Round Off ledgers).
+  let tallyCompanies: string[] | null = null;
+  let missingLedgers: string[] | null = null;
+  if (reachability.reachable) {
+    const [companies, ledgerNames, activeClients] = await Promise.all([
+      fetchTallyCompanies(endpoint),
+      fetchTallyLedgerNames(endpoint, billing.tallyCompany),
+      db.client.findMany({ where: { companyId: session.companyId, isActive: true }, select: { code: true }, take: 500 }),
+    ]);
+    tallyCompanies = companies;
+    if (ledgerNames) {
+      const required = [...activeClients.map((c) => c.code), ...accountLedgerDefinitions(ledgerNamesFrom(billing)).map((d) => d.name)];
+      missingLedgers = missingNames(required, ledgerNames);
+    }
+  }
 
   await db.tallySyncLog.create({
     data: {
@@ -40,6 +59,10 @@ export const GET = handle(async () => {
     detail: reachability.detail,
     address: reachability.address ?? null,
     version: billing.tallyVersion || "prime2.1",
+    educationMode: billing.tallyEducationMode === true,
+    tallyCompany: billing.tallyCompany ?? null,
+    tallyCompanies,
+    missingLedgers,
     supportedVersions: Object.entries(TALLY_VERSIONS).map(([code, v]) => ({ code, name: v.name })),
     config: {
       companyGstin: billing.companyGstin ?? null,

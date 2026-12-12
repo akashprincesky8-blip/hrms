@@ -2,7 +2,7 @@ import bcrypt from "bcryptjs";
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { handle, jsonError, requireAuth } from "@/lib/api";
+import { handle, jsonError, requireAuth, issueMessage } from "@/lib/api";
 import { writeAudit } from "@/lib/audit";
 import { parsePagination, paginationMeta } from "@/lib/validation";
 
@@ -37,7 +37,7 @@ const patchSchema = z.object({
 export const PATCH = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN"]);
   const parsed = patchSchema.safeParse(await req.json().catch(() => null));
-  if (!parsed.success) return jsonError(parsed.error.issues[0]?.message || "Invalid user update");
+  if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid user update"));
   const input = parsed.data;
 
   const target = await db.user.findFirst({ where: { id: input.userId, companyId: session.companyId } });

@@ -1,8 +1,8 @@
-# NupurHRMS — Architecture
+# Nypun HRMS — Architecture
 
 ## 1. Overview
 
-NupurHRMS is a single Next.js application (App Router) that serves both the user interface and the REST API, backed by PostgreSQL through Prisma. The product is designed around three principles:
+Nypun HRMS is a single Next.js application (App Router) that serves both the user interface and the REST API, backed by PostgreSQL through Prisma. The product is designed around three principles:
 
 1. **Policy is data, not code.** Overtime, late-arrival and payroll behaviour live in per-company JSON rule sets, editable at runtime and validated with Zod.
 2. **Factory-floor first.** Shifts, overnight rotations, geo-fenced punches, OT caps and escalation flows are first-class concepts, not plugins.

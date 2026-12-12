@@ -1,4 +1,4 @@
-# NupurHRMS — Deployment Guide
+# Nypun HRMS — Deployment Guide
 
 ## 1. Zero-setup demo (local)
 
@@ -7,7 +7,7 @@ npm ci
 npm run demo
 ```
 
-`scripts/demo.mjs` boots embedded PostgreSQL on port 55432, applies committed Prisma migrations, seeds a demo company, and starts Next.js on port 3000. Sign in with `admin@nupurhrms.dev / Admin@123`.
+`scripts/demo.mjs` boots embedded PostgreSQL on port 55432, applies committed Prisma migrations, seeds a demo company, and starts Next.js on port 3000. Sign in with `admin@nypunhrms.dev / Admin@123`.
 
 Stop with `Ctrl+C`. The database persists in `.embedded-pg/`; delete that ignored directory for a factory reset. The demo never installs dependencies at runtime, so run `npm ci` first.
 
@@ -51,7 +51,7 @@ Back up the database before baselining. New installations should only run `migra
 | `SESSION_SECRET` | production | JWT key; production refuses missing, known-demo, or shorter-than-32-character values |
 | `TZ` | recommended (`UTC`) | Process timezone. Company calendar math uses `Company.timezone`, not this value |
 | `TRUST_PROXY_HEADERS` | no (`false`) | Set `true` only behind a proxy that strips client-supplied forwarding headers |
-| `ZAI_API_KEY` / SDK config | no | Optional credentials for Nupur AI |
+| `ZAI_API_KEY` / SDK config | no | Optional credentials for Nypun AI |
 | `TALLY_ENDPOINT` | no | Tally XML/HTTP fallback; company Settings normally wins |
 | `COMPANY_GSTIN`, `COMPANY_STATE_CODE`, `COMPANY_ADDRESS` | no | Billing identity fallbacks |
 

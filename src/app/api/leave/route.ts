@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
+import { ApiError, handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { getCompanySettings, isRangeInLockedPayroll, PAYROLL_LOCKED_MESSAGE } from "@/lib/attendance";
 import { dateOnlySchema } from "@/lib/validation";
 import { addCalendarDays, parseDateOnly, todayISO } from "@/lib/utils";
@@ -27,7 +27,29 @@ export const GET = handle(async () => {
     }),
   ]);
 
-  return Response.json({ leaveTypes, balances, requests, pending: isApprover ? requests.filter((r) => r.status === "PENDING") : [], isApprover, canReverseApproved: ["ADMIN", "HR"].includes(session.role), viewerEmployeeId: session.employeeId, year });
+  // A balance row is only written on the first application of the year, so
+  // show every other leave type with the opening balance it would get.
+  let allBalances: unknown[] = balances;
+  const missing = leaveTypes.filter((type) => !balances.some((b) => b.leaveTypeId === type.id));
+  if (session.employeeId && missing.length) {
+    const [employee, prior] = await Promise.all([
+      db.employee.findUnique({ where: { id: session.employeeId }, select: { dateOfJoining: true } }),
+      db.leaveBalance.findMany({ where: { employeeId: session.employeeId, year: year - 1, leaveTypeId: { in: missing.map((t) => t.id) } } }),
+    ]);
+    const projected = missing.map((type) => {
+      const last = prior.find((b) => b.leaveTypeId === type.id);
+      const opening = computeOpeningBalance(
+        { annualQuota: Number(type.annualQuota), accrualPerMonth: Number(type.accrualPerMonth), isCarryForward: type.isCarryForward, maxCarryForward: Number(type.maxCarryForward) },
+        year,
+        employee?.dateOfJoining ?? new Date(Date.UTC(year, 0, 1)),
+        last ? { entitled: Number(last.entitled), carriedForward: Number(last.carriedForward), used: Number(last.used), pending: Number(last.pending) } : null,
+      );
+      return { id: `projected-${type.id}`, year, leaveTypeId: type.id, entitled: String(opening.entitled), carriedForward: String(opening.carriedForward), used: "0", pending: "0", leaveType: type, projected: true };
+    });
+    allBalances = [...balances, ...projected].sort((a, b) => a.leaveType.code.localeCompare(b.leaveType.code));
+  }
+
+  return Response.json({ leaveTypes, balances: allBalances, requests, pending: isApprover ? requests.filter((r) => r.status === "PENDING") : [], isApprover, canReverseApproved: ["ADMIN", "HR"].includes(session.role), viewerEmployeeId: session.employeeId, year });
 });
 
 const applySchema = z.object({
@@ -39,7 +61,7 @@ export const POST = handle(async (req: Request) => {
   const session = await requireAuth();
   if (!session.employeeId) return jsonError("No employee profile linked to this account", 400);
   const parsed = applySchema.safeParse(await req.json().catch(() => null));
-  if (!parsed.success) return jsonError(parsed.error.issues[0]?.message || "Invalid leave application");
+  if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid leave application"));
   const input = parsed.data;
   const start = parseDateOnly(input.startDate)!;
   const end = parseDateOnly(input.endDate)!;

@@ -1,0 +1,243 @@
+1
+00:00:00,500 --> 00:00:17,550
+Namaste! Ye Nypun HRMS ka poora tutorial hai. Har module usi order mein — pehle setup, phir roz ka kaam, aakhir mein salary aur billing. Har chapter ke shuru mein bataenge ki wo pichhle chapter se kaise juda hai.
+
+2
+00:00:19,400 --> 00:00:35,210
+4 roles: Admin sab kuch badal sakta hai. HR employees, leave aur approvals sambhalta hai. Manager team ki leave aur OT approve karta hai. Employee sirf apni attendance, leave aur payslip dekhta hai.
+
+3
+00:00:36,816 --> 00:00:49,006
+Admin se login karte hain. Left menu mein saare modules hain. Setup Settings se shuru hota hai — chaliye Chapter 1 mein Settings kholte hain.
+
+4
+00:00:52,256 --> 00:01:05,506
+Chapter 1: Company setup. Company profile, department, designation, location aur geo-fence, leave types aur holidays. Aage har employee inhi se judega — isliye ye sabse pehle.
+
+5
+00:01:07,356 --> 00:01:22,376
+Upar Company card: naam, timezone, week-off din. Timezone se attendance ka din badalta hai. Geo-fence checkbox ON karte hain — ab location ke bahar se mobile punch nahi lagega.
+
+6
+00:01:23,990 --> 00:01:36,490
+Neeche Organization setup — yahan har cheez add karte hi turant save hoti hai. Add department: naam Packaging, code PACK. Code filters aur reports mein dikhta hai.
+
+7
+00:01:40,350 --> 00:01:51,690
+Add designation: Packing Supervisor, level 3. Level 1 sabse ooncha pad (jaise Plant Manager). Employee banate waqt yahi department aur designation chune jaenge.
+
+8
+00:01:55,549 --> 00:02:09,409
+Add location: Plant 2 — Chakan, address. 'Use this device's location' se latitude/longitude apne aap bharta hai. Radius 300 m — isi daayre ke andar se mobile check-in hoga.
+
+9
+00:02:12,659 --> 00:02:27,619
+Leave types: CL, EL, SL, Comp Off pehle se hain. Marriage Leave jodte hain: code ML, saal mein 3 din, paid. Unpaid leave payroll mein LOP banti hai; carry forward se bachi chhutti agle saal jaati hai.
+
+10
+00:02:30,869 --> 00:02:42,769
+Holiday calendar: Makar Sankranti, 14 January, paid. Paid holiday par absent nahi lagta, leave mein nahi gina jaata, aur us din kaam karne par OT holiday rate se milta hai.
+
+11
+00:02:46,885 --> 00:02:59,075
+Chapter 2: Rules. Late rule, Overtime rule aur Payroll rule — yahi teen engine attendance ko salary mein badalte hain. Ye upar ke 'Save settings' button se save hote hain.
+
+12
+00:03:00,925 --> 00:03:20,445
+OT engine: shift se zyada kaam apne aap OT. Weekday 1.5x, week-off/holiday 2x. 30 min se kam OT chhoda jaata hai, 15 min mein round, din/hafte/mahine ki limit. Pre-approval ON ho to bina manzoori OT paise mein nahi judta.
+
+13
+00:03:22,058 --> 00:03:39,678
+Late engine: 10 min grace tak late nahi. 3 late marks par half-day LOP. Deduction: none, per minute ya per late-mark ₹100. 5 marks par HR ko alert. Regularization ki permission bhi yahin.
+
+14
+00:03:41,302 --> 00:03:59,932
+Payroll engine: 26 working days aur 8 ghante se daily/hourly rate. India preset: PF 12% (₹15,000 ceiling tak), ESI ₹21,000 gross tak, PT aur TDS apne aap. Badlaav ke baad 'Save settings'.
+
+15
+00:04:02,138 --> 00:04:13,678
+Chapter 3: Shifts. Shift se tay hota hai kab late, kab half-day, aur OT kab se. Chapter 2 ke rules isi shift ke time par lagte hain.
+
+16
+00:04:15,528 --> 00:04:26,688
+Har shift ka card: time, grace, hafte ke din, kitne logon ko di gayi. Chaand icon = night shift, OT mein night premium.
+
+17
+00:04:28,303 --> 00:04:44,123
+New shift: Packing General, code PG, 9 se 6. Grace 10 min (9:10 tak late nahi). Break 60 min ghatta hai — 8 ghante ke baad OT. Aadhe se kam kaam = half-day.
+
+18
+00:04:47,373 --> 00:05:01,973
+Shift do tarah: employee banate waqt Default shift, aur 'Assign shift' se kisi tareekh se alag shift (rotation). Roster wali shift default se upar maani jaati hai.
+
+19
+00:05:05,223 --> 00:05:16,183
+Chapter 4: Employees. Department, designation, location aur shift — sab yahan employee se judte hain. Aur yahin se uska login banta hai.
+
+20
+00:05:18,033 --> 00:05:28,223
+Employee list: naam/code/email se search, department aur status filter, Export CSV. Har line par View, Edit, Exit.
+
+21
+00:05:30,099 --> 00:05:41,309
+Add employee: Sneha Kulkarni, email, phone, employee code. Joining date apne aap aaj ki. Isi email se Sneha ka login banega.
+
+22
+00:05:44,559 --> 00:05:57,409
+Department Packaging, designation Packing Supervisor, location Plant 2 — Chakan (geo-fence yahi), default shift Packing General. Monthly gross ₹32,000 — payroll isi se.
+
+23
+00:05:59,030 --> 00:06:12,930
+Save karte hi login ban jaata hai. Temporary password sirf ek baar dikhta hai — Sneha ko dein. Pehle login par naya password banana hoga. Bhoolne par Admin Settings se reset.
+
+24
+00:06:14,541 --> 00:06:27,321
+View = poori profile. Edit = department, salary, shift, status. Exit = aakhri tareekh, login turant band, uske baad ke din payroll mein nahi.
+
+25
+00:06:30,571 --> 00:06:42,151
+Chapter 5: Employee ka mobile. Sneha phone ke browser mein yahi website kholti hai (Home screen par app ki tarah bhi). Chapter 4 ka login yahan kaam aata hai.
+
+26
+00:06:44,001 --> 00:06:54,501
+Sneha email + temporary password se login karti hai. Seedha 'Change password' screen. Naya password banane ke baad hi app khulta hai.
+
+27
+00:06:57,751 --> 00:07:14,231
+Check-in dabate hi phone ki location. Sneha Chakan plant ke 300 m ke andar — punch laga. Shift 9 baje, grace ke baad aayi — Late mark apne aap. Bahar se punch = mana.
+
+28
+00:07:15,867 --> 00:07:28,787
+Leave: saare balances, Marriage Leave ke 3 din bhi. Apply leave: type, tareekh, kaaran. Week-off aur holiday nahi gine jaate. Request manager ke paas pending.
+
+29
+00:07:32,037 --> 00:07:45,817
+Ab purane employee Vikram ka phone. Kal punch galat laga tha. Regularize: tareekh, sahi in/out time, kaaran. Future date ka regularization nahi hota.
+
+30
+00:07:49,067 --> 00:07:58,287
+Chapter 6: Attendance — HR ki nazar se. Mobile ke saare punches, late/half-day status, aur Vikram ki regularization request.
+
+31
+00:08:00,137 --> 00:08:12,057
+Records: din, shift, in, out, status, worked, OT. Sneha ka aaj ka punch LATE status ke saath upar. Upar se mahina badal sakte hain.
+
+32
+00:08:13,673 --> 00:08:29,043
+Vikram ki request: Approve = us din ka record naye time se, late aur OT dobara gine jaate hain. Reject = kuch nahi badalta. Payroll ho chuke mahine mein badlaav nahi.
+
+33
+00:08:32,997 --> 00:08:40,557
+Chapter 7: Leave approval. Sneha ne Chapter 5 mein jo leave maangi thi, ab Manager ya HR approve karega.
+
+34
+00:08:42,407 --> 00:08:54,397
+Pending approvals mein Sneha ki Marriage Leave. Approve = balance pending se used, un dinon ki attendance ON_LEAVE, payroll mein paid din.
+
+35
+00:08:56,015 --> 00:09:08,005
+Niyam: overlap request nahi banti, balance se zyada nahi, payroll lock mahine ki leave nahi badalti, approved leave sirf HR/Admin cancel kar sakta hai.
+
+36
+00:09:09,614 --> 00:09:20,344
+Chapter 8: Overtime. Chapter 2 ke OT rules + Chapter 3 ki shift = har punch se OT. Yahan approve hota hai.
+
+37
+00:09:22,194 --> 00:09:34,694
+Upar mahine ka OT aur limit, OT policy card. Neeche tareekh, type (weekday/week-off/holiday/night), minutes, multiplier, status. 'Auto-detected' = punch se apne aap bana.
+
+38
+00:09:37,944 --> 00:09:50,224
+Pehle se pata ho (urgent order) to 'Request overtime': tareekh, minutes, kaaran — pehle hi manzoori. Kal ke liye 2 ghante ki request bhejte hain.
+
+39
+00:09:53,474 --> 00:10:07,594
+Request ab PENDING — Manager approve ya reject karta hai. Manager/HR apna khud ka OT approve nahi kar sakte. Approved OT hi payroll mein (hourly rate × multiplier) paisa banta hai.
+
+40
+00:10:09,204 --> 00:10:17,734
+Chapter 9: Payroll. Salary + attendance + leave + OT + rules = payslip.
+
+41
+00:10:19,584 --> 00:10:33,524
+Mahina chunein. Chaalu mahina khatam hone ke baad hi run hota hai — pichhla mahina November chunkar 'Run payroll'. Run ke baad us mahine ki attendance, leave, OT lock.
+
+42
+00:10:35,136 --> 00:10:47,336
+Har line: paid days, LOP days, gross, OT pay, deductions, net pay. Upar run ka total. 'Export CSV' = bank/accountant ke liye poori sheet.
+
+43
+00:10:48,938 --> 00:11:03,868
+Payslip: earnings (basic, OT), deductions (LOP, late, PF, ESI, PT, TDS) alag-alag. Print = PDF. Employee apni payslip phone par dekhta hai.
+
+44
+00:11:11,742 --> 00:11:17,562
+Chapter 10: Reports & Dashboard — ab tak ka saara data summary mein.
+
+45
+00:11:19,412 --> 00:11:35,852
+3 tabs: Attendance, Late, Overtime. Mahina badlein, CSV download. Late report wahi grace maanti hai jo payroll — number milte hain. AI insights ke liye server par AI key chahiye.
+
+46
+00:11:37,468 --> 00:11:47,418
+Dashboard: aaj ki haaziri, late, chhutti par, pending approvals, OT, trend chart. Announcements bhi yahin.
+
+47
+00:11:50,668 --> 00:12:04,088
+Chapter 11: Invoices. Manpower/service bill ke liye GST invoice yahin — agle chapter mein Tally mein. Billing details Settings ke Billing card se.
+
+48
+00:12:05,938 --> 00:12:22,158
+Add client: ledger code, naam, Customer, GSTIN, state. GSTIN ke pehle 2 ank = rajya → CGST+SGST ya IGST. Har client Tally mein Sundry Debtors ledger.
+
+49
+00:12:25,408 --> 00:12:38,868
+New invoice: client, date, due date. Line: description, HSN/SAC, qty, rate, GST. '+ Add line' se aur lines. Total aur round-off server par.
+
+50
+00:12:45,771 --> 00:12:58,971
+Save = DRAFT (badal/delete kar sakte hain). Issue = final number, Tally sync ke liye ready. PDF client ko bhejein, paisa aane par 'Mark paid'.
+
+51
+00:13:00,579 --> 00:13:08,349
+Chapter 12: Tally. Chapter 11 ke issued invoices yahan se Sales voucher banke TallyPrime mein.
+
+52
+00:13:10,199 --> 00:13:27,619
+Billing & Tally card: endpoint (port 9000), Tally company ka sahi naam, ledger names. Educational mode mein sirf 1, 2, 31 tareekh — tick karne par voucher unhi tareekhon par, asli tareekh narration mein.
+
+53
+00:13:29,237 --> 00:13:44,697
+Tally sync tab: abhi Tally band — connection failed. Tally kholein, Connectivity mein port 9000 ON, 'Re-check'. Phir 'Push masters' = ledgers, 'Push pending vouchers' = invoices.
+
+54
+00:13:47,947 --> 00:14:03,827
+Tally doosre PC par ho to Masters XML / Vouchers XML download → Tally: Gateway → Import Data. Synced invoice dobara nahi jaata. Jawab saaf na ho to Day Book dekhkar 'Found / Not in Tally'.
+
+55
+00:14:05,450 --> 00:14:12,160
+Chapter 13: Users & announcements. Kaun kya dekh sakta hai, aur poori company tak sandesh.
+
+56
+00:14:14,010 --> 00:14:29,940
+User access: role badlein (Employee/Manager/HR/Admin). 'Active' hatane se login turant band. 'Reset password' = naya temporary password. Har request par dobara check.
+
+57
+00:14:31,569 --> 00:14:42,189
+New announcement: title + message → Publish — sabke dashboard par. AI key ho to points se AI draft bhi.
+
+58
+00:14:45,439 --> 00:14:56,339
+Chapter 14: Platform admin. Kai companies ko software dete hain to nayi company yahan se banti hai — uska admin Chapter 1 se setup shuru karta hai.
+
+59
+00:14:58,189 --> 00:15:10,619
+Platform login alag page par. Saari companies dikhti hain. Nayi company: naam, code, admin email, plan aur trial days. Banate hi admin ka temporary password.
+
+60
+00:15:14,241 --> 00:15:25,531
+Nayi company mein CL, EL, SL pehle se. Har company ka data poori tarah alag. Ab uska admin login karke Chapter 1 se setup karega.
+
+61
+00:15:27,149 --> 00:15:39,879
+Bas! Order yaad rakhein: Setup → Rules → Shifts → Employees → roz ki attendance, leave, OT → mahine ke aakhir mein Payroll, Reports, Invoices, Tally. Dhanyavaad — Nypun HRMS.

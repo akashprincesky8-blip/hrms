@@ -4,6 +4,18 @@ import { sessionSecret } from "@/lib/session-secret";
 
 const SESSION_COOKIE = "nupurhrms_session";
 
+/**
+ * Pages whose data APIs refuse some roles. Sending those roles to the
+ * dashboard avoids half-rendered pages full of 403 errors; the APIs remain
+ * the real authorization boundary (roles are re-checked there on every call).
+ */
+const PAGE_ROLES: [prefix: string, roles: string[]][] = [
+  ["/employees", ["ADMIN", "HR", "MANAGER"]],
+  ["/reports", ["ADMIN", "HR", "MANAGER"]],
+  ["/invoices", ["ADMIN", "HR", "MANAGER"]],
+  ["/settings", ["ADMIN", "HR", "MANAGER"]],
+];
+
 async function sessionClaims(req: NextRequest) {
   const token = req.cookies.get(SESSION_COOKIE)?.value;
   if (!token) return null;
@@ -34,6 +46,10 @@ export async function middleware(req: NextRequest) {
   }
   if (claims.mustChangePassword && pathname !== "/change-password") {
     return NextResponse.redirect(new URL("/change-password", req.url));
+  }
+  const rule = PAGE_ROLES.find(([prefix]) => pathname === prefix || pathname.startsWith(`${prefix}/`));
+  if (rule && !rule[1].includes(String(claims.role))) {
+    return NextResponse.redirect(new URL("/dashboard", req.url));
   }
   return NextResponse.next();
 }

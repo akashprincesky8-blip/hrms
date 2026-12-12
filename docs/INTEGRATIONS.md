@@ -1,11 +1,11 @@
 # Tally ERP Integration & GST Invoicing
 
-NupurHRMS can bill clients with GST-compliant invoices and move those sales
+Nypun HRMS can bill clients with GST-compliant invoices and move those sales
 into Tally — either as downloadable XML you import manually, or as a direct
 push to Tally's XML/HTTP server. The formats follow the public Tally XML
 connector conventions (`ENVELOPE → IMPORTDATA → REQUESTDATA → TALLYMESSAGE`),
 work with **Tally Prime 2.0/2.1** and **Tally.ERP 9**, and only carry data
-that exists in NupurHRMS's own tables.
+that exists in Nypun HRMS's own tables.
 
 > Nothing here files a GST return or posts to a government portal. Exports
 > are review files, not automatic submissions. An HTTP 200 from Tally is not
@@ -23,12 +23,28 @@ Admin → **Settings → Billing & Tally** (or `CompanySettings.billingJson`):
 | Invoice prefix | `INV-2026-27-0001` style numbering (Indian financial year) |
 | Tally endpoint | XML server URL, normally `http://localhost:9000` or `http://<tally-machine>:9000` |
 | Tally version | `prime2.1` (default), `prime2.0`, `erp9` (switches the XML namespace) |
-| Sales / CGST / SGST / IGST / Round Off ledgers | Ledger names written into imported vouchers — **they must already exist in the Tally company** |
+| Tally company | Exact name of the company to import into (`SVCURRENTCOMPANY`); blank = the company currently open in Tally |
+| Tally Educational mode | For unlicensed (Educational) Tally, which only accepts voucher dates on the **1st, 2nd and 31st** — see below |
+| Sales / CGST / SGST / IGST / Round Off ledgers | Ledger names written into imported vouchers. Missing ones can be created with **Push masters** |
 | Default GST rate | Pre-selected rate on new invoice lines |
 | Invoice terms | Footer text on the PDF |
 
-Optional env fallbacks for self-hosters: `TALLY_ENDPOINT`, `COMPANY_GSTIN`,
-`COMPANY_STATE_CODE`, `COMPANY_ADDRESS`.
+Optional env fallbacks for self-hosters: `TALLY_ENDPOINT`, `TALLY_COMPANY`,
+`TALLY_EDUCATION_MODE` (`"true"`), `COMPANY_GSTIN`, `COMPANY_STATE_CODE`,
+`COMPANY_ADDRESS`.
+
+### Tally Educational mode
+
+TallyPrime without a licence runs in *Educational mode* and rejects any voucher
+whose date is not the 1st, 2nd or 31st of a month (the import reply says
+`Voucher date is missing`). With **Tally Educational mode** switched on, each
+voucher is posted on the nearest allowed day **in the same month** (ties go to
+the earlier day; in 30-day months the 29th/30th move to the 2nd) and the real
+invoice date is kept in the voucher narration and `REFERENCE`, e.g.
+`Invoice INV-2026-27-0002 | invoice date 06-12-2026 (posted on 02-12-2026 for
+Tally Educational mode)`. Switch it off once Tally is licensed; nothing else
+changes. If a push fails with the date error while the mode is off, the error
+message suggests turning it on.
 
 ## 2. Workflow
 
@@ -40,7 +56,14 @@ Optional env fallbacks for self-hosters: `TALLY_ENDPOINT`, `COMPANY_GSTIN`,
    inter-state, grand total rounded to the rupee with the difference as
    round-off. Invoices start as **DRAFT** → **Issue** → **Mark paid** /
    **Cancel**. Download the PDF (GST tax invoice layout with amount in words).
-3. **Get the data into Tally** — either:
+3. **Check the connection** — the Tally sync tab shows whether the XML
+   server answers, which company is open, and which party / sales / GST
+   ledgers the pending vouchers need but Tally does not have yet.
+   **Push masters** creates only those missing ledgers (clients under Sundry
+   Debtors/Creditors, Sales under Sales Accounts, CGST/SGST/IGST under Duties &
+   Taxes with their GST duty head, Round Off under Indirect Expenses). A push
+   of vouchers is refused (`409`) while any ledger is missing.
+4. **Get the data into Tally** — either:
    - **Export XML** (`Masters XML` / `Vouchers XML` buttons) and use Tally's
      Gateway → Import Data; or
    - **Push** (`Push N pending voucher(s)`) to POST the XML straight to the
@@ -53,11 +76,20 @@ Optional env fallbacks for self-hosters: `TALLY_ENDPOINT`, `COMPANY_GSTIN`,
 - **Masters** (`?type=masters`): one `LEDGER` per active client —
   `Sundry Debtors` for customers, `Sundry Creditors` for vendors, with
   address, state, pincode, GSTIN and PAN.
+- **Masters** also include the Sales, GST and Round Off ledgers named in
+  Settings, so a fresh Tally company can import vouchers straight away.
 - **Vouchers** (`?type=vouchers&from=YYYY-MM-DD&to=YYYY-MM-DD`): one Sales
-  `VOUCHER` per issued invoice. Inventory lines carry the taxable
-  (net-of-discount) value; the party ledger is **debited** the rounded gross
-  total; Sales + CGST/SGST/IGST + Round Off are **credited** the balancing
-  amounts — so every voucher balances to the paisa. Dates are `YYYYMMDD`.
+  accounting voucher (`OBJVIEW="Accounting Voucher View"`) per issued
+  invoice, built from `ALLLEDGERENTRIES.LIST` with `ISDEEMEDPOSITIVE`: the
+  party ledger is **debited** the rounded gross total; Sales (taxable,
+  net-of-discount value) + CGST/SGST/IGST + Round Off are **credited** the
+  balancing amounts — so every voucher balances to the paisa. Dates are
+  `YYYYMMDD`; the invoice number goes into `VOUCHERNUMBER` and `REFERENCE`
+  (Tally may renumber vouchers when its numbering is automatic) and a line
+  summary into the narration.
+- A push counts as successful only when Tally reports created/altered
+  vouchers; a reply with `ERRORS`/`EXCEPTIONS` or zero imports returns `502`
+  with Tally's line errors and releases the sync claim so it can be retried.
 
 Caps that keep exports safe: 92 days per voucher request, 500 invoices,
 100 lines per invoice, 5 MB XML, 500 master rows. Oversized requests return

@@ -114,16 +114,37 @@ export function addCalendarDays(date: Date, days: number): Date {
   return result;
 }
 
-export function fmtTime(d?: string | Date | null): string {
+// A fixed locale keeps server-rendered and browser-rendered text identical
+// (the runtime default differs between Node and each browser, which caused
+// React hydration mismatches) and gives Indian-style dates: 12 Dec 2026.
+const DISPLAY_LOCALE = "en-IN";
+
+/** Clock time of an instant, e.g. "09:05 AM"; pass the company timezone when known. */
+export function fmtTime(d?: string | Date | null, timeZone?: string): string {
   if (!d) return "—";
   const date = typeof d === "string" ? new Date(d) : d;
-  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (Number.isNaN(date.getTime())) return "—";
+  return date.toLocaleTimeString(DISPLAY_LOCALE, { hour: "2-digit", minute: "2-digit", hour12: true, ...(timeZone ? { timeZone } : {}) }).toUpperCase();
 }
 
+/** Calendar date (stored at UTC midnight), e.g. "12 Dec 2026". */
 export function fmtDate(d?: string | Date | null): string {
   if (!d) return "—";
   const date = typeof d === "string" ? new Date(d) : d;
-  return date.toLocaleDateString([], { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" });
+  if (Number.isNaN(date.getTime())) return "—";
+  return date.toLocaleDateString(DISPLAY_LOCALE, { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" });
+}
+
+/**
+ * Calendar date of a moment in time (createdAt, syncedAt...). fmtDate pins
+ * UTC because date-only values are stored as UTC midnight; for real
+ * timestamps that would show the previous day between 00:00 and 05:30 IST.
+ */
+export function fmtInstantDate(d?: string | Date | null, timeZone?: string): string {
+  if (!d) return "—";
+  const date = typeof d === "string" ? new Date(d) : d;
+  if (Number.isNaN(date.getTime())) return "—";
+  return date.toLocaleDateString(DISPLAY_LOCALE, { day: "2-digit", month: "short", year: "numeric", ...(timeZone ? { timeZone } : {}) });
 }
 
 export function fmtMinutes(mins: number): string {

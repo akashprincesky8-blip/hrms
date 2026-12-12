@@ -1,7 +1,7 @@
 import { db } from "@/lib/db";
 import { getCompanySettings } from "@/lib/attendance";
 import { addCalendarDays, dateOnlyInTimeZone, monthEnd, monthStart } from "@/lib/utils";
-import { aggregateLateMonth } from "@/lib/rules";
+import { aggregateLateMonth, effectiveLateMinutes, graceMinutesForShift } from "@/lib/rules";
 
 export type ReportType = "attendance" | "late" | "overtime";
 
@@ -11,7 +11,10 @@ export async function buildReportRows(companyId: string, month: string, type: Re
   const end = monthEnd(month);
   const lastDay = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate()));
   const today = dateOnlyInTimeZone(new Date(), settings.timezone);
-  const cutoff = lastDay < today ? lastDay : today;
+  // Today is still in progress: a day without a punch only counts as absent
+  // once it is over (explicit ABSENT records for today still count).
+  const yesterday = addCalendarDays(today, -1);
+  const cutoff = lastDay < yesterday ? lastDay : yesterday;
 
   const [employees, attendance, logs, holidays] = await Promise.all([
     db.employee.findMany({
@@ -21,7 +24,7 @@ export async function buildReportRows(companyId: string, month: string, type: Re
     }),
     db.attendanceRecord.findMany({
       where: { companyId, date: { gte: start, lte: end } },
-      select: { employeeId: true, status: true, lateMinutes: true, workedMinutes: true, otMinutes: true, date: true },
+      select: { employeeId: true, status: true, lateMinutes: true, workedMinutes: true, otMinutes: true, date: true, shiftType: { select: { graceMinutes: true } } },
     }),
     type === "overtime" ? db.overtimeLog.findMany({
       where: { companyId, date: { gte: start, lte: end } },
@@ -29,6 +32,10 @@ export async function buildReportRows(companyId: string, month: string, type: Re
     }) : Promise.resolve([]),
     db.holiday.findMany({ where: { companyId, date: { gte: start, lte: end } }, select: { date: true, isPaid: true } }),
   ]);
+  // Same grace as payroll (src/lib/attendance.ts): the shift's own grace
+  // when the record has a shift, else the company late-rule grace.
+  const lateAfterGrace = (record: { lateMinutes: number; shiftType: { graceMinutes: number } | null }) =>
+    effectiveLateMinutes(record.lateMinutes, graceMinutesForShift(record.shiftType?.graceMinutes, settings.lateRules.graceMinutes));
   const attendanceByEmployee = new Map<string, typeof attendance>();
   for (const record of attendance) {
     const list = attendanceByEmployee.get(record.employeeId) ?? [];
@@ -62,7 +69,7 @@ export async function buildReportRows(companyId: string, month: string, type: Re
     const base = { employeeCode: employee.employeeCode, name: `${employee.firstName} ${employee.lastName}`, department: employee.department?.name };
 
     if (type === "late") {
-      const effective = records.map((record) => Math.max(0, record.lateMinutes - settings.lateRules.graceMinutes));
+      const effective = records.map(lateAfterGrace);
       const summary = aggregateLateMonth(effective, settings.lateRules, 0);
       rows.push({ ...base, lateMarks: summary.lateMarks, totalLateMinutes: summary.totalLateMinutes, halfDayTriggered: summary.halfDayTriggered, escalation: summary.escalation });
     } else if (type === "overtime") {
@@ -80,7 +87,7 @@ export async function buildReportRows(companyId: string, month: string, type: Re
         // Count by effective late minutes, not status alone: a HALF_DAY
         // record (worked <50%) can also carry late minutes, and payroll
         // deducts on minutes — the summary should agree with the late report.
-        lateMarks: records.filter((record) => Math.max(0, record.lateMinutes - settings.lateRules.graceMinutes) > 0).length,
+        lateMarks: records.filter((record) => lateAfterGrace(record) > 0).length,
         otHours: Math.round((otMinutes / 60) * 10) / 10,
         totalWorkedHours: Math.round((workedMinutes / 60) * 10) / 10,
       });

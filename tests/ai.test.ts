@@ -80,7 +80,7 @@ describe("prompt builders", () => {
       today: "2026-12-06",
       facts: ["Active employees: 42", "Next holiday: Republic Day on 2027-01-26"],
     });
-    expect(s).toContain("Nupur AI");
+    expect(s).toContain("Nypun AI");
     expect(s).toContain("Sunrise Textiles");
     expect(s).toContain("EMPLOYEE");
     expect(s).toContain("Active employees: 42");

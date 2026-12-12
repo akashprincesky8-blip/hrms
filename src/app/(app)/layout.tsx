@@ -12,7 +12,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
         name: session.name,
         role: session.role,
         email: session.email,
-        company: "NupurHRMS",
+        company: session.companyName || "Nypun HRMS",
       }}
     >
       {children}

@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import bcrypt from "bcryptjs";
 import { db } from "@/lib/db";
-import { handle, requireAuth, jsonError } from "@/lib/api";
+import { handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { dateOnlySchema, parsePagination, paginationMeta } from "@/lib/validation";
 import { parseDateOnly } from "@/lib/utils";
 import { writeAudit } from "@/lib/audit";
@@ -70,7 +70,7 @@ const createSchema = z.object({
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR"]);
   const parsed = createSchema.safeParse(await req.json().catch(() => null));
-  if (!parsed.success) return jsonError(parsed.error.issues[0]?.message || "Invalid data");
+  if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid data"));
   const input = parsed.data;
   const email = input.email.toLowerCase();
 

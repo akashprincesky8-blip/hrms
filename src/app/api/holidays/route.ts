@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { handle, requireAuth, jsonError } from "@/lib/api";
+import { handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { dateOnlySchema } from "@/lib/validation";
 import { currentMonth, parseDateOnly } from "@/lib/utils";
 import { getCompanySettings } from "@/lib/attendance";
@@ -36,7 +36,7 @@ const createSchema = z.object({
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR"]);
   const parsed = createSchema.safeParse(await req.json().catch(() => null));
-  if (!parsed.success) return jsonError(parsed.error.issues[0]?.message || "Invalid holiday");
+  if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid holiday"));
 
   const d = parsed.data;
   const date = parseDateOnly(d.date)!;

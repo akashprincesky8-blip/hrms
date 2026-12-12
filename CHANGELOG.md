@@ -1,10 +1,96 @@
 # Changelog
 
-All notable changes to NupurHRMS are documented here. Format based on
+All notable changes to Nypun HRMS are documented here. Format based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 semver-ish with `0.x` while the product is in MVP.
 
-## [Unreleased] — Security & correctness hardening
+## [Unreleased] — Nypun HRMS rename, Tally Educational mode, flow fixes
+
+### Changed
+
+- **Renamed to Nypun HRMS** (UI, emails `@nypunhrms.dev`, employee codes
+  `NYP###`, package `nypun-hrms`). Database names, cookie names and the
+  licence holder are unchanged.
+- **Tally vouchers are accounting vouchers** (`ALLLEDGERENTRIES.LIST` with
+  `ISDEEMEDPOSITIVE`) and carry the invoice number in `REFERENCE`; imports
+  are checked for created/altered counts, errors and exceptions.
+
+### Added
+
+- **Tally Educational mode** (Settings → Billing & Tally or
+  `TALLY_EDUCATION_MODE`): posts vouchers on the 1st/2nd/31st that
+  unlicensed TallyPrime accepts, keeping the real invoice date in the
+  narration. Target company via `Tally company` / `TALLY_COMPANY`.
+- **Push masters** (`POST /api/tally/masters`, ADMIN/HR): creates only the
+  party, Sales, GST and Round Off ledgers missing from Tally; vouchers are
+  refused with `409` until they exist. Status shows the open company and
+  missing ledgers; the invoices page gains a reconciliation card.
+- `npm run demo -- --prod` runs the demo as a production build.
+- **Settings → Locations & geo-fence** and **Settings → Leave types**:
+  add / edit / delete plants (with "use this device's location" and a
+  25–5000 m radius) and leave types (quota, monthly accrual, carry forward,
+  encashable, paid, document needed). New APIs `/api/locations` and
+  `/api/leave/types` (ADMIN/HR); deleting a location with employees or a
+  leave type with requests/balances is refused with `409`. New
+  organizations start with CL / EL / SL.
+- Settings is ordered in setup order (Organization setup first, then the
+  rule engines) with headings that say what saves instantly and what needs
+  **Save settings**.
+- Shift creation asks for grace and break minutes.
+- The holiday calendar has a year selector; adding next year's holiday
+  switches to that year instead of the holiday vanishing from the list.
+- The Leave page lists every leave type with its projected opening balance
+  (previously a new employee saw "No leave balances" until they applied).
+- Invoice line items have column headings (Description, HSN/SAC, Qty,
+  Rate, GST).
+- Deep, chapter-wise Hinglish tutorial (15 chapters, one file per chapter
+  plus a full video with chapter markers).
+- Hinglish narrated walkthrough video, a platform-admin video and a
+  20-second teaser (replacing the old NupurHRMS videos).
+
+### Security
+
+- `npm audit` now reports **0 vulnerabilities** (was 21): zod 3 → 4.6,
+  Vitest 2 → 4.1 (+ coverage-v8), ESLint 8 → 9 with a flat config
+  (`eslint.config.mjs`), PostCSS inside Next pinned to the patched release
+  via `overrides`, and Prisma's config dependencies (`effect`,
+  `deepmerge-ts`) overridden to fixed versions.
+- Validation errors now name the field (`Email is required`,
+  `Date of joining: Date must be in YYYY-MM-DD format`) instead of zod's
+  generic text.
+- `npm test` / `npm run test:coverage` start Vitest through
+  `scripts/vitest.mjs`, which normalises the Windows drive letter (Vitest 4
+  fails every suite when the shell reports `c:` instead of `C:`). Coverage
+  floors were re-baselined for Vitest 4's AST-aware branch counting.
+
+### Fixed
+
+- Regularization requests for future check-out times or days before the
+  date of joining are refused (approving one used to create future
+  attendance); the date picker stops at today.
+- Managers and HR can no longer approve or reject their own leave,
+  overtime or regularization (admins still can).
+- Late report and attendance summary use the shift's own grace period,
+  like payroll, so late-mark counts match.
+- Leave-type quantities are returned as numbers, not decimal strings.
+- Phone layout of the attendance punch card no longer squeezes the
+  check-in status into a narrow column.
+- Typing in any modal form lost focus after every keystroke (the dialog
+  re-focused itself on each render).
+- Add employee failed with "Date must be in YYYY-MM-DD format" unless a
+  joining date was picked (now defaults to today); salary field showed a
+  leading `0`.
+- Timestamps (Tally activity, notifications, announcements, payslip
+  "Generated") showed the previous day between 00:00 and 05:30 IST; the
+  Tally sync "from" date had the same UTC slip.
+- Reports counted the current, unfinished day as absent.
+- Demo seed: attendance now starts on the 1st of the previous month and
+  follows the company's single weekly off, so the demo payroll no longer
+  shows phantom loss-of-pay days; timestamps are seeded in company time.
+- Attendance/dashboard times use the company timezone; employees opening
+  restricted pages by URL are redirected to the dashboard.
+
+## [Unreleased, earlier] — Security & correctness hardening
 
 ### Added
 
@@ -110,18 +196,18 @@ semver-ish with `0.x` while the product is in MVP.
 - CSP, `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy` and
   `Permissions-Policy` headers on every route; production CSP drops `unsafe-eval`.
 
-## [0.3.0] — Nupur AI (GLM-powered features)
+## [0.3.0] — Nypun AI (GLM-powered features)
 
 ### Added
 
-- **Nupur AI assistant** — floating chat on every page, grounded in a
+- **Nypun AI assistant** — floating chat on every page, grounded in a
   role-scoped live data snapshot (own attendance/leave for employees;
   headcount, today's attendance, pending approvals, OT hours, departments
   and announcements for approvers). English / Hindi / Hinglish.
 - **`POST /api/ai/assistant`** — validated, rate-limited (10/min) chat
   endpoint; system prompt carries only data the caller's role may see.
 - **Announcement writer** — Admin/HR type key points + tone
-  (formal / friendly / urgent / celebratory) and Nupur AI drafts a polished
+  (formal / friendly / urgent / celebratory) and Nypun AI drafts a polished
   title + body into the publish form; publishing stays manual.
 - **`POST /api/ai/announcement`** — drafts return strict JSON, validated and
   length-clamped before reaching the UI (5/min).

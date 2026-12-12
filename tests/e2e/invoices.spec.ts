@@ -5,8 +5,8 @@ test.describe.serial("Invoices & Tally", () => {
   test("seeded invoices and clients are listed", async ({ page }) => {
     await page.goto("/invoices");
     await expect(page.locator("main").getByText("Invoices & Tally")).toBeVisible();
-    // seed created three invoices with INV- prefix numbers
-    await expect(page.getByText(/INV-\d{4}-\d{4}/).first()).toBeVisible();
+    // seed created three invoices numbered like the app does (INV-2026-27-0001)
+    await expect(page.getByText(/INV-\d{4}-\d{2}-\d{4}/).first()).toBeVisible();
     // and the seeded client shows in the Clients tab
     await page.getByRole("tab", { name: "Clients" }).click();
     await expect(page.getByText("ACME-IND")).toBeVisible();

@@ -1,0 +1,59 @@
+1
+00:00:00,500 --> 00:00:09,830
+Namaste! Ye hai Nypun HRMS — manufacturing companies ke liye HR aur payroll software. Chaliye asli screen par poora flow dekhte hain.
+
+2
+00:00:11,156 --> 00:00:18,686
+Dashboard par aaj ki haaziri, late aane wale, chhutti par log, aur on-time vs late trend — ek hi nazar mein.
+
+3
+00:00:20,028 --> 00:00:26,878
+Attendance mein har punch ka time aur location dikhti hai. Shift aur grace time ke hisaab se late mark apne aap lagta hai.
+
+4
+00:00:28,195 --> 00:00:35,165
+Chhutti ki arzi yahan aati hai. HR ya manager ek click mein approve karte hain, balance apne aap update hota hai.
+
+5
+00:00:36,474 --> 00:00:40,294
+Overtime requests aur shift roster bhi yahin se manage hote hain.
+
+6
+00:00:42,627 --> 00:00:51,087
+Naya employee jodiye. Login bhi saath mein banta hai — ek baar ka temporary password dikhta hai, pehli login par badalna zaroori hai.
+
+7
+00:00:55,652 --> 00:01:04,042
+Payroll mein pichhla mahina select hai. Run payroll dabate hi PF, ESI, professional tax aur overtime sab auto-calculate.
+
+8
+00:01:05,350 --> 00:01:09,560
+Har employee ki payslip mein earnings aur deductions ki poori detail milti hai.
+
+9
+00:01:14,054 --> 00:01:21,304
+Invoices page par GST ke saath bill bante hain. Draft ko Issue kijiye — wo Tally mein bhejne ke liye ready.
+
+10
+00:01:22,619 --> 00:01:30,189
+Hamara local Tally Educational mode mein hai — sirf 1, 2 aur 31 tareekh ki entry leta hai. Settings mein Educational mode ON kijiye.
+
+11
+00:01:32,516 --> 00:01:38,486
+Tally connected hai, open company dikh rahi hai. Jo ledgers Tally mein nahi hain, 'Push masters' unhe bana deta hai.
+
+12
+00:01:40,936 --> 00:01:47,876
+Ab pending vouchers push kijiye. Voucher allowed date par post hota hai, asli invoice date narration mein rehti hai.
+
+13
+00:01:49,197 --> 00:01:55,807
+Reports mein har mahine ki attendance, late marks aur overtime ka data — CSV mein download.
+
+14
+00:01:57,129 --> 00:02:02,549
+Aur employees apne phone se hi location ke saath check-in karte hain, apni haaziri dekhte hain.
+
+15
+00:02:03,872 --> 00:02:08,762
+Nypun HRMS — haaziri se payroll aur Tally tak, sab ek jagah. Dhanyavaad!

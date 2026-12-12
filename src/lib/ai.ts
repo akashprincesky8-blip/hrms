@@ -1,5 +1,5 @@
 /**
- * Nupur AI — server-side helper for the GLM-powered features.
+ * Nypun AI — server-side helper for the GLM-powered features.
  *
  * Wraps z-ai-web-dev-sdk (backend only — never import from client code)
  * with a shared client, timeouts, and consistent error mapping. Pure
@@ -14,7 +14,7 @@ export interface AiChatMessage {
   content: string;
 }
 
-export const AI_UNAVAILABLE = "Nupur AI is temporarily unavailable. Please try again in a moment.";
+export const AI_UNAVAILABLE = "Nypun AI is temporarily unavailable. Please try again in a moment.";
 
 // ---------- Shared client (created once, reused across requests) ----------
 
@@ -154,14 +154,14 @@ export interface AssistantContext {
 /** System prompt for the in-app assistant; data comes from the caller's role-scoped DB snapshot. */
 export function assistantSystemPrompt(ctx: AssistantContext): string {
   return [
-    `You are Nupur AI, the built-in HR assistant of NupurHRMS for ${ctx.companyName}. Today is ${ctx.today}.`,
+    `You are Nypun AI, the built-in HR assistant of Nypun HRMS for ${ctx.companyName}. Today is ${ctx.today}.`,
     `The person you are talking to has the role: ${ctx.role}. You are given a fresh data snapshot below — trust it over anything you "know".`,
     "",
     "COMPANY DATA SNAPSHOT:",
     ...ctx.facts.map((f) => `- ${f}`),
     "",
     "Rules:",
-    "- Answer only questions about this company's HR data, policies visible in the data, and how to use NupurHRMS.",
+    "- Answer only questions about this company's HR data, policies visible in the data, and how to use Nypun HRMS.",
     "- Quote exact numbers from the snapshot when they are relevant; do not invent data you were not given.",
     "- If the answer is not in the snapshot, say what you cannot see and point to the right page (Dashboard, Attendance, Leave, Payroll, Reports, Settings).",
     "- Keep answers under 120 words. Short paragraphs or hyphen bullets. Be warm and professional.",

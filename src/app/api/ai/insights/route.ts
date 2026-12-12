@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { handle, requireAuth, jsonError } from "@/lib/api";
+import { handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { clientIp } from "@/lib/ratelimit";
 import { sharedRateLimit } from "@/lib/ratelimit-server";
 import { aiComplete, buildInsightsPrompt, type InsightType } from "@/lib/ai";
@@ -29,7 +29,7 @@ export const POST = handle(async (req: Request) => {
   }
 
   const parsed = insightsSchema.safeParse(await req.json().catch(() => null));
-  if (!parsed.success) return jsonError(parsed.error.issues[0]?.message || "Invalid request");
+  if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid request"));
 
   const rows = await buildReportRows(session.companyId, parsed.data.month, parsed.data.type);
   if (rows.length === 0) return jsonError("No report data for this month — generate insights after attendance exists");

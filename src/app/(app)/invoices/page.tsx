@@ -1,10 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { FileText, Plus, Users, RefreshCw, Download, CheckCircle2, XCircle, Receipt } from "lucide-react";
+import { FileText, Plus, Users, RefreshCw, Download, CheckCircle2, XCircle, Receipt, AlertTriangle, GraduationCap, Upload } from "lucide-react";
 import { api, post, patch, del } from "@/lib/client";
 import { Card, Badge, Spinner, Modal, Field, EmptyState, StatCard } from "@/components/ui";
-import { fmtMoney, fmtDate, todayISO } from "@/lib/utils";
+import { fmtMoney, fmtDate, todayISO, fmtInstantDate } from "@/lib/utils";
 import { GST_RATES } from "@/lib/billing";
 
 interface InvoiceRow {
@@ -43,6 +43,11 @@ interface TallyStatus {
   reachable: boolean;
   detail: string;
   version: string;
+  educationMode: boolean;
+  tallyCompany: string | null;
+  tallyCompanies: string[] | null;
+  missingLedgers: string[] | null;
+  pendingReconciliation: { id: string; number: string; tallySyncClaimId: string; tallySyncClaimedAt: string }[];
   supportedVersions: { code: string; name: string }[];
   config: { salesLedger: string; cgstLedger: string; sgstLedger: string; igstLedger: string; roundOffLedger: string; companyGstin: string | null };
   counts: { clients: number; syncableInvoices: number; pendingSync: number };
@@ -77,7 +82,10 @@ export default function InvoicesPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  // ADMIN and HR manage billing; only ADMIN may reconcile uncertain syncs.
   const [isAdmin, setIsAdmin] = useState(false);
+  const [isSuperAdmin, setIsSuperAdmin] = useState(false);
+  const [pushingMasters, setPushingMasters] = useState(false);
 
   // invoice create modal
   const [showCreate, setShowCreate] = useState(false);
@@ -98,7 +106,7 @@ export default function InvoicesPage() {
   const [syncFrom, setSyncFrom] = useState(() => {
     const d = new Date();
     d.setMonth(d.getMonth() - 1);
-    return d.toISOString().slice(0, 10);
+    return todayISO(d); // local calendar date; toISOString() would shift to UTC
   });
   const [syncTo, setSyncTo] = useState(todayISO());
   const [syncing, setSyncing] = useState(false);
@@ -106,10 +114,12 @@ export default function InvoicesPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
+      // Managers may read invoices and clients but not the Tally status, so
+      // a refused status call must not blank the whole page.
       const [inv, cl, tl] = await Promise.all([
         api<{ invoices: InvoiceRow[] }>("/api/invoices"),
         api<{ clients: ClientRow[] }>("/api/clients"),
-        api<TallyStatus>("/api/tally/status"),
+        api<TallyStatus>("/api/tally/status").catch(() => null),
       ]);
       setInvoices(inv.invoices);
       setClients(cl.clients);
@@ -124,7 +134,10 @@ export default function InvoicesPage() {
   useEffect(() => {
     load();
     api<{ user: { role: string } }>("/api/auth/me")
-      .then((d) => setIsAdmin(["ADMIN", "HR"].includes(d.user.role)))
+      .then((d) => {
+        setIsAdmin(["ADMIN", "HR"].includes(d.user.role));
+        setIsSuperAdmin(d.user.role === "ADMIN");
+      })
       .catch(() => setIsAdmin(false));
   }, [load]);
 
@@ -250,13 +263,48 @@ export default function InvoicesPage() {
     setError(null);
     setSuccess(null);
     try {
-      const res = await post<{ pushed: number; numbers: string[]; message: string }>("/api/tally/sync", { from: syncFrom, to: syncTo });
-      setSuccess(`Pushed ${res.pushed} voucher(s) to Tally (${res.numbers.join(", ")}). Verify the import inside Tally.`);
+      const res = await post<{ pushed: number; numbers: string[]; message: string; educationMode?: boolean }>("/api/tally/sync", { from: syncFrom, to: syncTo });
+      setSuccess(
+        `Pushed ${res.pushed} voucher(s) to Tally (${res.numbers.join(", ")}).` +
+          (res.educationMode ? " Educational mode: dates were posted on the 1st/2nd/31st; the real invoice date is in each narration." : "") +
+          " Verify the import inside Tally.",
+      );
       await load();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Sync failed");
+      const message = e instanceof Error ? e.message : "Sync failed";
+      await checkTally(); // refresh missing-ledger hints (clears messages)
+      setError(message);
     }
     setSyncing(false);
+  }
+
+  async function pushMasters() {
+    setPushingMasters(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      const res = await post<{ created: number; names: string[]; message: string }>("/api/tally/masters", {});
+      setSuccess(res.created ? `${res.message} (${res.names.join(", ")})` : res.message);
+      await checkTally();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Masters push failed");
+    }
+    setPushingMasters(false);
+  }
+
+  async function reconcile(claim: TallyStatus["pendingReconciliation"][number], outcome: "IMPORTED" | "NOT_IMPORTED") {
+    const question = outcome === "IMPORTED"
+      ? `Confirm that ${claim.number} is present in Tally's Day Book? It will be marked as synced.`
+      : `Confirm that ${claim.number} is NOT in Tally? It becomes pending again and the next push will send it.`;
+    if (!window.confirm(question)) return;
+    setError(null);
+    try {
+      await post("/api/tally/reconcile", { claimId: claim.tallySyncClaimId, invoiceIds: [claim.id], outcome });
+      setSuccess(`${claim.number} reconciled as ${outcome === "IMPORTED" ? "imported" : "not imported"}.`);
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Reconciliation failed");
+    }
   }
 
   function downloadExport(type: "masters" | "vouchers") {
@@ -324,7 +372,7 @@ export default function InvoicesPage() {
         <div className="space-y-3">
           <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
             <StatCard label="Invoices" value={invoices.length} />
-            <StatCard label="Billed total" value={fmtMoney(invoices.filter((i) => i.status !== "CANCELLED").reduce((a, i) => a + Number(i.total), 0))} tone="brand" />
+            <StatCard label="Billed total" value={fmtMoney(invoices.filter((i) => !["CANCELLED", "DRAFT"].includes(i.status)).reduce((a, i) => a + Number(i.total), 0))} tone="brand" hint="issued invoices, drafts excluded" />
             <StatCard label="Collected" value={fmtMoney(invoices.reduce((a, i) => a + Number(i.amountPaid), 0))} tone="green" />
             <StatCard label="Pending sync" value={tally?.counts.pendingSync ?? 0} tone={tally && tally.counts.pendingSync > 0 ? "amber" : "brand"} hint="issued, not yet pushed" />
           </div>
@@ -455,15 +503,43 @@ export default function InvoicesPage() {
                 <div className="min-w-0">
                   <p className="text-sm font-medium text-slate-700">{tally.endpoint}</p>
                   <p className="mt-1 text-xs text-slate-500">{tally.detail}</p>
+                  {tally.reachable && tally.tallyCompanies && (
+                    <p className="mt-1 text-xs text-slate-600">
+                      Open in Tally: <b>{tally.tallyCompanies.length ? tally.tallyCompanies.join(", ") : "no company loaded"}</b>
+                      {tally.tallyCompany ? <> · target: <b>{tally.tallyCompany}</b></> : null}
+                    </p>
+                  )}
                   <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-slate-500">
                     <Badge tone="brand">{tally.version}</Badge>
+                    {tally.educationMode && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 font-medium text-amber-700 ring-1 ring-amber-200">
+                        <GraduationCap size={12} /> Educational mode · dates 1 / 2 / 31
+                      </span>
+                    )}
                     <span>
                       Ledgers: {tally.config.salesLedger} · {tally.config.cgstLedger}/{tally.config.sgstLedger}/{tally.config.igstLedger} · {tally.config.roundOffLedger}
                     </span>
                   </div>
-                  <button onClick={checkTally} className="mt-3 flex items-center gap-1.5 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50">
-                    <RefreshCw size={13} /> Re-check connection
-                  </button>
+                  {tally.reachable && tally.missingLedgers && tally.missingLedgers.length > 0 && (
+                    <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                      <p className="flex items-center gap-1.5 font-semibold"><AlertTriangle size={13} /> {tally.missingLedgers.length} ledger(s) missing in Tally</p>
+                      <p className="mt-0.5">{tally.missingLedgers.join(", ")}</p>
+                      <p className="mt-0.5 text-amber-700">Vouchers cannot be imported until these exist. “Push masters” creates only the missing ones.</p>
+                    </div>
+                  )}
+                  {tally.reachable && tally.missingLedgers && tally.missingLedgers.length === 0 && (
+                    <p className="mt-2 flex items-center gap-1.5 text-xs text-green-700"><CheckCircle2 size={13} /> All party, sales and GST ledgers exist in Tally</p>
+                  )}
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button onClick={checkTally} className="flex items-center gap-1.5 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50">
+                      <RefreshCw size={13} /> Re-check connection
+                    </button>
+                    {isAdmin && tally.reachable && (
+                      <button onClick={pushMasters} disabled={pushingMasters} className="flex items-center gap-1.5 rounded-lg border border-brand-300 bg-brand-50 px-3 py-1.5 text-xs font-medium text-brand-700 hover:bg-brand-100 disabled:opacity-60">
+                        <Upload size={13} className={pushingMasters ? "animate-pulse" : ""} /> {pushingMasters ? "Pushing masters…" : "Push masters"}
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
               <p className="mt-3 rounded-md bg-slate-50 px-3 py-2 text-[11px] leading-relaxed text-slate-500">
@@ -483,7 +559,7 @@ export default function InvoicesPage() {
                   </Field>
                 </div>
                 {isAdmin ? (
-                  <button onClick={syncToTally} disabled={syncing} className="flex w-full items-center justify-center gap-2 rounded-lg bg-brand-600 px-3 py-2 text-sm font-medium text-white hover:bg-brand-700 disabled:opacity-60">
+                  <button onClick={syncToTally} disabled={syncing || tally.counts.pendingSync === 0} className="flex w-full items-center justify-center gap-2 rounded-lg bg-brand-600 px-3 py-2 text-sm font-medium text-white hover:bg-brand-700 disabled:opacity-60">
                     <RefreshCw size={15} className={syncing ? "animate-spin" : ""} /> {syncing ? "Pushing…" : `Push ${tally.counts.pendingSync} pending voucher(s)`}
                   </button>
                 ) : (
@@ -501,6 +577,21 @@ export default function InvoicesPage() {
               </div>
             </Card>
           </div>
+          {isSuperAdmin && tally.pendingReconciliation.length > 0 && (
+            <Card title="Needs reconciliation" subtitle="Tally's reply was unclear (timeout or partial import). Check the Day Book in Tally, then record what you found.">
+              <ul className="divide-y divide-slate-100 text-sm">
+                {tally.pendingReconciliation.map((c) => (
+                  <li key={c.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                    <span className="text-slate-700"><b>{c.number}</b> <span className="text-xs text-slate-500">claimed {fmtInstantDate(c.tallySyncClaimedAt)}</span></span>
+                    <span className="flex gap-2">
+                      <button onClick={() => reconcile(c, "IMPORTED")} className="rounded-md border border-green-300 bg-green-50 px-2 py-1 text-xs font-medium text-green-700 hover:bg-green-100">Found in Tally</button>
+                      <button onClick={() => reconcile(c, "NOT_IMPORTED")} className="rounded-md border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50">Not in Tally</button>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          )}
           <Card title="Recent Tally activity">
             {tally.recentLogs.length === 0 ? (
               <EmptyState title="No sync activity yet" />
@@ -511,7 +602,7 @@ export default function InvoicesPage() {
                     {l.status === "SUCCESS" ? <CheckCircle2 size={15} className="mt-0.5 shrink-0 text-green-600" /> : <XCircle size={15} className="mt-0.5 shrink-0 text-red-500" />}
                     <div>
                       <p className="text-slate-700">
-                        {l.kind.replace("_", " ")} · {l.voucherCount} item(s) · {fmtDate(l.createdAt)}
+                        {l.kind.replace(/_/g, " ")} · {l.voucherCount} item(s) · {fmtInstantDate(l.createdAt)}
                       </p>
                       {l.message && <p className="text-xs text-slate-500">{l.message}</p>}
                     </div>
@@ -551,6 +642,13 @@ export default function InvoicesPage() {
           </div>
           <div className="space-y-2">
             <p className="text-xs font-semibold uppercase tracking-wide text-slate-400">Line items</p>
+            <div className="grid grid-cols-12 gap-2 text-[11px] font-medium text-slate-500" aria-hidden>
+              <span className="col-span-5">Description</span>
+              <span className="col-span-2">HSN / SAC</span>
+              <span className="col-span-1">Qty</span>
+              <span className="col-span-2">Rate (₹)</span>
+              <span className="col-span-2">GST</span>
+            </div>
             {lines.map((l, i) => (
               <div key={i} className="grid grid-cols-12 items-end gap-2">
                 <div className="col-span-5">

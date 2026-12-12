@@ -24,7 +24,11 @@ test.describe("regularization review and designation creation", () => {
 
   test("approves and rejects submitted requests from Attendance", async ({ page, request }) => {
     const suffix = Date.now().toString();
-    const dates = ["2041-04-12", "2041-04-13"];
+    // Past days (regularization refuses future punches) before the seeded
+    // attendance window (1st of last month) but after every seeded joining
+    // date (>= 120 days ago), so no demo record is touched.
+    const daysAgo = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString().slice(0, 10);
+    const dates = [daysAgo(85), daysAgo(86)];
     const ids: string[] = [];
     let employeeId = "";
     try {

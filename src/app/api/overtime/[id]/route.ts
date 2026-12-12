@@ -26,6 +26,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   });
   if (!log) return jsonError("Overtime entry not found", 404);
   if (!["PENDING", "AUTO_DRAFT"].includes(log.status)) return jsonError("This overtime entry can no longer be reviewed", 409);
+  if (log.employeeId === session.employeeId && session.role !== "ADMIN") return jsonError("Your own request has to be reviewed by someone else", 403);
 
   const settings = await getCompanySettings(session.companyId);
   const holiday = await isHoliday(session.companyId, log.date);

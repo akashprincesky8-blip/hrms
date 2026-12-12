@@ -2,14 +2,14 @@ import type { Metadata, Viewport } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "NupurHRMS — Modern HR Platform",
+  title: "Nypun HRMS — Modern HR Platform",
   description:
-    "NupurHRMS is a modern, installable HRMS for every industry: attendance with geo punch-in, manufacturing-grade overtime and late-arrival engines, shifts, leave, payroll and more.",
+    "Nypun HRMS is a modern, installable HRMS for every industry: attendance with geo punch-in, manufacturing-grade overtime and late-arrival engines, shifts, leave, payroll and more.",
   manifest: "/manifest.json",
   appleWebApp: {
     capable: true,
     statusBarStyle: "default",
-    title: "NupurHRMS",
+    title: "Nypun HRMS",
   },
   icons: {
     icon: "/icons/icon-192.png",

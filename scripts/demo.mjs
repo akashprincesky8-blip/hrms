@@ -1,18 +1,32 @@
 /**
- * NupurHRMS zero-setup demo
+ * Nypun HRMS zero-setup demo
  * Boots an embedded PostgreSQL, pushes the schema, seeds a demo
  * manufacturing company with 30 days of attendance data, and starts
  * the Next.js dev server. No Docker or external database needed.
  *
- *   npm run demo
+ *   npm run demo              # next dev (hot reload)
+ *   npm run demo -- --prod    # next build + next start (fast; for demos/recordings)
  */
 import { spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
 
 const require = createRequire(import.meta.url);
 const root = process.cwd();
+
+/**
+ * Resolve a dependency's CLI entry point and run it with the current Node
+ * binary. Spawning "npx" directly fails on Windows (npx is a .cmd shim that
+ * Node will not execute without a shell), so this stays shell-free and
+ * cross-platform.
+ */
+function binArgs(pkg, args) {
+  const manifest = require(`${pkg}/package.json`);
+  const rel = typeof manifest.bin === "string" ? manifest.bin : manifest.bin[pkg];
+  return [path.join(path.dirname(require.resolve(`${pkg}/package.json`)), rel), ...args];
+}
 
 function ensureEmbeddedPostgres() {
   try {
@@ -50,28 +64,66 @@ async function main() {
   process.env.DATABASE_URL = "postgresql://nupurhrms:nupurhrms@localhost:55432/nupurhrms?schema=public";
   process.env.SESSION_SECRET ||= "demo-secret-not-for-production";
 
+  // Install scripts may be skipped (npm allowScripts / --ignore-scripts), so
+  // generate the Prisma client explicitly before anything imports it.
+  console.log("🧬 Generating Prisma client...");
+  const generate = spawnSync(process.execPath, binArgs("prisma", ["generate"]), { stdio: "inherit", cwd: root, env: process.env });
+  if (generate.status !== 0) {
+    // Another running Next server (e.g. a plain `next dev`) keeps the query
+    // engine DLL locked on Windows, so regenerating fails with EPERM. An
+    // already generated client is fine to use.
+    const generated = fs.existsSync(path.join(root, "node_modules", ".prisma", "client", "index.js"));
+    if (!generated) {
+      if (generate.error) console.error(generate.error);
+      await pg.stop();
+      process.exit(generate.status ?? 1);
+    }
+    console.warn("⚠  Could not regenerate the Prisma client (another server is probably running) — using the existing one.");
+  }
+
   console.log("📋 Applying database migrations...");
-  const migrate = spawnSync("npx", ["prisma", "migrate", "deploy"], { stdio: "inherit", cwd: root, env: process.env });
-  if (migrate.status !== 0) process.exit(migrate.status ?? 1);
+  const migrate = spawnSync(process.execPath, binArgs("prisma", ["migrate", "deploy"]), { stdio: "inherit", cwd: root, env: process.env });
+  if (migrate.status !== 0) {
+    if (migrate.error) console.error(migrate.error);
+    await pg.stop();
+    process.exit(migrate.status ?? 1);
+  }
 
   // PWA icons (reproducible, no binary assets in git)
   const iconsDir = path.join(root, "public", "icons");
   if (!fs.existsSync(path.join(iconsDir, "icon-192.png"))) {
-    spawnSync("node", ["scripts/make-icons.mjs"], { stdio: "inherit", cwd: root });
+    spawnSync(process.execPath, ["scripts/make-icons.mjs"], { stdio: "inherit", cwd: root });
   }
 
   console.log("🌱 Seeding demo data...");
-  const seed = spawnSync("npx", ["tsx", "prisma/seed.ts"], { stdio: "inherit", cwd: root, env: process.env });
+  const seed = spawnSync(process.execPath, binArgs("tsx", ["prisma/seed.ts"]), { stdio: "inherit", cwd: root, env: process.env });
   if (seed.status !== 0) {
+    if (seed.error) console.error(seed.error);
+    await pg.stop();
     process.exit(seed.status ?? 1);
   }
 
-  console.log("\n🚀 Starting NupurHRMS on http://localhost:3000\n");
-  console.log("   Sign in: admin@nupurhrms.dev / Admin@123  (Admin)");
-  console.log("            hr@nupurhrms.dev / Hr@123        (HR)");
-  console.log("            worker1@nupurhrms.dev / Worker@123 (Employee)\n");
+  console.log("\n🚀 Starting Nypun HRMS on http://localhost:3000\n");
+  console.log("   Sign in: admin@nypunhrms.dev / Admin@123  (Admin)");
+  console.log("            hr@nypunhrms.dev / Hr@123        (HR)");
+  console.log("            worker1@nypunhrms.dev / Worker@123 (Employee)\n");
 
-  const dev = spawn("npx", ["next", "dev"], { stdio: "inherit", cwd: root, env: process.env });
+  const prod = process.argv.includes("--prod");
+  if (prod) {
+    console.log("🏗  Building a production bundle (npm run demo -- --prod)...");
+    const build = spawnSync(process.execPath, binArgs("next", ["build"]), { stdio: "inherit", cwd: root, env: { ...process.env, NODE_ENV: "production" } });
+    if (build.status !== 0) {
+      await pg.stop();
+      process.exit(build.status ?? 1);
+    }
+  }
+  // Production mode refuses short/default session secrets, so a prod demo
+  // gets a random per-run secret (sessions reset when the demo restarts).
+  // It is for speed only — the seeded passwords make it unfit for real use.
+  const serverEnv = prod
+    ? { ...process.env, NODE_ENV: "production", SESSION_SECRET: process.env.SESSION_SECRET?.length >= 32 ? process.env.SESSION_SECRET : randomBytes(48).toString("base64") }
+    : process.env;
+  const dev = spawn(process.execPath, binArgs("next", [prod ? "start" : "dev"]), { stdio: "inherit", cwd: root, env: serverEnv });
 
   const shutdown = () => {
     dev.kill();

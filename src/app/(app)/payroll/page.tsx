@@ -4,7 +4,12 @@ import { useCallback, useEffect, useState } from "react";
 import { Banknote, Play, FileText, Download, Printer } from "lucide-react";
 import { api, post, del, downloadCsv } from "@/lib/client";
 import { Card, Badge, Spinner, Modal, EmptyState } from "@/components/ui";
-import { fmtMoney, currentMonth, fmtDate } from "@/lib/utils";
+import { fmtMoney, currentMonth, fmtInstantDate } from "@/lib/utils";
+
+function previousMonth(month: string): string {
+  const [y, m] = month.split("-").map(Number);
+  return m === 1 ? `${y - 1}-12` : `${y}-${String(m - 1).padStart(2, "0")}`;
+}
 
 interface Run {
   id: string;
@@ -24,6 +29,7 @@ interface Payslip {
   lateDeduction: string;
   totalDeductions: string;
   netPay: string;
+  payrollRun?: { month: string; status: string; processedAt: string | null };
   componentsJson: {
     lines?: { code: string; name: string; type: string; amount: number }[];
   } | null;
@@ -34,7 +40,11 @@ export default function PayrollPage() {
   const [runs, setRuns] = useState<Run[]>([]);
   const [payslips, setPayslips] = useState<Payslip[]>([]);
   const [isApprover, setIsApprover] = useState(false);
-  const [month, setMonth] = useState(currentMonth());
+  // Payroll runs only for months that have ended, so open on the latest
+  // closed month instead of the month still in progress.
+  const thisMonth = currentMonth();
+  const [month, setMonth] = useState(() => previousMonth(thisMonth));
+  const monthOpen = month >= thisMonth;
   const [loading, setLoading] = useState(true);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -114,8 +124,8 @@ export default function PayrollPage() {
           <input type="month" value={month} onChange={(e) => setMonth(e.target.value)} className="input w-44" />
           <button className="btn-secondary" onClick={exportCsv} disabled={payslips.length === 0}><Download size={15} /> Export CSV</button>
           {isApprover && (
-            <button className="btn-primary" onClick={runPayroll} disabled={running || !!monthRun}>
-              <Play size={15} /> {monthRun ? "Already run" : running ? "Running..." : "Run payroll"}
+            <button className="btn-primary" onClick={runPayroll} disabled={running || !!monthRun || monthOpen} title={monthOpen ? "Payroll can be run after the month ends" : undefined}>
+              <Play size={15} /> {monthRun ? "Already run" : monthOpen ? "Month in progress" : running ? "Running..." : "Run payroll"}
             </button>
           )}
         </div>
@@ -197,7 +207,7 @@ export default function PayrollPage() {
                 <div className="rounded-lg bg-slate-50 p-3"><p className="text-xs text-slate-500">LOP days</p><p className="font-bold">{selected.lopDays}</p></div>
                 <div className="rounded-lg bg-emerald-50 p-3"><p className="text-xs text-emerald-600">Net pay</p><p className="font-bold text-emerald-700">{fmtMoney(selected.netPay)}</p></div>
               </div>
-              <p className="hidden print:block"><b>NupurHRMS</b> · Payslip for {month} · {selected.employee.firstName} {selected.employee.lastName} ({selected.employee.employeeCode})</p>
+              <p className="hidden print:block"><b>Nypun HRMS</b> · Payslip for {month} · {selected.employee.firstName} {selected.employee.lastName} ({selected.employee.employeeCode})</p>
               <table className="w-full">
                 <thead><tr className="border-b"><th className="th">Component</th><th className="th text-right">Amount</th></tr></thead>
                 <tbody className="divide-y divide-slate-50">
@@ -213,7 +223,7 @@ export default function PayrollPage() {
                   </tr>
                 </tbody>
               </table>
-              <p className="text-[11px] text-slate-400">Generated {fmtDate(new Date())} · statutory deductions as per company payroll rules</p>
+              <p className="text-[11px] text-slate-400">Generated {fmtInstantDate(selected.payrollRun?.processedAt ?? new Date())} · statutory deductions as per company payroll rules</p>
             </div>
             <div className="flex justify-end print:hidden">
               <button className="btn-secondary" onClick={printPayslip}><Printer size={14} /> Print / Save PDF</button>

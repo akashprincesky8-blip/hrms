@@ -1,4 +1,4 @@
-# NupurHRMS — Module Specification
+# Nypun HRMS — Module Specification
 
 Legend: ✅ implemented in the MVP · 🔜 schema-ready, UI/flow on the roadmap
 

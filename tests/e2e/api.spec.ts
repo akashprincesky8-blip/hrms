@@ -38,13 +38,13 @@ test.describe("API smoke & authz (admin)", () => {
 
   test("login API issues a session cookie; logout clears it", async ({ request }) => {
     const loginRes = await request.post("/api/auth/login", {
-      data: { email: "hr@nupurhrms.dev", password: "Hr@123" },
+      data: { email: "hr@nypunhrms.dev", password: "Hr@123" },
     });
     expect(loginRes.ok()).toBeTruthy();
     const me = await request.get("/api/auth/me");
     expect(me.ok()).toBeTruthy();
     const meBody = await me.json();
-    expect(meBody.user.email).toBe("hr@nupurhrms.dev");
+    expect(meBody.user.email).toBe("hr@nypunhrms.dev");
     const logoutRes = await request.post("/api/auth/logout");
     expect(logoutRes.ok()).toBeTruthy();
     const meAfter = await request.get("/api/auth/me");

@@ -1,10 +1,11 @@
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import { db } from "@/lib/db";
-import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
+import { ApiError, handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { getBillingConfig } from "@/lib/billing-server";
 import { postTallyXml, MAX_TALLY_XML_BYTES } from "@/lib/tally-client";
-import { envelope, voucherXml, isTallyVersion, tallyReplyConfirmsImport, type TallyVersion } from "@/lib/tally-xml";
+import { envelope, isTallyVersion, tallyImportCounts, tallyLineErrors, tallyReplyConfirmsImport, type TallyVersion } from "@/lib/tally-xml";
+import { fetchTallyLedgerNames, invoiceVouchers, ledgersUsedBy, missingNames } from "@/lib/tally-server";
 import { dateOnlySchema } from "@/lib/validation";
 import { parseDateOnly } from "@/lib/utils";
 
@@ -30,7 +31,7 @@ const syncSchema = z.object({
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR"]);
   const parsed = syncSchema.safeParse(await req.json().catch(() => null));
-  if (!parsed.success) return jsonError(parsed.error.issues[0]?.message || "Invalid sync request");
+  if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid sync request"));
   const { from, to, endpoint: endpointOverride, version: versionOverride } = parsed.data;
 
   const billing = await getBillingConfig(session.companyId);
@@ -68,38 +69,23 @@ export const POST = handle(async (req: Request) => {
     return jsonError("No pending invoices in this range (already-synced invoices are excluded to avoid duplicates)");
   }
 
-  const xml = envelope(
-    invoices.map((inv) =>
-      voucherXml(
-        {
-          number: inv.number,
-          date: inv.date,
-          notes: inv.notes,
-          subtotal: inv.subtotal,
-          discount: inv.discount,
-          cgst: inv.cgst,
-          sgst: inv.sgst,
-          igst: inv.igst,
-          roundOff: inv.roundOff,
-          total: inv.total,
-          client: inv.client,
-          lines: inv.lines.map((l) => ({ description: l.description, qty: l.qty, rate: l.rate, amount: l.amount })),
-        },
-        {
-          salesLedger: billing.salesLedger as string,
-          cgstLedger: billing.cgstLedger as string,
-          sgstLedger: billing.sgstLedger as string,
-          igstLedger: billing.igstLedger as string,
-          roundOffLedger: billing.roundOffLedger as string,
-        },
-        { version },
-      ),
-    ),
-    { reportName: "Vouchers", version },
-  );
+  const company = billing.tallyCompany;
+  const xml = envelope(invoiceVouchers(invoices, billing, version), { reportName: "Vouchers", version, company });
 
   if (Buffer.byteLength(xml, "utf8") > MAX_TALLY_XML_BYTES) {
     return jsonError("Sync payload exceeds the 5 MB XML limit; use a smaller date range", 413);
+  }
+
+  // Pre-flight (read-only): every ledger the vouchers post to must already
+  // exist in the Tally company, otherwise Tally rejects the whole batch with
+  // "Ledger '…' does not exist!". Checked before claiming, so nothing needs
+  // reconciliation. If Tally cannot list ledgers the push proceeds unchecked.
+  const existingLedgers = await fetchTallyLedgerNames(endpoint, company);
+  if (existingLedgers) {
+    const missing = missingNames(ledgersUsedBy(invoices, billing), existingLedgers);
+    if (missing.length) {
+      return jsonError(`These ledgers do not exist in Tally yet: ${missing.join(", ")}. Use “Push masters” first, then push the vouchers again.`, 409);
+    }
   }
 
   // Claim every invoice before sending. A crash, timeout, partial import, or
@@ -117,6 +103,35 @@ export const POST = handle(async (req: Request) => {
 
   try {
     const result = await postTallyXml(endpoint, xml);
+    const counts = tallyImportCounts(result.body);
+    const lineErrors = tallyLineErrors(result.body);
+    // Tally answered with an import result that created/altered nothing: the
+    // batch definitely did not land, so release the claim instead of leaving
+    // the invoices stuck in reconciliation.
+    if (counts && counts.created + counts.altered === 0) {
+      await db.invoice.updateMany({
+        where: { companyId: session.companyId, tallySyncClaimId: claimId, tallySyncedAt: null },
+        data: { tallySyncClaimId: null, tallySyncClaimedAt: null },
+      });
+      const reason = (lineErrors.length ? lineErrors.slice(0, 3).join(" · ") : "Tally rejected every voucher in the batch")
+        .replace(/\s+/g, " ").replace(/[.\s]+$/, "");
+      await db.tallySyncLog.create({
+        data: {
+          companyId: session.companyId,
+          endpoint,
+          version,
+          kind: "SYNC",
+          status: "ERROR",
+          voucherCount: 0,
+          message: `Tally imported nothing: ${reason}`.slice(0, 500),
+          initiatedById: session.sub,
+        },
+      });
+      const eduHint = /voucher date is missing/i.test(reason) && !billing.tallyEducationMode
+        ? " Tally is probably in Educational mode — turn on “Tally Educational mode” in Settings → Billing & Tally."
+        : "";
+      return jsonError(`Tally imported nothing: ${reason}.${eduHint} Nothing was marked as synced; fix the cause and push again.`, 502);
+    }
     if (!result.ok || !tallyReplyConfirmsImport(result.body, invoices.length)) {
       await db.tallySyncLog.create({
         data: {
@@ -146,7 +161,7 @@ export const POST = handle(async (req: Request) => {
           kind: "SYNC",
           status: "SUCCESS",
           voucherCount: invoices.length,
-          message: `Pushed ${invoices.length} sales voucher(s) to Tally. Verify the import results inside Tally.`,
+          message: `Pushed ${invoices.length} sales voucher(s) to Tally${billing.tallyEducationMode ? " (Educational mode dates: 1/2/31)" : ""}. Verify the import results inside Tally.`,
           initiatedById: session.sub,
         },
       }),
@@ -158,6 +173,7 @@ export const POST = handle(async (req: Request) => {
       numbers: invoices.map((i) => i.number),
       version,
       endpoint,
+      educationMode: billing.tallyEducationMode === true,
       message: "Tally accepted the XML. Verify the import results in Tally — HTTP success alone is not proof of import.",
       tallyResponse: result.body.slice(0, 2000),
     });

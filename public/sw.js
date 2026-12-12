@@ -1,5 +1,5 @@
-/* NupurHRMS service worker — static assets only; authenticated HTML is never persisted. */
-const STATIC_CACHE = "nupurhrms-static-v5";
+/* Nypun HRMS service worker — static assets only; authenticated HTML is never persisted. */
+const STATIC_CACHE = "nypunhrms-static-v6";
 const PRECACHE = ["/manifest.json", "/offline.html", "/icons/icon-192.png", "/icons/icon-512.png"];
 
 self.addEventListener("install", (event) => {
@@ -47,7 +47,7 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(fetch(request).catch(async () => {
       const cached = await caches.match("/offline.html");
       return cached || new Response(
-        "You are offline. Reconnect to view NupurHRMS securely.",
+        "You are offline. Reconnect to view Nypun HRMS securely.",
         { status: 503, headers: { "Content-Type": "text/plain", "Cache-Control": "no-store" } },
       );
     }));

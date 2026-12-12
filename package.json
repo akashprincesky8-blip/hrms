@@ -1,8 +1,8 @@
 {
-  "name": "nupur-hrms",
+  "name": "nypun-hrms",
   "version": "0.4.0",
   "private": true,
-  "description": "NupurHRMS — a modern, installable (PWA) HRMS built for every industry: office, retail and the factory floor.",
+  "description": "Nypun HRMS — a modern, installable (PWA) HRMS built for every industry: office, retail and the factory floor.",
   "scripts": {
     "predev": "node scripts/make-icons.mjs",
     "dev": "next dev",
@@ -11,7 +11,7 @@
     "icons": "node scripts/make-icons.mjs",
     "start": "next start",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "node scripts/vitest.mjs run",
     "test:e2e": "playwright test",
     "test:e2e:ui": "playwright test --ui",
     "db:push": "node -e \"console.error('db:push is disabled: use npm run db:deploy to install required SQL triggers'); process.exit(1)\"",
@@ -20,7 +20,7 @@
     "demo": "node scripts/demo.mjs",
     "lint": "eslint . --max-warnings=0",
     "db:deploy": "prisma migrate deploy",
-    "test:coverage": "vitest run --coverage",
+    "test:coverage": "node scripts/vitest.mjs run --coverage",
     "pretest": "node scripts/generate-test-client.mjs",
     "pretest:coverage": "node scripts/generate-test-client.mjs",
     "platform:provision": "tsx scripts/provision-platform-admin.ts"
@@ -35,9 +35,10 @@
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "z-ai-web-dev-sdk": "^0.0.18",
-    "zod": "^3.24.1"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@eslint/eslintrc": "^3.3.7",
     "@playwright/test": "^1.65.2",
     "@prisma/adapter-pg": "^6.19.3",
     "@types/bcryptjs": "^2.4.6",
@@ -45,17 +46,17 @@
     "@types/pdfkit": "^0.17.7",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
-    "@vitest/coverage-v8": "^2.1.9",
+    "@vitest/coverage-v8": "^4.1.12",
     "autoprefixer": "^10.4.20",
     "embedded-postgres": "^19.0.0-beta.20",
-    "eslint": "^8.57.1",
+    "eslint": "^9.39.5",
     "eslint-config-next": "^15.5.29",
     "postcss": "^8.4.49",
     "prisma": "^6.2.0",
     "tailwindcss": "^3.4.17",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2",
-    "vitest": "^2.1.8"
+    "vitest": "^4.1.12"
   },
   "engines": {
     "node": ">=20.0.0"
@@ -70,5 +71,12 @@
   },
   "prisma": {
     "seed": "tsx prisma/seed.ts"
+  },
+  "overrides": {
+    "postcss": "$postcss",
+    "@prisma/config": {
+      "effect": "^3.22.6",
+      "deepmerge-ts": "^8.0.2"
+    }
   }
 }

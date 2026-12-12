@@ -44,7 +44,7 @@ const NAV = [
   { href: "/invoices", label: "Invoices & Tally", icon: Receipt, roles: ["ADMIN", "HR", "MANAGER"] },
   { href: "/employees", label: "Employees", icon: Users, roles: ["ADMIN", "HR", "MANAGER"] },
   { href: "/reports", label: "Reports", icon: FileBarChart, roles: ["ADMIN", "HR", "MANAGER"] },
-  { href: "/settings", label: "Settings", icon: Settings, roles: ["ADMIN"] },
+  { href: "/settings", label: "Settings", icon: Settings, roles: ["ADMIN", "HR"] },
 ];
 
 type BeforeInstallPromptEvent = Event & { prompt: () => Promise<void> };
@@ -79,7 +79,7 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
       <div className="flex items-center gap-2.5 px-4 py-5">
         <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-brand-600 text-lg font-bold text-white">N</div>
         <div>
-          <p className="text-sm font-bold text-white">NupurHRMS</p>
+          <p className="text-sm font-bold text-white">Nypun HRMS</p>
           <p className="text-[10px] text-brand-200">{user.company}</p>
         </div>
       </div>
@@ -151,7 +151,7 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
           <button type="button" aria-label="Open menu" aria-expanded={open} onClick={() => setOpen(true)} className="rounded p-1 hover:bg-slate-100">
             <Menu size={20} />
           </button>
-          <p className="text-sm font-bold text-brand-800">NupurHRMS</p>
+          <p className="text-sm font-bold text-brand-800">Nypun HRMS</p>
           <button type="button" aria-label="Sign out" onClick={logout} className="rounded p-1 hover:bg-slate-100">
             <LogOut size={18} />
           </button>
