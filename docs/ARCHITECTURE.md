@@ -31,8 +31,8 @@ Nypun HRMS is a single Next.js application (App Router) that serves both the use
 - **RBAC**: four roles — `ADMIN`, `HR`, `MANAGER`, `EMPLOYEE`.
   - Admin: everything + Settings (rule engines).
   - HR: employees, payroll runs, approvals, reports.
-  - Manager: team records visible company-wide, approval queues (OT, leave, regularization).
-  - Employee: own attendance/OT/leave/payslips + punch from PWA.
+  - Manager: self/direct reports for directory, roster, reports, OT and leave. No payroll or attendance correction review.
+  - Employee: own attendance/OT/leave/late requests + punch from PWA.
 - Fresh role and `isActive` are re-read from the database on every request (`getFreshSession` through `requireAuth`), so deactivating a user is instant.
 
 ## 3. The rule engines
@@ -57,6 +57,24 @@ resolveShift(roster → employee default → company first shift)
         → AttendanceRecord(status, late, worked, OT) + OvertimeLog(auto)
 ```
 
+**Office kiosk punch path** (same rules, different caller):
+
+```
+/clock (shared phone, activated once with a device key)
+        → camera frame stays on the phone; face-api produces a 128-d descriptor
+        → local match against /api/punch/roster (device key only)
+        → POST /api/punch {identify}  → 90 s signed identity token
+        → POST /api/punch {punch}     → server recomputes the match (FaceAttempt)
+        → geofence of the DEVICE's own coordinates, not the employee's phone
+        → performCheckIn / performCheckOut  (identical to the PWA path)
+```
+
+`src/lib/punch.ts` holds the single punch pipeline shared by the PWA routes, the
+kiosk and regularization approval, so a new caller can never skip geofence,
+payroll-lock, leave, gate-pass or presence rules. `src/lib/kiosk.ts` holds the
+device-key authentication and the HMAC proofs (identity token, buddy secret);
+`src/lib/presence.ts` decides which evidence a punch needs and fails closed.
+
 ## 4. Data model (Prisma)
 
 35+ models grouped by domain (see `prisma/schema.prisma`):
@@ -64,7 +82,7 @@ resolveShift(roster → employee default → company first shift)
 - **Tenancy & identity**: `Company`, `CompanySettings`, `User`, `Employee` (one optional `User` per employee)
 - **Organization**: `Department` (self-referencing tree), `Designation`, `Location` (geo-fence radius per site)
 - **Time**: `ShiftType` (incl. overnight), `ShiftAssignment`, `ShiftSwapRequest`, `AttendanceRecord` (unique per employee+date), `RegularizationRequest`, `Holiday`
-- **Overtime**: `OvertimeLog` (unique per employee+date, multiplier captured at approval, `payslipId` link when paid)
+- **Overtime**: `OvertimeLog` (unique per employee+date, multiplier captured at approval, `payslipId` link at calculation; payment recorded separately)
 - **Leave**: `LeaveType`, `LeaveBalance` (per year), `LeaveRequest`
 - **Payroll**: `SalaryStructure` (JSON components), `EmployeeSalary`, `PayrollRun`, `Payslip` (JSON component lines)
 - **Growth suite** (schema-ready, UI on roadmap): `JobOpening`, `JobApplication`, `Goal`, `Appraisal`, `Skill`, `EmployeeSkill`, `TrainingProgram`, `TrainingAssignment`, `ExpenseClaim`, `Asset`, `AssetAssignment`
@@ -82,6 +100,23 @@ Every business row carries `companyId` and queries scope on the session's compan
 - `public/manifest.json` — standalone display, brand theme, maskable icons, shortcuts to Attendance / Overtime / Leave.
 - `public/sw.js` — three strategies: **network-only** for `/api/*` (HR data must be fresh, offline returns a graceful 503 JSON), **network-first with cache fallback** for navigations, **cache-first** for static assets.
 - `PwaRegister` registers the SW in production; the app shell captures `beforeinstallprompt` and shows an *Install app* button on mobile and desktop.
+- `/attendance-app` is the **shared terminal** for employees without a phone: its own manifest (`public/attendance-app/manifest.webmanifest`, scope `/attendance-app`) and service worker, employee code + PIN sign-in, check-in and check-out in one tab. A terminal sign-in is a *punch-only* session: it is issued in a second cookie (`nupurhrms_terminal`, `loginMethod:"code"`) and `requireAuth(…, {allowCodeSession:true})` accepts it only on the self punch-card, check-in/check-out and extra-time routes; the middleware sends a code session that opens any HRMS page back to `/attendance-app`. Every punch is re-verified by the same server pipeline as any other.
+- `/clock` is a separate attendance app: its own manifest (`public/clock/manifest.webmanifest`, scope `/clock`), a scoped service worker that caches nothing personal, session login with `?next=/clock`, and the punch register plus site/pass views. Punches are online-only: when the network is unavailable the worker sees "No punch recorded" and must request a correction. Camera is disabled by permissions policy; geolocation is used only when the worker presses punch/exit/return.
+
+## 6b. Organization modules
+
+`Company.modulesJson` records which optional modules an organization buys. The
+platform administrator sets it (not the tenant); `src/lib/modules.ts` reads it
+with a 30 s cache and every API of an optional module calls `requireModule`
+before doing work, so a hidden menu never means a reachable API. The same flags
+gate the navigation (`AppShell`) and whether a provider login may exist at all.
+
+Provider logins use `Role.CONTRACTOR` bound to exactly
+`Contractor.userId` (unique). `getFreshSession` refreshes the provider link on
+every request and refuses a provider login whose provider row is gone, so
+removing a provider or switching the module off cannot leave a working session.
+The portal (`/api/supplier`) scopes every query by that provider id — never by a
+client-supplied one — and returns no employee pay figures.
 
 ## 7. Security checklist (implemented)
 
@@ -91,6 +126,8 @@ Every business row carries `companyId` and queries scope on the session's compan
 - Zod validation on all mutating endpoints; unknown fields rejected.
 - Prisma parameterizes all SQL (no string-built queries).
 - Security headers via Next config for service worker scope; secrets only from env.
+- A labour-provider login is read-only and scoped to its own provider: no employee pay, no other provider, no other module. Its APIs and the middleware both enforce that.
+- Terminal PINs are bcrypt-hashed, never returned by a read API, and issued only by an administrator; a wrong PIN and an unknown employee code produce the same response, and both are throttled. Resetting a forgotten PIN needs an HR-confirmed single-use slip, and setting it bumps `tokenVersion` so any open session on the device ends immediately.
 
 ## 8. Deployment topologies
 

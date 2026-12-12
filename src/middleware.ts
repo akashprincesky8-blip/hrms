@@ -10,6 +10,11 @@ const SESSION_COOKIE = "nupurhrms_session";
  * the real authorization boundary (roles are re-checked there on every call).
  */
 const PAGE_ROLES: [prefix: string, roles: string[]][] = [
+  ["/tasks", ["ADMIN", "HR"]],
+  ["/settlements", ["ADMIN", "HR"]],
+  ["/compensation", ["ADMIN", "HR"]],
+  ["/payroll", ["ADMIN", "HR"]],
+  ["/contractors", ["ADMIN", "HR"]],
   ["/employees", ["ADMIN", "HR", "MANAGER"]],
   ["/reports", ["ADMIN", "HR", "MANAGER"]],
   ["/invoices", ["ADMIN", "HR", "MANAGER"]],
@@ -31,6 +36,14 @@ export async function middleware(req: NextRequest) {
   // Platform pages use a separate cookie and enforce fresh authorization in
   // their server page and APIs; tenant sessions never grant platform access.
   if (pathname === "/platform" || pathname.startsWith("/platform/")) return NextResponse.next();
+  // The office kiosk is a shared door device: it is activated with a device key
+  // and punches on behalf of employees, so it must load without a user session.
+  // Every kiosk API re-authenticates the device key on its own.
+  if (pathname === "/clock" || pathname.startsWith("/clock/")) return NextResponse.next();
+  // The shared attendance terminal is the app for employees without a phone:
+  // code + PIN sign-in lives on the page itself and every API it calls
+  // authorises the resulting punch-only session.
+  if (pathname === "/attendance-app" || pathname.startsWith("/attendance-app/")) return NextResponse.next();
   const claims = await sessionClaims(req);
 
   if (pathname === "/login") {
@@ -44,8 +57,23 @@ export async function middleware(req: NextRequest) {
     loginUrl.searchParams.set("next", pathname);
     return NextResponse.redirect(loginUrl);
   }
+  // A code + PIN session (shared terminal) may only punch. It is not a login
+  // for the HRMS: send it back to the terminal, never to the dashboard.
+  if (claims.loginMethod === "code" && pathname !== "/change-password") {
+    const terminalUrl = new URL("/attendance-app", req.url);
+    return NextResponse.redirect(terminalUrl);
+  }
   if (claims.mustChangePassword && pathname !== "/change-password") {
     return NextResponse.redirect(new URL("/change-password", req.url));
+  }
+  // A labour-provider login (`CONTRACTOR`) has one destination: its own portal.
+  // Everything else is off-limits at the edge; the APIs refuse it as well.
+  if (claims.role === "CONTRACTOR") {
+    if (pathname === "/supplier" || pathname === "/change-password") return NextResponse.next();
+    return NextResponse.redirect(new URL("/supplier", req.url));
+  }
+  if (pathname === "/supplier" || pathname.startsWith("/supplier/")) {
+    return NextResponse.redirect(new URL("/dashboard", req.url));
   }
   const rule = PAGE_ROLES.find(([prefix]) => pathname === prefix || pathname.startsWith(`${prefix}/`));
   if (rule && !rule[1].includes(String(claims.role))) {
@@ -55,5 +83,5 @@ export async function middleware(req: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/((?!api|_next/static|_next/image|favicon.ico|sw.js|manifest.json|icons).*)"],
+  matcher: ["/((?!api|clock/sw.js|clock/manifest.webmanifest|_next/static|_next/image|favicon.ico|sw.js|manifest.json|icons).*)"],
 };

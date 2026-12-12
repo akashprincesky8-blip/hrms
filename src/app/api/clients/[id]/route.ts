@@ -52,7 +52,7 @@ export const DELETE = handle<Ctx>(async (_req, ctx) => {
   if (!existing) return jsonError("Client not found", 404);
 
   const invoiceCount = await db.invoice.count({ where: { clientId: id } });
-  if (invoiceCount > 0) {
+  if (invoiceCount > 0 || await db.workSite.count({where:{clientId:id}})) {
     // Keep ledger history intact — deactivate instead of delete.
     await db.client.update({ where: { id }, data: { isActive: false } });
     return Response.json({ ok: true, deactivated: true, message: `Client has ${invoiceCount} invoice(s); marked inactive instead of deleting` });

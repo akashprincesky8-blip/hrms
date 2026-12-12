@@ -6,7 +6,8 @@ import {
   computeOvertime,
   effectiveLateMinutes,
   graceMinutesForShift,
-  isWeekOff,
+  isPayrollWorkingDay,
+  netPunchMinutes,
   minutesSinceMidnight,
   shiftWindow,
   DEFAULT_LATE_RULES,
@@ -16,7 +17,7 @@ import {
   type OvertimeRules,
   type PayrollRules,
 } from "./rules";
-import { isValidTimeZone, minutesBetween, monthStart, weekStart } from "./utils";
+import { dateOnlyInTimeZone, isValidTimeZone, minutesBetween, monthStart, weekStart } from "./utils";
 
 export interface ResolvedSettings {
   otRules: OvertimeRules;
@@ -64,6 +65,8 @@ export async function resolveShift(companyId: string, employeeId: string, date: 
   const dayStart = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
   const dayEnd = new Date(dayStart.getTime() + 86_399_999);
 
+  const site = await assignedSite(companyId,employeeId,dayStart);
+  if(site?.shift.companyId===companyId)return site.shift;
   const assignment = await db.shiftAssignment.findFirst({
     where: {
       employeeId,
@@ -106,16 +109,18 @@ export async function computePunchPair(opts: {
   checkInAt: Date;
   checkOutAt: Date;
   settings: ResolvedSettings;
+  unpaidMinutes?:number;
   existingLateCountThisMonth: number;
 }): Promise<PunchComputation> {
   const { settings, shift } = opts;
   const holiday = await isHoliday(opts.companyId, opts.date);
-  const weekOff = isWeekOff(opts.date, settings.weekOffDay) && (!shift || shift.workingDays < 7);
-  const workedMinutes = minutesBetween(opts.checkInAt, opts.checkOutAt);
+  const weekOff = !isPayrollWorkingDay(opts.date, settings.weekOffDay, shift?.workingDays ?? 6, false);
 
   const win = shift
     ? shiftWindow(shift.startTime, shift.endTime, shift.breakMinutes)
     : { start: 9 * 60, end: 17 * 60 + 30, scheduledMinutes: 8 * 60 + 30 };
+  const beforePass = netPunchMinutes(minutesBetween(opts.checkInAt, opts.checkOutAt), win.scheduledMinutes, shift?.breakMinutes ?? 0);
+  const workedMinutes = Math.max(0, beforePass - (opts.unpaidMinutes ?? 0));
   // A shift's own grace period overrides the company default for its punches.
   const lateRulesForShift: LateRules = {
     ...settings.lateRules,
@@ -133,7 +138,8 @@ export async function computePunchPair(opts: {
   let earlyLeaveMinutes = 0;
   if (shift) {
     const outMinutes = minutesSinceMidnight(opts.checkOutAt, settings.timezone);
-    const outAdjusted = outMinutes < win.start ? outMinutes + 24 * 60 : outMinutes;
+    const dayOffset = (dateOnlyInTimeZone(opts.checkOutAt, settings.timezone).getTime() - opts.date.getTime()) / 86400000;
+    const outAdjusted = outMinutes + dayOffset * 1440;
     earlyLeaveMinutes = Math.max(0, win.end - outAdjusted);
   }
 
@@ -178,7 +184,8 @@ export async function computePunchPair(opts: {
   });
 
   let status: PunchComputation["status"] = late.isLate ? "LATE" : "PRESENT";
-  if (shift && workedMinutes > 0 && workedMinutes < Math.round(win.scheduledMinutes / 2)) status = "HALF_DAY";
+  // Unpaid passes are charged separately; never also mark a half day for those minutes.
+  if (shift && beforePass < Math.round(win.scheduledMinutes / 2)) status = "HALF_DAY";
   if (holiday) status = "HOLIDAY";
   else if (weekOff) status = "WEEK_OFF";
 
@@ -204,10 +211,10 @@ export async function computePunchPair(opts: {
 export async function monthlyLateSummary(employeeId: string, start: Date, end: Date, rules: LateRules, dailyRate: number) {
   const records = await db.attendanceRecord.findMany({
     where: { employeeId, date: { gte: start, lte: end } },
-    select: { lateMinutes: true, status: true, shiftType: { select: { graceMinutes: true } } },
+    select: { adjustedMinutes: true, appliedGraceMinutes: true, lateMinutes: true, status: true, shiftType: { select: { graceMinutes: true } } },
   });
   const effective = records.map((record) =>
-    effectiveLateMinutes(record.lateMinutes, graceMinutesForShift(record.shiftType?.graceMinutes, rules.graceMinutes)),
+    effectiveLateMinutes(record.lateMinutes - record.adjustedMinutes, record.appliedGraceMinutes ?? graceMinutesForShift(record.shiftType?.graceMinutes, rules.graceMinutes)),
   );
   return { ...aggregateLateMonth(effective, rules, dailyRate), records };
 }
@@ -262,20 +269,43 @@ export async function checkPunchGeoFence(
   lat: number | undefined,
   lng: number | undefined,
   enforce: boolean,
+  accuracy?: number,
 ): Promise<{ allowed: boolean; note: string | null; error?: string }> {
   const employee = await db.employee.findFirst({
     where: { id: employeeId, companyId },
     include: { location: true },
   });
   const location = employee?.location;
-  if (!location || location.geoLat == null || location.geoLng == null) return { allowed: true, note: null };
+  if (!location || location.companyId !== companyId || location.geoLat == null || location.geoLng == null) {
+    return enforce ? { allowed: false, note: null, error: "No verified site assigned. Contact HR before punching." }
+      : { allowed: true, note: "No site coordinates configured" };
+  }
   if (lat == null || lng == null) {
     return enforce
       ? { allowed: false, note: null, error: "Location is required to punch at your assigned site" }
       : { allowed: true, note: "Device location was not supplied" };
   }
+  if (accuracy !== undefined && accuracy > location.geoFenceRadiusM) {
+    return enforce ? {allowed:false,note:null,error:"GPS accuracy is insufficient. Retry or request a correction."}
+      : {allowed:true,note:"GPS accuracy exceeds the site radius"};
+  }
   const distance = distanceMeters(lat, lng, location.geoLat, location.geoLng);
   if (distance <= location.geoFenceRadiusM) return { allowed: true, note: null };
   const message = `Punched ${distance}m outside the geo-fence of ${location.name}`;
   return enforce ? { allowed: false, note: message, error: message } : { allowed: true, note: message };
+}
+
+/** An approved client assignment replaces, never relaxes, company location policy. */
+export async function assignedSite(companyId:string,employeeId:string,date:Date){
+ return db.siteAssignment.findFirst({where:{employeeId,date,employee:{companyId}},include:{site:{include:{client:{select:{companyId:true,isActive:true}}}},shift:true}});
+}
+export function checkAssignedSite(assignment:NonNullable<Awaited<ReturnType<typeof assignedSite>>>,companyId:string,coords:{lat?:number;lng?:number;accuracy?:number},closing=false){
+ const {site,shift}=assignment;
+ const deny=(error:string)=>({allowed:false,error,note:null,distance:null});
+ if(site.client.companyId!==companyId||shift.companyId!==companyId||(!closing&&(!site.active||!site.client.isActive)))return deny('Site assignment is unavailable. Contact HR.');
+ const {lat,lng,accuracy}=coords;
+ if(lat==null||lng==null||accuracy==null||accuracy<=0||accuracy>site.radius)return deny('Accurate GPS required at assigned client site. Retry or submit a correction.');
+ const distance=distanceMeters(lat,lng,site.lat,site.lng);
+ if(distance>site.radius)return deny(`Outside assigned site (${distance} m). Request HR correction if GPS is inaccurate.`);
+ return {allowed:true,note:`Location verified at ${site.name}`,distance,error:undefined};
 }

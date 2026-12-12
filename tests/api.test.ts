@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 const state = vi.hoisted(() => ({ session: null as null | { sub: string; role: string; mustChangePassword?: boolean } }));
-vi.mock("@/lib/auth", () => ({ getFreshSession: async () => state.session }));
+vi.mock("@/lib/auth", () => ({ getFreshSession: async () => state.session, getPunchSession: async () => state.session, TERMINAL_COOKIE: "nupurhrms_terminal", SESSION_COOKIE: "nupurhrms_session" }));
 vi.mock("@/lib/logger", () => ({ logError: vi.fn() }));
 import { ApiError, handle, jsonError, requireAuth } from "../src/lib/api";
 

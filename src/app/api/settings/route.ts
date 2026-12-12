@@ -3,7 +3,9 @@ import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
 import { getCompanySettings } from "@/lib/attendance";
 import { DEFAULT_OT_RULES, DEFAULT_LATE_RULES, DEFAULT_PAYROLL_RULES } from "@/lib/rules";
+import { statutoryTerms } from "@/lib/payroll-inputs";
 import { writeAudit } from "@/lib/audit";
+import { biometricPolicySchema, resolveBiometricPolicy } from "@/lib/biometrics";
 
 export const GET = handle(async () => {
   const session = await requireAuth(["ADMIN", "HR", "MANAGER"]);
@@ -24,11 +26,18 @@ export const GET = handle(async () => {
         settings: safeSettings,
       },
       settings,
+      biometrics: resolveBiometricPolicy(companySettings?.biometricJson),
       billing: {},
       viewer: { role: session.role },
     });
   }
-  return Response.json({ company, settings, billing: company?.settings?.billingJson ?? {}, viewer: { role: session.role } });
+  return Response.json({
+    company,
+    settings,
+    biometrics: resolveBiometricPolicy(company?.settings?.biometricJson),
+    billing: company?.settings?.billingJson ?? {},
+    viewer: { role: session.role },
+  });
 });
 
 const otRulesSchema = z.object({
@@ -39,11 +48,15 @@ const otRulesSchema = z.object({
   weekOffMultiplier: z.number().min(1).max(4),
   holidayMultiplier: z.number().min(1).max(4),
   nightShiftExtra: z.number().min(0).max(2),
+  minimumMinutes: z.number().int().min(0).max(240),
   dailyCapHours: z.number().min(1).max(12),
   weeklyCapHours: z.number().min(1).max(60),
   monthlyCapHours: z.number().min(1).max(200),
   requirePreApproval: z.boolean(),
   autoDetectFromAttendance: z.boolean(),
+  compOffEnabled: z.boolean().optional(),
+  compOffRate: z.number().min(0.5).max(3).optional(),
+  compOffExpiryDays: z.number().int().min(1).max(365).optional(),
 });
 
 const lateRulesSchema = z.object({
@@ -101,6 +114,7 @@ const patchSchema = z.object({
   lateRules: lateRulesSchema.optional(),
   payrollRules: payrollRulesSchema.optional(),
   billing: billingSchema.optional(),
+  biometrics: biometricPolicySchema.optional(),
 });
 
 export const PATCH = handle(async (req: Request) => {
@@ -109,6 +123,12 @@ export const PATCH = handle(async (req: Request) => {
   if (!parsed.success) return jsonError("Invalid settings");
 
   const d = parsed.data;
+  const current = await getCompanySettings(session.companyId);
+  const company = await db.company.findUniqueOrThrow({ where: { id: session.companyId }, select: { country: true } });
+  if (d.payrollRules && company.country === "IN" && JSON.stringify(statutoryTerms(d.payrollRules)) !== JSON.stringify(statutoryTerms(current.payrollRules))) {
+    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "STATUTORY_CHANGE_DENIED", entity: "CompanySettings" });
+    return jsonError("Indian statutory terms require a reviewed compliance migration, not a settings edit", 403);
+  }
   await db.$transaction(async (tx) => {
   if (d.name || d.timezone) {
     await tx.company.update({
@@ -123,18 +143,22 @@ export const PATCH = handle(async (req: Request) => {
       companyId: session.companyId,
       otRuleJson: { ...DEFAULT_OT_RULES, ...(d.otRules ?? {}) },
       lateRuleJson: { ...DEFAULT_LATE_RULES, ...(d.lateRules ?? {}) },
-      payrollJson: { ...DEFAULT_PAYROLL_RULES, ...(d.payrollRules ?? {}) },
+      payrollJson: { ...DEFAULT_PAYROLL_RULES, countryPreset: current.payrollRules.countryPreset, ...(d.payrollRules ?? {}) },
       enforceGeoFence: d.enforceGeoFence ?? false,
       weekOffDays: d.weekOffDay ?? 0,
       ...(d.billing ? { billingJson: d.billing } : {}),
+      ...(d.biometrics ? { biometricJson: d.biometrics } : {}),
     },
     update: {
-      ...(d.otRules ? { otRuleJson: d.otRules } : {}),
-      ...(d.lateRules ? { lateRuleJson: d.lateRules } : {}),
-      ...(d.payrollRules ? { payrollJson: d.payrollRules } : {}),
+      // Merge instead of replace: a stale settings form must not wipe a key
+      // added by a newer release (it would silently reset to the default).
+      ...(d.otRules ? { otRuleJson: { ...current.otRules, ...d.otRules } } : {}),
+      ...(d.lateRules ? { lateRuleJson: { ...current.lateRules, ...d.lateRules } } : {}),
+      ...(d.payrollRules ? { payrollJson: { ...current.payrollRules, ...d.payrollRules } } : {}),
       ...(d.enforceGeoFence !== undefined ? { enforceGeoFence: d.enforceGeoFence } : {}),
       ...(d.weekOffDay !== undefined ? { weekOffDays: d.weekOffDay } : {}),
       ...(d.billing ? { billingJson: d.billing } : {}),
+      ...(d.biometrics ? { biometricJson: d.biometrics } : {}),
     },
   });
 

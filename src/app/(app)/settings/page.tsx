@@ -4,6 +4,8 @@ import { useCallback, useEffect, useState } from "react";
 import { Save, Plus, Trash2, Building2, Cake, Megaphone, BadgeCheck, Sparkles, KeyRound, MapPin, Pencil, CalendarDays, LocateFixed } from "lucide-react";
 import { api, patch, post, del } from "@/lib/client";
 import { Card, Spinner, Field, Modal, EmptyState } from "@/components/ui";
+import BiometricsPanel from "@/components/biometrics-panel";
+import TerminalPinsPanel from "@/components/terminal-pins-panel";
 import { fmtDate, fmtInstantDate } from "@/lib/utils";
 
 interface OtRules {
@@ -54,6 +56,7 @@ export default function SettingsPage() {
   const [enforceGeoFence, setEnforceGeoFence] = useState(false);
   const [ot, setOt] = useState<OtRules | null>(null);
   const [late, setLate] = useState<LateRules | null>(null);
+  const [indianEntity,setIndianEntity] = useState(true);
   const [payroll, setPayroll] = useState<PayrollRules | null>(null);
   const [billing, setBilling] = useState<Billing>({});
   const [loading, setLoading] = useState(true);
@@ -89,15 +92,17 @@ export default function SettingsPage() {
   const [aiPoints, setAiPoints] = useState("");
   const [aiTone, setAiTone] = useState("formal");
   const [aiBusy, setAiBusy] = useState(false);
+  const [section, setSection] = useState<"rules" | "devices" | "terminal">("rules");
 
   const load = useCallback(async () => {
     try {
       const data = await api<{
-        company: { name: string; timezone: string; settings?: { weekOffDays: number; enforceGeoFence: boolean } };
+        company: { country:string; name: string; timezone: string; settings?: { weekOffDays: number; enforceGeoFence: boolean } };
         settings: { otRules: OtRules; lateRules: LateRules; payrollRules: PayrollRules; enforceGeoFence: boolean };
         billing: Billing;
         viewer: { role: string };
       }>("/api/settings");
+      setIndianEntity(data.company.country === "IN");
       setCompanyName(data.company.name);
       setWeekOffDay(data.company.settings?.weekOffDays ?? 0);
       setTimezone(data.company.timezone || "Asia/Kolkata");
@@ -545,6 +550,24 @@ export default function SettingsPage() {
         <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">Rules & policies</h2>
         <p className="text-xs text-slate-400">Overtime, late-arrival, payroll and billing rules — saved with the Save settings button</p>
       </div>
+      <nav className="flex gap-2" aria-label="Settings section">
+        <button className={section === "rules" ? "btn-primary" : "btn-secondary"} onClick={() => setSection("rules")}>Rule engines</button>
+        <button className={section === "devices" ? "btn-primary" : "btn-secondary"} onClick={() => setSection("devices")}>Face attendance & devices</button>
+        <button className={section === "terminal" ? "btn-primary" : "btn-secondary"} onClick={() => setSection("terminal")}>Attendance terminal</button>
+      </nav>
+      {section === "devices" ? <BiometricsPanel canManage={isAdmin} /> : section === "terminal" ? <>
+        <Card title="Shared attendance terminal" subtitle="Install this app on the office phone/tablet kept at the door — no smartphone needed by employees.">
+          <div className="flex flex-wrap items-center gap-3 text-sm text-slate-600">
+            <a className="btn-primary" href="/attendance-app" target="_blank" rel="noreferrer">Open the terminal app</a>
+            <p className="text-xs text-slate-500">
+              Employees punch with <b>employee code + PIN</b>; the face kiosk (<a className="underline" href="/clock" target="_blank" rel="noreferrer">/clock</a>) stays available on the same device.
+              On the phone choose “Add to Home screen” to install it.
+            </p>
+          </div>
+        </Card>
+        <TerminalPinsPanel canManage={isAdmin} />
+      </> : <>
+
       <Card title="Overtime engine" subtitle="Applies to every punch beyond the shift — the manufacturing-grade OT engine">
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <label className="flex items-center gap-2 text-sm text-slate-600">
@@ -591,14 +614,16 @@ export default function SettingsPage() {
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {num("Working days per month", payroll.workingDaysPerMonth, (v) => setPayroll({ ...payroll, workingDaysPerMonth: v }), 1)}
           {num("Hours per day", payroll.hoursPerDay, (v) => setPayroll({ ...payroll, hoursPerDay: v }), 0.5)}
+          <fieldset disabled={indianEntity} className="contents">
           <Field label="Statutory preset"><select className="input" value={payroll.countryPreset} onChange={(e) => setPayroll({ ...payroll, countryPreset: e.target.value as PayrollRules["countryPreset"] })}><option value="IN">India</option><option value="NONE">None / global</option></select></Field>
           {num("PF wage ceiling", payroll.pfWageCeiling, (v) => setPayroll({ ...payroll, pfWageCeiling: v }), 100)}
           {num("Employee PF rate (%)", payroll.pfEmployeeRate, (v) => setPayroll({ ...payroll, pfEmployeeRate: v }), 0.1)}
           {num("ESI gross ceiling", payroll.esiGrossCeiling, (v) => setPayroll({ ...payroll, esiGrossCeiling: v }), 100)}
           {num("Employee ESI rate (%)", payroll.esiEmployeeRate, (v) => setPayroll({ ...payroll, esiEmployeeRate: v }), 0.05)}
           {num("Standard deduction", payroll.standardDeduction, (v) => setPayroll({ ...payroll, standardDeduction: v }), 1000)}
+          </fieldset>
         </div>
-        <p className="mt-3 text-xs text-slate-500">Professional-tax and TDS slabs are retained in the validated payroll policy API; use the India defaults unless your tax administrator supplies updated slabs.</p>
+        <p className="mt-3 text-xs text-slate-500">Indian statutory terms are read-only here. Verify rates and eligibility against applicable notifications before payment. Defaults are estimates, not a compliance certification.</p>
       </Card>
 
       {/* ---- Billing & Tally ERP ---- (saved with company settings: admin only) */}
@@ -870,6 +895,7 @@ export default function SettingsPage() {
           </div>
         )}
       </Modal>
+      </>}
     </div>
   );
 }

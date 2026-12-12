@@ -4,6 +4,80 @@ All endpoints are JSON over HTTP. Authentication uses the `nupurhrms_session` ht
 
 Roles required are shown per endpoint; "any" = any authenticated role.
 
+## Pay policies, settlements, contractor invoices and tasks
+
+| Method | Endpoint | Roles | Notes |
+| --- | --- | --- | --- |
+| GET/POST | `/api/compensation` | HR, ADMIN | Effective-dated Indian compensation proposals (state, category, notification references, eligibility, PF/ESI/PT rates, employer benefits). Approval needs `COMPLIANCE_REVIEWERS` (comma-separated Admin user IDs) and an independent reviewer. `403` when the caller is not a designated reviewer |
+| GET | `/api/settlements/preview?code=` | ADMIN, HR | Read-only statutory gratuity: calendar service, five-year eligibility (4 y + 240 days counts), 15/26 of verified monthly basic+DA per completed year, ₹20,00,000 ceiling. Returns the human-readable basis; writes nothing |
+| GET/POST | `/api/settlements` | ADMIN (+HR to prepare) | Exit handover and full-and-final settlement. Preparation requires an exited employee, the final month's paid payroll and returned assets. `GET ?id=&type=handover\|settlement` streams the PDF |
+| GET/POST | `/api/contractors/invoices` | ADMIN, HR | Provider invoices. Approval (independent Admin) reconciles every rostered worker to that month's payslip. `pay` records a completed bank payment with `paidOn`. A gratuity amount above the statutory figure for that employee is refused (`409`) and the statutory figure is stored with the breakdown |
+| GET | `/api/contractors/invoices/pdf?id=` | ADMIN, HR | Provider invoice PDF |
+| GET | `/api/tasks` `/api/tasks/...` | ADMIN, HR | Internal HR tasks, private comments, submit/review, reminders (Admin) and `POST /api/tasks/reminders` for a scheduler using `CRON_SECRET` |
+| GET/POST | `/api/tasks/files?taskId=` | ADMIN, HR | Private encrypted attachments (PDF/JPEG/PNG ≤2 MB) on internal tasks; HR sees only tasks assigned to them |
+| GET/POST | `/api/finance` | any / reviews ADMIN | Expense claims, salary advances with instalment ledger, petty cash vouchers |
+| GET/POST | `/api/documents?type=upload\|verify` | owner / ADMIN, HR | Encrypted employee documents; independent verification |
+| GET/POST | `/api/field` | any / ADMIN, HR | Client sites, daily assignments and gate passes |
+
+## Office face attendance and extra time
+
+The office door device (a single shared Android phone or tablet) authenticates
+with its **own** key, never a user session, so colleagues without a smartphone
+still punch. Every punch is re-verified server-side: the descriptor is compared
+with the stored template, then the normal attendance pipeline (geofence, shift,
+payroll lock, leave/gate-pass blocks) runs unchanged.
+
+Device endpoints send `x-device-key: pdev_…`; user endpoints use the session
+cookie. The two are never accepted on the same request.
+
+| Method | Endpoint | Auth | Notes |
+| --- | --- | --- | --- |
+| GET | `/api/punch` | device key | Kiosk bootstrap: registered device, presence policy, enrolled roster (names only), company timezone and today's date. `401` for an unknown or disabled key |
+| POST | `/api/punch` `{action:"identify"}` | device key | Local match result (`employeeId`, `similarity`, `quality`) → short-lived signed identity token (90 s, bound to this device). Below `0.4` similarity the request is refused |
+| POST | `/api/punch` `{action:"punch"}` | device key | `{identity, moment:"IN"\|"OUT", evidence:{method:"FACE", descriptor, similarity, quality, capturedAt, templateId, stationId}, operator?}`. The server recomputes the match, records a `FaceAttempt`, applies the geofence of the device's own coordinates, and runs check-in/check-out. A failed checkout because no check-in exists is reported to HR instead of inventing hours |
+| GET | `/api/punch/roster` | device key | Descriptor pack (`employeeId`, `templateId`, `code`, `name`, `vector`) for the on-device matcher. Never exposed through a user session; `Cache-Control: private, no-store` |
+| GET | `/api/punch/status?date=` | device key | Punch flags only (`checkedIn`, `checkedOut`) so the kiosk knows whether the scanned face is checking in or out. No times, no hours, no salary |
+| POST | `/api/punch/buddy` | device key | `{code, targetEmployeeId, descriptor, quality, capturedAt}` — HR/Admin/Manager verifying a coworker. The operator's own face must match, buddy punches must be enabled on the device *and* in the company policy, and the operator cannot verify themselves. Returns a secret bound to (device, operator, employee) that `/api/punch` re-derives |
+| GET | `/api/punch/passkey?code=` | device key | WebAuthn options for an employee who enrolled a passkey on this phone (challenge purpose `KIOSK_PUNCH`) |
+| GET/POST | `/api/punch-devices` | ADMIN (GET also HR) | `create` returns the plaintext `pdev_…` key **once** (only its SHA-256 is stored); `update` for label/location/radius/flags; `rotate` issues a new key. `GET` adds 7-day `FaceAttempt` counts and the company's locations |
+| GET/POST | `/api/biometrics` | any / ADMIN, HR | `GET ?self=1` = your own enrolment status. HR/Admin get the status board (who is enrolled, failures in 7 days) and the verifier list. `POST {action:"enroll"}` needs 3–8 samples, `quality` and explicit `consent: true` + `consentText`; self-enrolment is open to the employee, enrolling someone else is ADMIN-only. `POST {action:"revoke"}` withdraws consent (own face) or removes it as HR/Admin. Descriptors are never returned |
+| GET/POST/DELETE | `/api/webauthn/register` | any (with employee) | Passkey registration options, attestation verification, and removal of a lost device |
+| GET/PATCH | `/api/attendance/hour-extension` | any | `PATCH` = today's eligibility (`extraMinutes`, `requestableMinutes`, `minimumMinutes`, `dailyCapMinutes`, existing request). `GET ?month=` = own requests, or the approver queue |
+| POST | `/api/attendance/hour-extension` `{action:"request"}` | linked employee | Requires a closed check-out today, at least `otRules.minimumMinutes` past shift end, an unlocked payroll month, and no earlier request for that date. The amount is capped at `dailyCapHours` |
+| POST | `/api/attendance/hour-extension` `{action:"review"}` | ADMIN, HR, MANAGER | `{id, approve, approvedMinutes?, compOffMinutes?, note?}`. The requester can never review their own request. Approved minutes are capped at the requested amount; the payable part upserts an `APPROVED` `OvertimeLog` with the working-day/night multiplier, the comp-off part is stored on the request. Reviewed requests cannot be re-reviewed (`409`) |
+
+**Face data handling.** The camera frame never leaves the phone: only a
+128-number descriptor, a quality score and a capture timestamp are uploaded.
+Models are served from this origin (`/face-models`, `/vendor/face-api.esm.js`)
+so nothing reaches a third-party CDN. Consent text, actor and timestamp are
+stored with the template; revoking a template is immediate.
+
+## Shared attendance terminal (employees without a phone)
+
+The office keeps one shared phone/tablet at the door. Workers who have no
+smartphone (and no company email) punch there with an **employee code + PIN**
+issued by HR; the same tab does check-in *and* check-out. The terminal is a
+separate installable app (`/attendance-app`, own manifest + `public/attendance-app/sw.js`)
+so an HR session never has to stay open on the shared device.
+
+| Method | Endpoint | Auth | Notes |
+| --- | --- | --- | --- |
+| POST | `/api/attendance/terminal` `{action:"identify",code,pin}` | — | Checks code + PIN against the bcrypt `User.pinHash`. Returns `{challenge, employee{code,name}}`; the challenge is signed, single-purpose and expires in 3 minutes. Wrong code and wrong PIN give the same `401`; unknown codes still run a bcrypt compare, so timing does not reveal who exists. Throttled (8 / identity + 60 / IP per 5 min) → `429` |
+| POST | `/api/attendance/terminal` `{action:"sign-in",challenge}` | — | Exchanges a valid challenge for a **punch-only** session (`loginMethod:"code"`, 12 h) in its own `nupurhrms_terminal` cookie. The normal session cookie is not touched, so the HR user who set the device up stays logged in on their own browser |
+| GET/POST/DELETE | `/api/users/pins` | ADMIN (GET also HR) | `GET ?q=` roster with `hasPin`/`pinSetAt`/`lastUsedAt` and a summary. `POST {employeeCode, pin?}` sets a 4–8 digit PIN, generates one when omitted, returns the plaintext **once**, and bumps `tokenVersion`. `DELETE ?employeeCode=` revokes it. Only bcrypt hashes are stored |
+| POST | `/api/attendance/sheet` `{code}` | — | "Forgot PIN": issues an attendance slip (8-character, ambiguity-free token, 30 min). Unknown codes return `{token:null}` with a generic message, so nobody can enumerate employees |
+| POST | `/api/attendance/sheet` `{action:"confirm",token}` | ADMIN, HR | HR confirms the slip at the desk after seeing it. Single-use, audited (`PIN_RESET_CONFIRMED`) |
+| POST | `/api/attendance/sheet` `{action:"reset",token,pin}` | — | Sets a new PIN, allowed only for a slip HR confirmed in the last 15 minutes. HR never sees or chooses the PIN |
+
+A code session is accepted only where attendance is recorded — `GET
+/api/attendance?self=1`, `POST /api/attendance/check-in`,
+`POST /api/attendance/check-out`, `POST /api/attendance/hour-extension`,
+`GET /api/auth/me` — via `requireAuth(undefined, { allowCodeSession: true })`.
+Every other route answers `403` ("This terminal session can only record
+attendance") and `src/middleware.ts` redirects a code session that opens an HRMS
+page to `/attendance-app`. Every punch still runs the full pipeline: geofence,
+shift, payroll lock, leave/gate-pass blocks. Logout clears both cookies.
+
 ## Auth
 
 | Method | Endpoint | Roles | Body / Query | Notes |
@@ -37,7 +111,38 @@ Roles required are shown per endpoint; "any" = any authenticated role.
 | GET | `/api/attendance?month=YYYY-MM&employeeId=` | any | Employees see own records; approvers see company-wide or filtered |
 | GET | `/api/attendance/regularize` | any | Own requests; approvers see pending queue |
 | POST | `/api/attendance/regularize` | any (with employee) | `{ date, checkIn "HH:MM", checkOut "HH:MM", reason }` |
-| PATCH | `/api/attendance/regularize` | ADMIN, HR, MANAGER | `{ id, status: APPROVED \| REJECTED, note? }`; approval writes the attendance record through the full punch pipeline |
+| PATCH | `/api/attendance/regularize` | ADMIN, HR | `{ id, revision, status: APPROVED \| REJECTED, note? }`; approval writes the attendance record through the full punch pipeline |
+| GET | `/api/attendance/late-adjustments?month=YYYY-MM` | any | Own requests, or tenant queue for HR/Admin. No review notes in this response. |
+| POST | `/api/attendance/late-adjustments` | linked employee | `{attendanceId, requestedMinutes, reason}`; one pending per day |
+| PATCH | `/api/attendance/late-adjustments` | HR, ADMIN | `{id, approvedMinutes, note}`; zero rejects; self-review denied |
+
+Punch requests accept optional `accuracy` in metres. Managers see their own raw attendance, not company GPS records. The first regularization submission defaults to revision 1; review must include the current revision after resubmission.
+
+## Contractors
+
+`GET /api/contractors?month=YYYY-MM&id=...` returns providers and only the selected provider's linked monthly workers. `POST /api/contractors` accepts `action` = `create`/`edit` (name, contactPerson, phone, licenseNo), `activate` (active), `assign` (month, code), or `remove` (month, workerId). Include provider `id` except on creation. Admin and HR only.
+
+### Labour-provider module and provider portal
+
+Whether the module exists at all is decided per organization by the **platform
+administrator** (`Company.modulesJson`, see [PLATFORM_ADMIN](PLATFORM_ADMIN.md)).
+Off is the default for a new organization: `GET/POST /api/contractors`,
+`/api/contractors/invoices*`, `/api/contractors/account` and `/api/supplier`
+answer `403` until it is switched on, including for the tenant administrator.
+
+| Method | Endpoint | Roles | Notes |
+| --- | --- | --- | --- |
+| GET | `/api/contractors/account` | ADMIN, HR | Providers with `login: {email, isActive, lastLoginAt} \| null` and a worker count |
+| POST | `/api/contractors/account` | ADMIN, HR | `{action:"create", id, email}` makes one login per provider and returns the one-time password (shown once); `{action:"reset", id}` rotates it. Both bump `tokenVersion`, so an open portal closes |
+| PATCH | `/api/contractors/account` | ADMIN, HR | `{id, active}` disables/enables the provider login; disabling revokes the session |
+| DELETE | `/api/contractors/account?id=` | ADMIN | Removes the link, deactivates the login and keeps the audit trail |
+| GET | `/api/supplier?month=YYYY-MM` | CONTRACTOR | The provider's own portal: its roster, per-worker day-wise attendance (in/out, worked, OT) and its own supplier invoices. The provider is taken from the session (`Contractor.userId`), never from the query; a `contractorId` parameter is ignored |
+
+A provider login (`Role.CONTRACTOR`) is read-only and single-purpose: no
+employee salary, gross/net, deductions or payslips are returned, other providers
+and other companies are unreachable, and it has no access to payroll, employees,
+settings, the contractor roster or PIN/device APIs. `src/middleware.ts` sends it
+to `/supplier` and nowhere else.
 
 ## Overtime
 
@@ -71,9 +176,13 @@ Roles required are shown per endpoint; "any" = any authenticated role.
 
 | Method | Endpoint | Roles | Notes |
 | --- | --- | --- | --- |
-| POST | `/api/payroll/run` | ADMIN, HR | `{ month: "YYYY-MM" }`; idempotent per month; aggregates attendance, OT, late marks, LOP; statutory by company preset; marks OT logs PAID. A crashed `PROCESSING` run (heartbeat quiet >30 min) is cleared automatically so HR can retry. Days actually worked are never also paid as leave |
+| POST | `/api/payroll/run` | ADMIN, HR | `{ month: "YYYY-MM" }`; idempotent per month; aggregates attendance, OT, late marks, LOP; statutory by company preset; allocates payable OT; does not confirm payment. A crashed `PROCESSING` run (heartbeat quiet >30 min) is cleared automatically so HR can retry. Days actually worked are never also paid as leave |
 | DELETE | `/api/payroll/run?id=` | ADMIN, HR | Deletes a DRAFT/FAILED (or stale PROCESSING) run so the month can be re-run |
-| GET | `/api/payroll/payslips?month=YYYY-MM` | any | Runs list + payslips. **All** payslips only for ADMIN/HR (MANAGER/EMPLOYEE see their own); non-HR responses omit run totals |
+| PATCH | `/api/payroll/run` | ADMIN | `{id,action:"approve"}` by a different user, then `{id,action:"record-payment",reference}` after payment |
+| GET | `/api/payroll/payslips?month=YYYY-MM` | ADMIN, HR | Runs and payslips. Other roles get 403. |
+| GET | `/api/tally/payroll?month=YYYY-MM&type=preview` | ADMIN, HR | Approved payroll only. `masters` and `journals` return XML downloads. |
+
+Attendance, shifts (assignments) and payslip registers accept `page` and `pageSize` and return `total` and `totalPages`. See [payroll operating guide](PAYROLL_RULES.md) for upgrade and accounting limitations.
 
 ## Reports
 
@@ -141,7 +250,7 @@ All AI endpoints return `503` with a friendly message when the GLM service is un
 
 - Months are `YYYY-MM` strings; dates are `YYYY-MM-DD`; times `HH:MM` in the **company's** IANA timezone (`Company.timezone`, default `Asia/Kolkata`). Server processes run in UTC (`TZ=UTC`); calendar math never uses server-local time.
 - List endpoints are bounded: large lists (`/api/employees`, `/api/users`, `/api/audit`) accept `page`/`pageSize` and return a `pagination` meta object; reference lists are capped (200–500 rows).
-- A month with a `COMPLETED`/`LOCKED` payroll run is immutable: attendance punches, regularization, overtime and leave mutations for dates inside it return `409`.
+- A month with a `PROCESSING`/`COMPLETED`/`LOCKED` payroll run is immutable: attendance punches, regularization, overtime and leave mutations for dates inside it return `409`.
 - IDs are opaque cuids; never guess or reuse.
 
 > Device coordinates are client attestations and can be spoofed on an unmanaged device. Geo-fencing is an operational control, not cryptographic proof of physical presence.

@@ -1,39 +1,43 @@
+import { teamScope } from "@/lib/workforce";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
-import { dateOnlySchema } from "@/lib/validation";
+import { parsePagination, paginationMeta, dateOnlySchema } from "@/lib/validation";
 import { addCalendarDays, dateOnlyInTimeZone, parseDateOnly } from "@/lib/utils";
 import { getCompanySettings } from "@/lib/attendance";
+import { shiftWindow } from "@/lib/rules";
 import { writeAudit } from "@/lib/audit";
 
 /** Shift types + current roster in one payload. */
-export const GET = handle(async () => {
+export const GET = handle(async (req: Request) => {
   const session = await requireAuth();
   const shiftTypes = await db.shiftType.findMany({
     where: { companyId: session.companyId },
     include: { _count: { select: { assignments: true } } },
     orderBy: { startTime: "asc" },
-    take: 200,
   });
 
   const isApprover = ["ADMIN", "HR", "MANAGER"].includes(session.role);
   const canManage = ["ADMIN", "HR"].includes(session.role);
   const settings = await getCompanySettings(session.companyId);
   const today = dateOnlyInTimeZone(new Date(), settings.timezone);
-  const assignments = await db.shiftAssignment.findMany({
-    where: {
-      ...(isApprover ? { employee: { companyId: session.companyId } } : { employeeId: session.employeeId ?? "" }),
+  const page = parsePagination(new URL(req.url), {defaultPageSize:200,maxPageSize:500});
+  if (!page) return jsonError("Invalid page or pageSize");
+  const where = {
+      ...(isApprover ? { employee: { companyId: session.companyId, AND: teamScope(session) } } : { employeeId: session.employeeId ?? "" }),
       OR: [{ endDate: null }, { endDate: { gte: today } }],
-    },
+    };
+  const total = await db.shiftAssignment.count({where});
+  const assignments = await db.shiftAssignment.findMany({
+    where,
     include: {
       employee: { select: { firstName: true, lastName: true, employeeCode: true } },
       shiftType: true,
     },
-    orderBy: { startDate: "desc" },
-    take: 200,
+    orderBy: [{ startDate: "desc" }, {id:"asc"}], skip: page.skip, take: page.take,
   });
 
-  return Response.json({ shiftTypes, assignments, isApprover, canManage });
+  return Response.json({ shiftTypes, assignments, isApprover, canManage, ...paginationMeta(total,page.page,page.pageSize) });
 });
 
 const createSchema = z.object({
@@ -65,6 +69,7 @@ export const POST = handle(async (req: Request) => {
 
   const d = parsed.data;
   if (d.action === "create") {
+    if (d.startTime === d.endTime || !shiftWindow(d.startTime, d.endTime, d.breakMinutes).scheduledMinutes) return jsonError("Shift length must exceed its unpaid break");
     const shiftType = await db.$transaction(async (tx) => {
     const shiftType = await tx.shiftType.create({
       data: {
@@ -102,7 +107,7 @@ export const POST = handle(async (req: Request) => {
     // both create overlapping roster entries.
     await tx.$queryRaw`SELECT id FROM "Employee" WHERE id = ${d.employeeId} AND "companyId" = ${session.companyId} FOR UPDATE`;
     const rows = await tx.shiftAssignment.findMany({
-      where: { employeeId: d.employeeId, employee: { companyId: session.companyId }, OR: [{ endDate: null }, { endDate: { gte: startDate } }] },
+      where: { employeeId: d.employeeId, employee: { companyId: session.companyId, AND: teamScope(session) }, OR: [{ endDate: null }, { endDate: { gte: startDate } }] },
       orderBy: { startDate: "asc" },
     });
     if (rows.some((row) => row.startDate >= startDate) || rows.length > 1) {

@@ -34,7 +34,8 @@ test.describe("regularization review and designation creation", () => {
     try {
       const me = await request.get("/api/auth/me");
       expect(me.ok()).toBeTruthy();
-      employeeId = (await me.json()).user.employee.id;
+      const reviewer = await db.employee.findUniqueOrThrow({ where: { id: (await me.json()).user.employee.id } });
+      employeeId = (await db.employee.findFirstOrThrow({ where: { companyId: reviewer.companyId, id: {not: reviewer.id}, status: "ACTIVE" } })).id;
       // Never overwrite pre-existing demo records via the regularization upsert.
       for (const date of dates) {
         const where = { employeeId_date: { employeeId, date: new Date(date) } };
@@ -43,11 +44,11 @@ test.describe("regularization review and designation creation", () => {
         expect(await db.overtimeLog.findUnique({ where })).toBeNull();
       }
       for (const [index, date] of dates.entries()) {
-        const response = await request.post("/api/attendance/regularize", { data: { date, checkIn: "09:00", checkOut: "18:00", reason: `E2E ${suffix} ${index}` } });
-        expect(response.status()).toBe(201);
-        const result = await response.json();
-        ids.push(result.request.id);
-        employeeId = result.request.employeeId;
+        const row = await db.regularizationRequest.create({data: {
+          employeeId, date: new Date(date), checkInAt: new Date(`${date}T03:30:00Z`),
+          checkOutAt: new Date(`${date}T12:30:00Z`), reason: `E2E ${suffix} ${index}`,
+        }});
+        ids.push(row.id);
       }
       await page.goto("/attendance");
       const approve = page.locator("div.flex.flex-wrap.items-center.gap-3.py-3").filter({ hasText: `E2E ${suffix} 0` });

@@ -1,11 +1,13 @@
+import type { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
 import { getCompanySettings } from "@/lib/attendance";
 import { addCalendarDays, dateOnlyInTimeZone, monthEnd, monthStart } from "@/lib/utils";
-import { aggregateLateMonth, effectiveLateMinutes, graceMinutesForShift } from "@/lib/rules";
+import { remainingLate } from "@/lib/payroll-inputs";
+import { aggregateLateMonth, isPayrollWorkingDay } from "@/lib/rules";
 
 export type ReportType = "attendance" | "late" | "overtime";
 
-export async function buildReportRows(companyId: string, month: string, type: ReportType): Promise<Record<string, unknown>[]> {
+export async function buildReportRows(companyId: string, month: string, type: ReportType, scope: Prisma.EmployeeWhereInput = {}): Promise<Record<string, unknown>[]> {
   const settings = await getCompanySettings(companyId);
   const start = monthStart(month);
   const end = monthEnd(month);
@@ -18,13 +20,13 @@ export async function buildReportRows(companyId: string, month: string, type: Re
 
   const [employees, attendance, logs, holidays] = await Promise.all([
     db.employee.findMany({
-      where: { companyId, dateOfJoining: { lte: end }, OR: [{ dateOfLeaving: null }, { dateOfLeaving: { gte: start } }] },
-      include: { department: { select: { name: true } }, defaultShift: { select: { workingDays: true } } },
+      where: { companyId, AND: scope, dateOfJoining: { lte: end }, OR: [{ dateOfLeaving: null }, { dateOfLeaving: { gte: start } }] },
+      include: { shiftAssignments: {where:{startDate:{lte:end},OR:[{endDate:null},{endDate:{gte:start}}]},orderBy:{startDate:"desc"},include:{shiftType:{select:{workingDays:true}}}}, department: { select: { name: true } }, defaultShift: { select: { workingDays: true } } },
       orderBy: { employeeCode: "asc" },
     }),
     db.attendanceRecord.findMany({
       where: { companyId, date: { gte: start, lte: end } },
-      select: { employeeId: true, status: true, lateMinutes: true, workedMinutes: true, otMinutes: true, date: true, shiftType: { select: { graceMinutes: true } } },
+      select: { employeeId: true, status: true, adjustedMinutes: true, appliedGraceMinutes: true, lateMinutes: true, workedMinutes: true, otMinutes: true, date: true, shiftType: { select: { graceMinutes: true } } },
     }),
     type === "overtime" ? db.overtimeLog.findMany({
       where: { companyId, date: { gte: start, lte: end } },
@@ -34,8 +36,7 @@ export async function buildReportRows(companyId: string, month: string, type: Re
   ]);
   // Same grace as payroll (src/lib/attendance.ts): the shift's own grace
   // when the record has a shift, else the company late-rule grace.
-  const lateAfterGrace = (record: { lateMinutes: number; shiftType: { graceMinutes: number } | null }) =>
-    effectiveLateMinutes(record.lateMinutes, graceMinutesForShift(record.shiftType?.graceMinutes, settings.lateRules.graceMinutes));
+  const lateAfterGrace = (record: typeof attendance[number]) => ["WEEK_OFF", "HOLIDAY"].includes(record.status) ? 0 : remainingLate(record, settings.lateRules.graceMinutes);
   const attendanceByEmployee = new Map<string, typeof attendance>();
   for (const record of attendance) {
     const list = attendanceByEmployee.get(record.employeeId) ?? [];
@@ -57,7 +58,8 @@ export async function buildReportRows(companyId: string, month: string, type: Re
       if (day < new Date(Date.UTC(employee.dateOfJoining.getUTCFullYear(), employee.dateOfJoining.getUTCMonth(), employee.dateOfJoining.getUTCDate()))) continue;
       if (employee.dateOfLeaving && day > employee.dateOfLeaving) continue;
       const key = day.toISOString().slice(0, 10);
-      const weekOff = day.getUTCDay() === settings.weekOffDay && (employee.defaultShift?.workingDays ?? 6) < 7;
+      const shift = employee.shiftAssignments.find(a=>a.startDate<=day && (!a.endDate || a.endDate>=day))?.shiftType ?? employee.defaultShift;
+      const weekOff = !isPayrollWorkingDay(day, settings.weekOffDay, shift?.workingDays ?? 6, false);
       if (!weekOff && !holidaySet.has(key) && !recordDates.has(key)) missingWorkingDays++;
     }
     const present = records.filter((record) => ["PRESENT", "LATE", "HALF_DAY"].includes(record.status)).length;

@@ -16,6 +16,21 @@ export async function api<T = unknown>(url: string, init?: RequestInit): Promise
   return res.json() as Promise<T>;
 }
 
+/** Multipart upload (no JSON content type). Decodes base64 in the browser. */
+export async function FILES<T = unknown>(url: string, fields: Record<string, string | { name: string; type: string; data: string }>) {
+  const form = new FormData();
+  for (const [key, value] of Object.entries(fields)) {
+    if (typeof value === "string") form.set(key, value);
+    else form.set(key, new File([Uint8Array.from(atob(value.data), (c) => c.charCodeAt(0))], value.name, { type: value.type }));
+  }
+  const res = await fetch(url, { method: "POST", body: form });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({ error: "Upload failed" }));
+    throw new Error(data.error || "Upload failed");
+  }
+  return res.json() as Promise<T>;
+}
+
 export function post<T = unknown>(url: string, body: unknown): Promise<T> {
   return api<T>(url, { method: "POST", body: JSON.stringify(body) });
 }
@@ -53,4 +68,15 @@ export function downloadCsv(filename: string, rows: Record<string, unknown>[]) {
   a.download = filename;
   a.click();
   URL.revokeObjectURL(a.href);
+}
+
+/** Collect stable, numbered pages for existing registers and complete CSV exports. */
+export async function register<T, K extends string>(url: string, key: K): Promise<T & { [P in K]: unknown[] }> {
+  type Page = T & { [P in K]: unknown[] } & { totalPages?: number; pagination?: {totalPages:number} };
+  const first = await api<Page>(url);
+  for (let page = 2; page <= (first.totalPages ?? first.pagination?.totalPages ?? 1); page++) {
+    const next = await api<Page>(`${url}${url.includes('?') ? '&' : '?'}page=${page}`);
+    first[key].push(...next[key]);
+  }
+  return first;
 }

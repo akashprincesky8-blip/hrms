@@ -37,11 +37,30 @@ const nextConfig = {
         ],
       },
       {
+        source: "/vendor/face-api.esm.js",
+        headers: [{ key: "Cache-Control", value: "public, max-age=31536000, immutable" }],
+      },
+      {
+        source: "/face-models/:file*",
+        headers: [
+          { key: "Cache-Control", value: "public, max-age=31536000, immutable" },
+          { key: "Cross-Origin-Resource-Policy", value: "same-origin" },
+        ],
+      },
+      {
+        source: "/clock/sw.js",
+        headers: [{key:"Service-Worker-Allowed",value:"/clock"},{key:"Cache-Control",value:"no-store"}],
+      },
+      {
         source: "/sw.js",
         headers: [
           { key: "Cache-Control", value: "no-store, no-cache, must-revalidate" },
           { key: "Service-Worker-Allowed", value: "/" },
         ],
+      },
+      {
+        source: "/clock/manifest.webmanifest",
+        headers: [{ key: "Content-Type", value: "application/manifest+json" },{ key: "Cache-Control", value: "public, max-age=3600" }],
       },
       {
         source: "/manifest.json",

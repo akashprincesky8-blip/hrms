@@ -19,14 +19,15 @@ export default function LoginForm() {
     setBusy(true);
     setError(null);
     try {
-      const result = await post<{ user: { mustChangePassword?: boolean } }>("/api/auth/login", { email, password });
+      const result = await post<{ user: { mustChangePassword?: boolean; role?: string } }>("/api/auth/login", { email, password });
       // Honor the middleware's ?next= only for same-site absolute paths
       // (never protocol-relative //evil.com or back to /login).
       const nextParam = new URLSearchParams(window.location.search).get("next");
       const safeNext = nextParam && nextParam.startsWith("/") && !nextParam.startsWith("//") && !nextParam.startsWith("/login")
         ? nextParam
         : "/dashboard";
-      router.replace(result.user.mustChangePassword ? "/change-password" : safeNext);
+      const home = result.user.role === "CONTRACTOR" ? "/supplier" : safeNext;
+      router.replace(result.user.mustChangePassword ? "/change-password" : home);
       router.refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Login failed");

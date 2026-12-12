@@ -1,3 +1,4 @@
+import { isPayrollWorkingDay } from "@/lib/rules";
 import { db } from "@/lib/db";
 import { handle, requireAuth } from "@/lib/api";
 import { getCompanySettings, isHoliday } from "@/lib/attendance";
@@ -9,9 +10,9 @@ export const GET = handle(async () => {
   const settings = await getCompanySettings(session.companyId);
   const dateOnly = dateOnlyInTimeZone(new Date(), settings.timezone);
   const month = monthStart(dateOnly.toISOString().slice(0, 7));
-  const isApprover = ["ADMIN", "HR", "MANAGER"].includes(session.role);
+  const isApprover = ["ADMIN", "HR"].includes(session.role);
   const holidayToday = await isHoliday(session.companyId, dateOnly);
-  const weekOffToday = dateOnly.getUTCDay() === settings.weekOffDay;
+  const ownScope = isApprover ? {} : {employeeId:session.employeeId ?? ""};
 
   const [todayRecords, eligible] = await Promise.all([
     db.attendanceRecord.findMany({
@@ -24,7 +25,7 @@ export const GET = handle(async () => {
         OR: [{ dateOfLeaving: null }, { dateOfLeaving: { gte: dateOnly } }],
         ...(isApprover ? {} : { id: session.employeeId ?? "" }),
       },
-      select: { id: true, defaultShift: { select: { startTime: true, companyId: true } } },
+      select: { id: true, defaultShift: { select: { graceMinutes:true, workingDays:true, startTime: true, companyId: true } } },
     }),
   ]);
   const presentToday = todayRecords.filter((record) => ["PRESENT", "LATE", "HALF_DAY"].includes(record.status)).length;
@@ -38,39 +39,39 @@ export const GET = handle(async () => {
   // the late-arrival grace) has started; before that they are "yet to arrive".
   let missedShift = 0;
   let notStartedToday = 0;
-  if (!holidayToday && !weekOffToday && unrecorded.length) {
+  if (!holidayToday && unrecorded.length) {
     const dayEnd = new Date(dateOnly.getTime() + 86_399_999);
     const [assignments, fallbackShift] = await Promise.all([
       db.shiftAssignment.findMany({
         where: { employeeId: { in: unrecorded.map((e) => e.id) }, startDate: { lte: dayEnd }, OR: [{ endDate: null }, { endDate: { gte: dateOnly } }] },
         orderBy: { startDate: "desc" },
-        select: { employeeId: true, shiftType: { select: { startTime: true, companyId: true } } },
+        select: { employeeId: true, shiftType: { select: { graceMinutes:true, workingDays:true, startTime: true, companyId: true } } },
       }),
-      db.shiftType.findFirst({ where: { companyId: session.companyId }, orderBy: { code: "asc" }, select: { startTime: true } }),
+      db.shiftType.findFirst({ where: { companyId: session.companyId }, orderBy: { code: "asc" }, select: { graceMinutes:true, workingDays:true, startTime: true } }),
     ]);
     const now = Date.now();
     const day = dateOnly.toISOString().slice(0, 10);
     for (const employee of unrecorded) {
       const assigned = assignments.find((a) => a.employeeId === employee.id && a.shiftType.companyId === session.companyId)?.shiftType;
-      const startTime = assigned?.startTime
-        ?? (employee.defaultShift?.companyId === session.companyId ? employee.defaultShift.startTime : undefined)
-        ?? fallbackShift?.startTime;
+      const shift = assigned ?? (employee.defaultShift?.companyId === session.companyId ? employee.defaultShift : null) ?? fallbackShift;
+      if (!isPayrollWorkingDay(dateOnly,settings.weekOffDay,shift?.workingDays ?? 6,false)) continue;
+      const startTime = shift?.startTime;
       const start = startTime ? zonedDateTimeToUtc(day, startTime, settings.timezone) : null;
-      if (start && now < start.getTime() + settings.lateRules.graceMinutes * 60_000) notStartedToday++;
+      if (start && now < start.getTime() + (shift?.graceMinutes ?? settings.lateRules.graceMinutes) * 60_000) notStartedToday++;
       else missedShift++;
     }
   }
   const absentToday = explicitAbsent + missedShift;
 
   const otMonth = await db.overtimeLog.aggregate({
-    where: { companyId: session.companyId, date: { gte: month }, status: { in: ["AUTO_DRAFT", "APPROVED", "PAID"] as never } },
+    where: { ...ownScope, companyId: session.companyId, date: { gte: month }, status: { in: ["AUTO_DRAFT", "APPROVED", "PAID"] as never } },
     _sum: { actualMinutes: true },
   });
 
   const trendStart = addCalendarDays(dateOnly, -13);
   const trendGroups = await db.attendanceRecord.groupBy({
     by: ["date", "status"],
-    where: { companyId: session.companyId, date: { gte: trendStart, lte: dateOnly } },
+    where: { ...ownScope, companyId: session.companyId, date: { gte: trendStart, lte: dateOnly } },
     _count: { _all: true },
   });
   const trend: { date: string; presentPct: number; late: number; present: number; total: number }[] = [];
@@ -96,10 +97,11 @@ export const GET = handle(async () => {
     db.notification.findMany({ where: { userId: session.sub, isRead: false }, orderBy: { createdAt: "desc" }, take: 5 }),
   ]);
 
+  const pendingLate = isApprover ? await db.lateAdjustment.count({where:{status:"PENDING",attendance:{companyId:session.companyId}}}) : 0;
   return Response.json({
     today: { presentToday, lateToday, onLeaveToday, absentToday, notStartedToday, isHolidayToday: holidayToday },
     otMonthHours: Math.round(((otMonth._sum.actualMinutes ?? 0) / 60) * 10) / 10,
-    trend, myToday, pendingApprovals: pendingRegularizations + pendingLeaves + pendingOt, timezone: settings.timezone,
+    trend, myToday, pendingLate, pendingApprovals: pendingLate + pendingRegularizations + pendingLeaves + pendingOt, timezone: settings.timezone,
     announcements, upcomingHoliday, notifications, role: session.role, name: session.name,
   });
 });

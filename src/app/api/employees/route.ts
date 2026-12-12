@@ -1,3 +1,4 @@
+import { teamScope } from "@/lib/workforce";
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import bcrypt from "bcryptjs";
@@ -22,6 +23,7 @@ export const GET = handle(async (req: Request) => {
   const pagination = parsePagination(url, { defaultPageSize: 100, maxPageSize: 200 });
   if (!pagination) return jsonError("page and pageSize must be positive integers (pageSize ≤ 200)");
   const where: Prisma.EmployeeWhereInput = {
+    AND: teamScope(session),
     companyId: session.companyId,
     ...(q ? { OR: [
       { firstName: { contains: q, mode: "insensitive" } }, { lastName: { contains: q, mode: "insensitive" } },
@@ -47,7 +49,7 @@ export const GET = handle(async (req: Request) => {
       const { baseSalary: _baseSalary, bankName: _bankName, bankAccount: _bankAccount, bankIfsc: _bankIfsc,
         panNumber: _panNumber, uanNumber: _uanNumber, pfNumber: _pfNumber, esiNumber: _esiNumber, ...safe } = employee;
       void [_baseSalary, _bankName, _bankAccount, _bankIfsc, _panNumber, _uanNumber, _pfNumber, _esiNumber];
-      return safe;
+      return {...safe,location:employee.location ? {id:employee.location.id,name:employee.location.name}:null};
     });
     return Response.json({ employees: safeEmployees, pagination: paginationOut });
   }

@@ -19,11 +19,7 @@ jobs:
           cache: npm
       - name: Install locked dependencies
         run: npm ci
-      # Surface dependency advisories in CI. Non-blocking for now: several
-      # fixes require major upgrades (vitest, zod, eslint) tracked via
-      # Dependabot PRs; flip continue-on-error off once those land.
       - name: Audit dependencies (critical)
-        continue-on-error: true
         run: npm audit --audit-level=critical
       - name: Generate and validate Prisma client
         run: npx prisma generate && npx prisma validate
@@ -37,10 +33,11 @@ jobs:
         # Surface compiler errors as check annotations (visible in the PR)
         # in addition to failing the step.
         run: |
-          npx tsc --noEmit --pretty false > /tmp/tsc.txt 2>&1 || true
+          status=0
+          npx tsc --noEmit --pretty false > /tmp/tsc.txt 2>&1 || status=$?
           grep "error TS" /tmp/tsc.txt | head -100 | while IFS= read -r line; do echo "::error::$line"; done || true
           cat /tmp/tsc.txt
-          ! grep -q "error TS" /tmp/tsc.txt
+          exit "$status"
       - name: Unit tests
         run: npm test
       - name: Unit test coverage (lib layer, gated)

@@ -25,7 +25,7 @@ Legend: ✅ implemented in the MVP · 🔜 schema-ready, UI/flow on the roadmap
 - Shift resolution: roster → employee default → company first shift
 - **Late arrival detection** against shift start + grace period; monthly late-mark counting and HR escalation flags
 - Early-leave minutes, worked-minutes, half-day status when work < half the shift
-- **Regularization**: employee submits date + times + reason; employees can see request status and ADMIN/HR/MANAGER can approve or reject pending requests on Attendance. Approval recomputes late/OT/status and marks attendance regularized. Approved leave (including half-day) and paid overtime must be resolved before approval; payroll-locked periods cannot be changed.
+- **Regularization**: employee submits date + times + reason; employees can see request status and ADMIN/HR can approve or reject pending requests on Attendance. Approval recomputes late/OT/status and marks attendance regularized. Approved leave (including half-day) and paid overtime must be resolved before approval; payroll-locked periods cannot be changed.
 - The punch card shows the signed-in employee’s own company-local day, independent of the selected records month, and offers checkout for an eligible open overnight punch.
 - Manual sources supported in the data model (BIOMETRIC / MANUAL) for device integrations
 - 🔜 Biometric device sync (ZKTeco etc.), offline punch queue in the PWA, selfie punch, shift-based weekly-off calendars
@@ -38,7 +38,8 @@ Legend: ✅ implemented in the MVP · 🔜 schema-ready, UI/flow on the roadmap
 - Caps: daily, weekly, monthly (per employee usage ledger shown in UI)
 - Minimum OT block + rounding (discard < 30 min, round to 15)
 - `requirePreApproval` mode: OT is only payable after explicit approval
-- OT ledger per employee per month; OT links to payslips when paid
+- OT ledger per employee per month; OT links to payslips when calculated; payment is recorded separately
+- **Late-arrival extra time (shipped)**: when the shift has closed and an employee is still working, the employee requests the extra minutes and an independent approver decides. Approved minutes split into payable OT (upserted into the normal `OvertimeLog` ledger with the applicable multiplier) and compensatory off; the requester can never approve their own request, and payroll-locked months are refused
 - 🔜 OT budget per department, planned-vs-actual variance reports, mass-approval, shift-plan-linked OT forecasting
 
 ## 5. Shifts & Roster ✅
@@ -57,17 +58,17 @@ Legend: ✅ implemented in the MVP · 🔜 schema-ready, UI/flow on the roadmap
 - Approved leave auto-marks attendance `ON_LEAVE` across the range
 - 🔜 Holiday calendar per region, leave encashment in payroll, comp-off generation from OT, delegation during absence
 
-## 7. Payroll ✅
+## 7. Payroll — [operating rules and limitations](PAYROLL_RULES.md)
 
 - Salary structures: JSON components (FIXED or PERCENT_OF_BASIC earnings/deductions) + basic amount per employee
-- One-click monthly run for all active employees:
+- Monthly calculation for employees employed during the period; independent admin approval and separate payment reference:
   - Attendance aggregation: present / absent / half-days → LOP
   - **OT pay** at each log's captured multiplier
   - **Late-arrival deductions** via the policy engine (incl. automatic half-day trigger)
-  - **India statutory preset**: PF (12% up to ₹15,000 wage ceiling), ESI (0.75% up to ₹21,000 gross), Professional Tax slabs, TDS estimate (new-regime-style slabs, standard deduction)
+  - **India statutory estimates (not legally verified)**: PF (12% up to ₹15,000 wage ceiling), ESI (0.75% up to ₹21,000 gross), Professional Tax slabs, TDS estimate (new-regime-style slabs, standard deduction)
   - **Global preset**: no statutory lines; fully rule-driven
 - Payslip viewer with component-wise breakdown; runs are idempotent per month and totals are stored on the run
-- 🔜 Payslip PDF export & email, arrears and bonus/ad-hoc payments, full-and-final settlement, salary revision history, bank advice file (CSV for bank upload)
+- 🔜 Payslip PDF export & email, arrears and bonus/ad-hoc payments, full-and-final settlement, mid-month salary revisions, bank advice file (CSV for bank upload)
 
 ## 8. Reports & Analytics ✅
 
@@ -102,20 +103,53 @@ Legend: ✅ implemented in the MVP · 🔜 schema-ready, UI/flow on the roadmap
 - Training programs (mandatory flag for plant inductions), assignments, due dates, scores
 - 🔜 Skill-gap reports per production line, expiry alerts, training-cost tracking, multi-operator machine coverage matrix
 
-## 13. Expenses & Assets 🔜 (schema ready: `ExpenseClaim`, `Asset`, `AssetAssignment`)
+## 13. Expenses, advances, petty cash & exit ✅ (see [operating rules](PAYROLL_RULES.md))
 
-- Expense claims (category, amount, receipt, approval); asset issue/return with condition
-- 🔜 Advance requests and recovery in payroll, asset registers with warranty expiry
+- Expense claims (category, amount, approval, completed-payment reference) and paid salary advances with a scheduled instalment ledger recovered from the current or future month's payroll
+- Petty cash vouchers with a signed ledger, independent review and a negative-balance guard
+- Full-and-final exit: handover checklist, payables entered only after the final month's payroll is paid, automatic deduction of unscheduled advance balances, independent review, payment record and handover/settlement PDFs
+- Asset issue/return with condition; clearance refuses an outstanding asset return
+- **Gratuity (shipped)**: computed from verified joining/leaving dates and the verified monthly basic (+DA) — five-year continuous-service test (4 y + 240 days counts), 15/26 of wages per completed year, ₹20,00,000 statutory ceiling. The figure and its basis are shown to the reviewer and stored on the settlement; a higher amount is refused
+- 🔜 Receipt/OCR intake, bank transfer initiation, asset registers with warranty expiry
 
-## 14. Manufacturing Suite 🔜 (schema ready: `Contractor`, `ContractorWorker`, `SafetyIncident`, `PPEIssue`)
+## 14. Manufacturing Suite — partial
+
+Monthly contractor employee linking, payroll/attendance register and CSV are available under Contractors. Legacy badges and safety/PPE data remain separate.
+
+**The module is opt-in per organization.** The platform administrator decides
+whether an organization has labour providers at all (Settings are not involved;
+see [Platform administration](PLATFORM_ADMIN.md)). Off means off: no Contractors
+menu, and the contractor APIs refuse. Turning it off also removes provider
+logins.
+
+**Provider portal (shipped).** HR creates one login per provider. The provider
+signs in at `/login` and lands on `/supplier`, which shows only its own workers:
+the monthly roster, day-wise in/out/worked/OT and its own supplier invoice. It
+never sees employee salary, other providers or another company. Disabling or
+removing the login, resetting the password or switching the module off ends an
+open portal immediately.
 
 - Contractor management: licence numbers, compliance metadata (expiry tracking)
 - Contractor worker register (badge numbers, trades, ID proofs)
+- Supplier invoices per provider and month (taxable/GST/other split, unique provider invoice number, PDF) with independent administrator review that reconciles every rostered worker to that month's payslip and stores the reconciliation
 - Safety incidents: type (near miss / injury / property damage / hazard), severity, corrective action, closure tracking
 - PPE issue register with return due dates
-- 🔜 Contractor worker attendance, compliance expiry alerts, incident analytics, PPE stock levels
+- 🔜 Statutory contract-labour returns (Form XIII/register), compliance expiry alerts, incident analytics, PPE stock levels, accounts-payable ageing and TDS on contractor bills
 
-## 15. Communication & Platform 🚧
+## 15. Attendance devices, field work and PWA ✅ (partial)
+
+- Dedicated installable attendance app at `/clock` (own manifest, scoped service worker, session login, viewport/safe-area handling) hosting the punch register and site/pass views
+- Online-only punching. Offline punches are **not** queued: the worker is told no punch was recorded and must request a correction. No offline cache of personal data
+- Client sites with assignment-specific GPS: an authorised daily assignment replaces the company fence for that day; accuracy must be inside the radius and the distance is stored for both punches
+- Gate passes with paid/unpaid decision (official duty always paid), exit/return GPS checks, one open pass per worker, and blocking of checkout until the pass is closed
+- **Office kiosk (shipped)**: one shared phone at the door runs `/clock`; employees check in *and* out by face on that same screen. The device holds its own key (no employee login), and every punch is re-verified server-side. A colleague who has no smartphone is covered by the same device
+- **Face attendance (shipped)**: self-enrolment with explicit consent (3–8 samples averaged server-side), per-device face requirement, configurable match threshold and minimum quality, HR-visible enrolment board and last-week match failures, and immediate revocation (employee withdraws consent or HR removes it). No photos or vectors are ever returned by a read API, and no camera frame leaves the phone
+- **Passkeys (optional)**: employees who enrolled a passkey on their own phone can also verify with the phone's fingerprint/device unlock; kiosk punches use a dedicated challenge purpose so an assertion can never be replayed as a session unlock
+- **Buddy verification (opt-in)**: HR/Admin/Manager can verify a coworker on the device — the verifier's own face is matched in the same flow, the operation is audited, and the resulting secret is bound to that one device/operator/employee
+- **Shared terminal, code + PIN (shipped)**: employees who have no smartphone *and* no company email punch at the door with an **employee code + PIN** on `/attendance-app` — a separate installable app (own manifest and service worker) so an HR session is never left open on the shared device. HR issues resets/revokes PINs in Settings → Attendance terminal; only a bcrypt hash is stored and the PIN is shown once. The code session is *punch-only*: it can read its own punch card and check in/out, nothing else, and it lives in its own cookie so the HR user who set the device up stays signed in. Forgot a PIN? The terminal prints an attendance slip, HR confirms it at the desk, and the worker then chooses a new PIN — no SMS or email needed. Tokens are single-use, expire in 30 minutes and every confirmation is audited
+- 🔜 Offline queue with signed local storage, per-device certificates, liveness/anti-spoof model
+
+## 16. Communication & Platform 🚧
 
 - ✅ Announcements with audience targeting (all / department / location)
 - ✅ Late-escalation notifications and audit writes for payroll, approvals, settings, users, employees and invoices

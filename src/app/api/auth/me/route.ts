@@ -2,7 +2,9 @@ import { db } from "@/lib/db";
 import { handle, requireAuth } from "@/lib/api";
 
 export const GET = handle(async () => {
-  const session = await requireAuth();
+  // The shared terminal reads this to greet the worker; it returns their own
+  // profile only, so a punch-only session is enough.
+  const session = await requireAuth(undefined, { allowCodeSession: true });
   const user = await db.user.findUnique({
     where: { id: session.sub },
     include: {

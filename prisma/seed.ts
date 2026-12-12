@@ -7,8 +7,12 @@
  * Run: npm run db:seed   (or via `npm run demo`)
  */
 import { PrismaClient, Prisma } from "@prisma/client";
+
+/** Demo-only PIN for the shared terminal; HR issues real ones in Settings. */
+const DEMO_TERMINAL_PIN = "1234";
 import bcrypt from "bcryptjs";
 import {
+  netPunchMinutes,
   computeLateArrival,
   computeOvertime,
   parseHHMM,
@@ -75,6 +79,8 @@ async function main() {
   }
 
   console.log("🌱 Seeding Nypun HRMS demo...");
+  console.log(`   Shared attendance terminal: employees use their employee code + PIN ${DEMO_TERMINAL_PIN} at /attendance-app`);
+  console.log("   Labour provider portal: provider@shakti.example / Provider@123 — sees only Shakti's own workers");
 
   const company = await db.company.create({
     data: {
@@ -84,6 +90,9 @@ async function main() {
       country: "IN",
       currency: "INR",
       timezone: "Asia/Kolkata",
+      // The demo plant uses labour providers, so the platform administrator has
+      // switched the module on for it. Every other organization starts with it off.
+      modulesJson: { contractors: true },
       settings: {
         create: {
           otRuleJson: DEFAULT_OT_RULES as unknown as Prisma.InputJsonObject,
@@ -128,10 +137,10 @@ async function main() {
     { name: "Afternoon Shift B", code: "B", startTime: "14:30", endTime: "23:00", graceMinutes: 10, isNightShift: false, color: "#F59E0B" },
     { name: "Night Shift C", code: "C", startTime: "22:00", endTime: "06:30", graceMinutes: 10, isNightShift: true, color: "#7C3AED" },
   ];
-  const shifts: Record<string, { id: string; startTime: string; endTime: string; isNightShift: boolean; graceMinutes: number }> = {};
+  const shifts: Record<string, { id: string; startTime: string; endTime: string; isNightShift: boolean; graceMinutes: number; breakMinutes: number }> = {};
   for (const s of shiftDefs) {
     const created = await db.shiftType.create({ data: { companyId: company.id, ...s } });
-    shifts[s.code] = { id: created.id, startTime: created.startTime, endTime: created.endTime, isNightShift: created.isNightShift, graceMinutes: created.graceMinutes };
+    shifts[s.code] = { id: created.id, startTime: created.startTime, endTime: created.endTime, isNightShift: created.isNightShift, graceMinutes: created.graceMinutes, breakMinutes: created.breakMinutes };
   }
 
   // Leave types
@@ -219,8 +228,14 @@ async function main() {
       },
     });
 
+    // Demo PIN so the shared attendance terminal (code + PIN, for employees
+    // without a smartphone) works out of the box. Real PINs are issued by HR in
+    // Settings → Attendance terminal and are never stored in readable form.
     const user = await db.user.create({
-      data: { email: def.email, passwordHash: hash, role: def.role, companyId: company.id, mustChangePassword: false },
+      data: {
+        email: def.email, passwordHash: hash, role: def.role, companyId: company.id, mustChangePassword: false,
+        ...(def.role === "EMPLOYEE" ? { pinHash: await bcrypt.hash(DEMO_TERMINAL_PIN, 10), pinSetAt: new Date() } : {}),
+      },
     });
     await db.employee.update({ where: { id: emp.id }, data: { userId: user.id } });
 
@@ -283,7 +298,7 @@ async function main() {
 
   for (const e of employees) {
     const shift = shifts[e.def.shift];
-    const win = shiftWindow(shift.startTime, shift.endTime);
+    const win = shiftWindow(shift.startTime, shift.endTime, shift.breakMinutes);
     const site = e.def.location === "office" ? office : plant;
     let monthLateCount = 0;
     let lateMonth = -1;
@@ -318,7 +333,7 @@ async function main() {
       // Today: nobody has punched in for a shift that has not started yet.
       if (checkIn > seedNow) continue;
 
-      const lateComputation = computeLateArrival(parseHHMM(shift.startTime), checkIn, lateRules, monthLateCount, COMPANY_TZ, win.end);
+      const lateComputation = computeLateArrival(parseHHMM(shift.startTime), checkIn, { ...lateRules, graceMinutes:shift.graceMinutes }, monthLateCount, COMPANY_TZ, win.end);
       if (lateComputation.isLate) monthLateCount++;
 
       // Overtime on ~28% of days: 40-110 extra minutes
@@ -326,12 +341,12 @@ async function main() {
       const extraOt = otRoll < 0.28 ? rand(otRules.minMinutesPerBlock + 10, 110) : 0;
       const earlyLeave = otRoll > 0.9 ? rand(5, 20) : 0;
 
-      const checkOutMinutes = win.start + win.scheduledMinutes + extraOt - earlyLeave;
+      const checkOutMinutes = win.end + extraOt - earlyLeave;
       const plannedCheckOut = atTime(day, checkOutMinutes);
       // A shift still in progress has an open punch (no check-out yet).
       const checkOut = plannedCheckOut > seedNow ? null : plannedCheckOut;
 
-      const workedMinutes = checkOut ? Math.round((checkOut.getTime() - checkIn.getTime()) / 60000) : 0;
+      const workedMinutes = checkOut ? netPunchMinutes(Math.round((checkOut.getTime() - checkIn.getTime()) / 60000),win.scheduledMinutes,shift.breakMinutes) : 0;
 
       const ot = computeOvertime({
         shiftStart: win.start,
@@ -403,6 +418,11 @@ async function main() {
   for (const [name, badge, trade] of [["Ramesh Pawar", "C-101", "Fitter"], ["Iqbal Sheikh", "C-102", "Welder"], ["Ganesh Salunkhe", "C-103", "Helper"]] as const) {
     await db.contractorWorker.create({ data: { contractorId: contractor.id, name, badgeNo: badge, trade, idProof: "Aadhaar (on file)" } });
   }
+  // Demo provider login: the supplier sees only its own workers.
+  const providerUser = await db.user.create({
+    data: { companyId: company.id, email: "provider@shakti.example", passwordHash: await bcrypt.hash("Provider@123", 10), role: "CONTRACTOR", mustChangePassword: false },
+  });
+  await db.contractor.update({ where: { id: contractor.id }, data: { userId: providerUser.id } });
 
   await db.safetyIncident.create({
     data: {

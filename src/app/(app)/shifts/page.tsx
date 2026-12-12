@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { Moon, Sun, Plus } from "lucide-react";
-import { api, post } from "@/lib/client";
+import { register, post } from "@/lib/client";
 import { Card, Badge, Spinner, Modal, Field, EmptyState } from "@/components/ui";
 import { fmtDate, fmtTime } from "@/lib/utils";
 
@@ -48,13 +48,13 @@ export default function ShiftsPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await api<{ shiftTypes: ShiftType[]; assignments: Assignment[]; isApprover: boolean; canManage: boolean }>("/api/shifts");
+      const data = await register<{ shiftTypes: ShiftType[]; assignments: Assignment[]; isApprover: boolean; canManage: boolean }, "assignments">("/api/shifts", "assignments");
       setShiftTypes(data.shiftTypes);
       setAssignments(data.assignments);
       setIsApprover(data.isApprover);
       setCanManage(data.canManage);
       if (data.canManage) {
-        const empData = await api<{ employees: typeof employees }>("/api/employees");
+        const empData = await register<{ employees: typeof employees }, "employees">("/api/employees?pageSize=200", "employees");
         setEmployees(empData.employees);
       }
       setError(null);

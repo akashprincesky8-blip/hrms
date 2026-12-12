@@ -35,9 +35,9 @@ Status legend: ✅ shipped in MVP · 🚧 next · 🔮 later
 
 **Acceptance criteria:** run a complete hire-to-appraise lifecycle without touching the database.
 
-## Phase 3 — Factory floor depth 🔮
+## Phase 3 — Factory floor depth 🚧 (kiosk & extra time shipped)
 
-1. **Biometric integration**: device sync (e.g. ZKTeco/Realtime) + import adapter, source-of-truth merging with PWA punches
+1. **Office face kiosk ✅**: one shared phone at the door, face check-in **and** checkout on the same screen, device-key auth, self-enrolment with consent, optional passkeys, opt-in buddy verification, HR enrolment board. No vendor SDK and no biometric hardware. A vendor-device import adapter (ZKTeco/Realtime) remains open for sites that already bought hardware
 2. **Offline punch queue**: service-worker background sync for dead-zone factory areas, conflict resolution rules
 3. **Roster planner**: weekly grid, A/B/C auto-rotation, night-shift allowance automation, shift-swap approvals
 4. **Contractor labour compliance**: contractor worker attendance, licence/compliance expiry alerts, wage register export

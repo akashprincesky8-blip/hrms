@@ -58,6 +58,8 @@ export interface OvertimeRules {
   holidayMultiplier: number;
   /** Extra multiplier added for night shifts (e.g. 0.1) */
   nightShiftExtra: number;
+  /** Smallest extra-time block an employee may ask HR to approve. */
+  minimumMinutes: number;
   /** Max paid OT hours per day / week / month */
   dailyCapHours: number;
   weeklyCapHours: number;
@@ -89,6 +91,7 @@ export const DEFAULT_OT_RULES: OvertimeRules = {
   weekOffMultiplier: 2,
   holidayMultiplier: 2,
   nightShiftExtra: 0.1,
+  minimumMinutes: 15,
   dailyCapHours: 4,
   weeklyCapHours: 14,
   monthlyCapHours: 50,
@@ -151,6 +154,19 @@ export function shiftWindow(startTime: string, endTime: string, breakMinutes = 0
   return { start, end, scheduledMinutes: Math.max(0, end - start - breakMinutes) };
 }
 
+/** A shift crossing midnight belongs to its start date, not the punch date. */
+export function inOvernightTail(shift: {startTime: string; endTime: string} | null, minute: number) {
+  if (!shift) return false;
+  const window = shiftWindow(shift.startTime, shift.endTime);
+  return minute < window.end - 1440;
+}
+
+/** Apply the scheduled unpaid break only to a completed window. Short
+ * punches cannot establish when a break was actually taken. */
+export function netPunchMinutes(elapsed: number, scheduled: number, unpaid: number) {
+  return Math.max(0, elapsed - Math.min(unpaid, Math.max(0, elapsed - scheduled)));
+}
+
 export function roundTo(n: number, step: number): number {
   if (step <= 0) return Math.round(n);
   return Math.round(n / step) * step;
@@ -192,9 +208,10 @@ interface OtInput {
 export function computeOvertime(input: OtInput): OtComputation {
   const r = input.rules;
   const empty = { rawOtMinutes: 0, otMinutes: 0, cappedOtMinutes: 0, otType: "WEEKDAY" as const, multiplier: 0, capped: false };
-  if (!r.enabled || input.workedMinutes <= input.scheduledMinutes) return empty;
+  const threshold = input.isHoliday || input.isWeekOff ? 0 : input.scheduledMinutes;
+  if (!r.enabled || input.workedMinutes <= threshold) return empty;
 
-  const raw = input.workedMinutes - input.scheduledMinutes;
+  const raw = input.workedMinutes - threshold;
   const ot = roundTo(raw, r.roundingMinutes);
   if (ot < r.minMinutesPerBlock) return { ...empty, rawOtMinutes: raw };
 
@@ -358,7 +375,9 @@ function round2(n: number): number {
 
 /** Whether a calendar date belongs to the payroll working-day denominator. */
 export function isPayrollWorkingDay(date: Date, weekOffDay: number, workingDays: number, paidHoliday: boolean): boolean {
-  return !paidHoliday && !(workingDays < 7 && date.getUTCDay() === weekOffDay);
+  // Consecutive weekly rest days ending on the configured off day.
+  const daysBeforeOff = (weekOffDay - date.getUTCDay() + 7) % 7;
+  return !paidHoliday && daysBeforeOff >= 7 - workingDays;
 }
 
 /** Portion of an approved paid half-day that does not overlap worked time. */
