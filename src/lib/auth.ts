@@ -45,8 +45,9 @@ export async function signSession(payload: SessionPayload): Promise<string> {
   void _companyName;
   return new SignJWT({ ...claims })
     .setProtectedHeader({ alg: "HS256" })
+    .setAudience(payload.loginMethod === "code" ? "hrms:terminal" : "hrms:session")
     .setIssuedAt()
-    .setExpirationTime("7d")
+    .setExpirationTime(payload.loginMethod === "code" ? "12h" : "7d")
     .sign(sessionSecret());
 }
 
@@ -91,7 +92,11 @@ export async function verifyTerminalChallenge(token: string) {
 
 export async function verifySessionToken(token: string): Promise<SessionPayload | null> {
   try {
-    const { payload } = await jwtVerify(token, sessionSecret());
+    const { payload } = await jwtVerify(token, sessionSecret(), { algorithms: ["HS256"] });
+    const audience = payload.loginMethod === "code" ? "hrms:terminal" : "hrms:session";
+    if (payload.aud !== audience || typeof payload.sub !== "string" ||
+        typeof payload.companyId !== "string" ||
+        (payload.loginMethod !== undefined && !["password", "code"].includes(String(payload.loginMethod)))) return null;
     return payload as unknown as SessionPayload;
   } catch {
     return null;
@@ -102,7 +107,8 @@ export async function verifySessionToken(token: string): Promise<SessionPayload 
 export async function getSession(): Promise<SessionPayload | null> {
   const store = await cookies();
   const token = store.get(SESSION_COOKIE)?.value;
-  return token ? verifySessionToken(token) : null;
+  const claims = token ? await verifySessionToken(token) : null;
+  return claims?.loginMethod === "code" ? null : claims;
 }
 
 /**
@@ -114,7 +120,7 @@ export async function getPunchSession(): Promise<SessionPayload | null> {
   const terminal = store.get(TERMINAL_COOKIE)?.value;
   if (terminal) {
     const claims = await verifySessionToken(terminal);
-    if (claims) return claims;
+    if (claims?.loginMethod === "code") return claims;
   }
   return getSession();
 }
@@ -131,6 +137,7 @@ export async function getFreshSession(cookieName: string = SESSION_COOKIE): Prom
   const raw = store.get(cookieName)?.value;
   const claims = raw ? await verifySessionToken(raw) : null;
   if (!claims) return null;
+  if (cookieName === TERMINAL_COOKIE ? claims.loginMethod !== "code" : claims.loginMethod === "code") return null;
   const user = await db.user.findUnique({
     where: { id: claims.sub },
     include: {
@@ -163,5 +170,7 @@ export async function getFreshSession(cookieName: string = SESSION_COOKIE): Prom
     mustChangePassword: user.mustChangePassword,
     tokenVersion: user.tokenVersion,
     companyName: user.company?.name,
+    loginMethod: claims.loginMethod,
+    employeeCode: user.employee?.employeeCode,
   };
 }

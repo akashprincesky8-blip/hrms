@@ -590,7 +590,14 @@ describe("database-backed route workflows", () => {
     shared.sub='independent';
     for(const action of ['approve','record-payment'])expect((await call(decidePayroll,send('PATCH','/api/payroll/run',{action,id,reference:'bank-final'}))).status).toBe(200);
     const exit=(input:object)=>call(settle,post('/api/settlements',input));
-    expect((await exit({action:'prepare',code:'FINAL',receiver:'E',pendingWork:'None',assets:'Returned',access:'Revoked',clearance:'HR',arrears:0,leave:200,overtime:0,bonus:100,gratuity:500,gratuityBasis:'Test',other:0,notice:0,deductions:0})).status).toBe(200);
+    const preparation={action:'prepare',code:'FINAL',receiver:'E',pendingWork:'None',assets:'Returned',access:'Revoked',clearance:'HR',arrears:0,leave:200,overtime:0,bonus:100,gratuity:500,gratuityBasis:'Test',other:0,notice:0,deductions:0};
+    // Missing verified wages must not bypass the guard or reserve recoveries.
+    expect((await exit(preparation)).status).toBe(409);
+    const structure=await shared.db.salaryStructure.create({data:{companyId:'c',name:'Exit wages',componentsJson:[]}});
+    await shared.db.employeeSalary.create({data:{employeeId:employee.id,structureId:structure.id,basicAmount:26000,effectiveFrom:new Date('2035-03-01')}});
+    expect((await exit(preparation)).status).toBe(409); // ineligible, even below the statutory ceiling
+    expect(await shared.db.exitCase.count({where:{employeeId:employee.id}})).toBe(0);
+    expect((await exit({action:'prepare',code:'FINAL',receiver:'E',pendingWork:'None',assets:'Returned',access:'Revoked',clearance:'HR',arrears:0,leave:200,overtime:0,bonus:100,gratuity:0,gratuityBasis:'Ineligible; discretionary payment separately',other:500,notice:0,deductions:0})).status).toBe(200);
     const row=await shared.db.exitCase.findFirstOrThrow({where:{employeeId:employee.id}});
     expect(Number(row.net)).toBe(700);
     const decision={action:'review',id:row.id,approve:true,note:'Cleared'};

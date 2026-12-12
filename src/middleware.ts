@@ -25,7 +25,7 @@ async function sessionClaims(req: NextRequest) {
   const token = req.cookies.get(SESSION_COOKIE)?.value;
   if (!token) return null;
   try {
-    return (await jwtVerify(token, sessionSecret())).payload;
+    return (await jwtVerify(token, sessionSecret(), { algorithms: ["HS256"], audience: "hrms:session" })).payload;
   } catch {
     return null;
   }

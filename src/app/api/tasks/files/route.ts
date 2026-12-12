@@ -1,3 +1,4 @@
+import { boundedFormData } from "@/lib/uploads";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { db } from '@/lib/db';
 import { ApiError, handle, jsonError, requireAuth } from '@/lib/api';
@@ -57,11 +58,7 @@ export const GET = handle(async (req) => {
 
 export const POST = handle(async (req) => {
   const { companyId, sub } = await requireAuth(['ADMIN']);
-  // Content-Length may be absent (chunked upload); the decoded file size below
-  // is authoritative.
-  const declared = Number(req.headers.get('content-length'));
-  if (declared > MAX + 512 * 1024) return jsonError('Attachment limit is 2 MB', 413);
-  const form = await req.formData();
+  const form = await boundedFormData(req, MAX + 512 * 1024);
   const taskId = String(form.get('taskId') ?? '');
   const file = form.get('file');
   await task(companyId, taskId, sub, 'ADMIN');

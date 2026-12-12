@@ -19,6 +19,9 @@ export async function requireAuth(
 ) {
   const session = options?.allowCodeSession ? await freshPunchSession() : await getFreshSession();
   if (!session) throw new ApiError(401, "Please sign in to continue");
+  if (session.loginMethod === "code" && !options?.allowCodeSession) {
+    throw new ApiError(403, "Terminal sessions may only record attendance");
+  }
   if (session.mustChangePassword && !options?.allowPasswordChange) {
     throw new ApiError(403, "Change your temporary password before continuing");
   }

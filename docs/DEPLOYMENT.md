@@ -16,7 +16,7 @@ Stop with `Ctrl+C`. The database persists in `.embedded-pg/`; delete that ignore
 Create a `.env` with a random secret, then start the stack:
 
 ```bash
-printf 'SESSION_SECRET=%s\nPOSTGRES_PASSWORD=%s\n' "$(openssl rand -base64 48)" "$(openssl rand -base64 24)" > .env
+printf 'SESSION_SECRET=%s\nPOSTGRES_PASSWORD=%s\n' "$(openssl rand -base64 48)" "$(openssl rand -hex 24)" > .env
 docker compose up --build -d
 # Optional demo data (do not seed production):
 docker compose run --rm migrate npx prisma db seed
@@ -56,6 +56,7 @@ Back up the database before baselining. New installations should only run `migra
 | `COMPANY_GSTIN`, `COMPANY_STATE_CODE`, `COMPANY_ADDRESS` | no | Billing identity fallbacks |
 | `DOCUMENT_KEY_HEX` | for documents/attachments | 64 hex characters (32 bytes) from a cryptographic generator. Encrypts employee documents and internal task attachments; back it up separately from PostgreSQL. Losing it makes those files unrecoverable |
 | `COMPLIANCE_REVIEWERS` | for Indian pay policies | Comma-separated Admin user IDs allowed to approve compensation schedules. Without it no schedule can be approved |
+| `GRATUITY_ALLOW_240_DAYS` | no (`false`) | Opt-in jurisdiction-dependent service eligibility; requires compliance review (see below) |
 | `CRON_SECRET` | for task reminders | 32+ random characters sent as `Authorization: Bearer …` to `POST /api/tasks/reminders` by your scheduler |
 | `WEBAUTHN_RP_ID` | no | Registrable domain for passkeys (e.g. `hr.example.com`). Unset = request host, which works for localhost and LAN hostnames |
 | `WEBAUTHN_ORIGIN` | no | Exact WebAuthn origin when TLS terminates on another hostname; defaults to `https://<WEBAUTHN_RP_ID>` when that is set |
@@ -83,3 +84,38 @@ Back up the database before baselining. New installations should only run `migra
 Create schema changes with `npm run db:migrate`, review the generated SQL, commit it, and run `npm run db:deploy` on release. Never use `db push` against production.
 
 The service worker caches public static assets only. Authenticated HTML and API data are never persisted, and logout purges caches left by older versions.
+
+## Upload limits and gratuity configuration
+
+Compose explicitly forwards the documented optional application variables from
+`.env`; recreate the app container after changing them (`docker compose up -d`).
+The `.env` file itself is not mounted or copied into the runtime image.
+
+Set an ingress request-body limit (for example `client_max_body_size 4m` in nginx),
+request timeouts and per-user rate limits. The application independently counts
+streamed multipart bytes before parsing: documents allow a 3 MiB file in a
+3,300,000-byte body; task attachments allow a 2 MiB file plus 512 KiB framing.
+Chunked uploads work without a Content-Length header. These bounds include fields.
+
+Gratuity defaults to five-year eligibility and rounds a service fraction strictly
+exceeding six months up for the payable-years calculation. Dates use elapsed UTC
+calendar anniversaries. DA is read from salary-structure earnings with code `DA`
+(fixed or percent of basic); missing/invalid last-drawn salary fails closed.
+Both preview APIs and settlement creation use the same calculation. Additional
+contractual/discretionary amounts belong in `other`, not statutory gratuity.
+
+`GRATUITY_ALLOW_240_DAYS=true` enables the jurisdiction-dependent four-year plus
+240-day interpretation. Leave it false until a qualified compliance reviewer
+has confirmed applicability and continuous-service evidence. Calendar elapsed
+days alone do not establish legally qualifying days worked. Death/disablement,
+other special eligibility rules, historical salary reconstruction, and treatment
+under applicable current legislation require a separate reviewed process; this
+engine is not legal advice or a replacement for that review. Validate basic/DA
+against the last drawn wages before approving a settlement.
+
+### Session upgrade note
+
+Session JWTs now require distinct `hrms:session` and `hrms:terminal` audiences.
+Deploying this change intentionally signs out existing sessions issued without
+an audience; users must sign in again. Terminal tokens expire after 12 hours,
+matching their cookie lifetime, and are rejected in the normal session cookie.
