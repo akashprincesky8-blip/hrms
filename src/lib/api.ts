@@ -1,21 +1,48 @@
-import { getFreshSession } from "./auth";
+import { getFreshSession, getPunchSession, TERMINAL_COOKIE } from "./auth";
 import { logError } from "./logger";
 import type { Role } from "@prisma/client";
 
 export { ApiError } from "./errors";
 import { ApiError } from "./errors";
 
-/** Authenticate against the database so deactivation and role changes take effect immediately. */
-export async function requireAuth(roles?: Role[], options?: { allowPasswordChange?: boolean }) {
-  const session = await getFreshSession();
+/**
+ * Authenticate against the database so deactivation and role changes take effect
+ * immediately.
+ *
+ * Sessions opened on the shared attendance terminal with an employee code + PIN
+ * are *punch-only*: they never unlock HRMS pages or data APIs. Only handlers
+ * that explicitly opt in with `allowCodeSession` accept them.
+ */
+export async function requireAuth(
+  roles?: Role[],
+  options?: { allowPasswordChange?: boolean; allowCodeSession?: boolean },
+) {
+  const session = options?.allowCodeSession ? await freshPunchSession() : await getFreshSession();
   if (!session) throw new ApiError(401, "Please sign in to continue");
   if (session.mustChangePassword && !options?.allowPasswordChange) {
     throw new ApiError(403, "Change your temporary password before continuing");
   }
   if (roles?.length && !roles.includes(session.role)) {
+    if (session.companyId) {
+      const { writeAudit } = await import("./audit");
+      await writeAudit({companyId:session.companyId,userId:session.sub,action:"ACCESS_DENIED",entity:"Permission",meta:{role:session.role,required:roles}})
+        .catch(error => logError("audit",error,{action:"ACCESS_DENIED"}));
+    }
     throw new ApiError(403, "You do not have permission for this action");
   }
   return session;
+}
+
+/**
+ * Resolve a punch session from either cookie, then re-check the account against
+ * the database exactly like a password session (active user, live token version,
+ * company not suspended). Terminal sessions must not be able to skip that.
+ */
+async function freshPunchSession() {
+  const claims = await getPunchSession();
+  if (!claims) return null;
+  const fresh = await getFreshSession(claims.loginMethod === "code" ? TERMINAL_COOKIE : undefined);
+  return fresh && fresh.sub === claims.sub ? fresh : null;
 }
 
 type Handler<Ctx> = (req: Request, ctx: Ctx) => Promise<Response>;

@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
+  MapPin, Wallet, Files, MessagesSquare,
   LayoutDashboard,
   Users,
   Clock,
@@ -32,17 +33,30 @@ export interface SessionUser {
   role: string;
   email: string;
   company: string;
+  /** Modules the platform administrator enabled for this organization. */
+  modules?: { contractors?: boolean };
 }
 
 const NAV = [
   { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   { href: "/attendance", label: "Attendance", icon: Clock, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { href: "/field", label: "Sites & gate passes", icon: MapPin, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { href: "/finance", label: "Expenses & advances", icon: Wallet, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { href: "/documents", label: "Documents", icon: Files, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { href: "/tasks", label: "HR & Admin tasks", icon: MessagesSquare, roles: ["ADMIN", "HR"] },
   { href: "/overtime", label: "Overtime", icon: Timer, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   { href: "/shifts", label: "Shifts", icon: CalendarRange, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   { href: "/leave", label: "Leave", icon: CalendarDays, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
-  { href: "/payroll", label: "Payroll", icon: Banknote, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { href: "/payroll", label: "Payroll", icon: Banknote, roles: ["ADMIN", "HR"] },
   { href: "/invoices", label: "Invoices & Tally", icon: Receipt, roles: ["ADMIN", "HR", "MANAGER"] },
   { href: "/employees", label: "Employees", icon: Users, roles: ["ADMIN", "HR", "MANAGER"] },
+  // Only shown when the platform administrator enabled the labour module for
+  // this organization; organizations without labour providers never see it.
+  { href: "/contractors", label: "Contractors", icon: Users, roles: ["ADMIN", "HR"], module: "contractors" as const },
+  // Labour-provider portal: its own, single entry.
+  { href: "/supplier", label: "My workers", icon: Users, roles: ["CONTRACTOR"], providerHome: true },
+  { href: "/settlements", label: "Exit & settlement", icon: Files, roles: ["ADMIN", "HR"] },
+  { href: "/compensation", label: "Pay policies", icon: Banknote, roles: ["ADMIN", "HR"] },
   { href: "/reports", label: "Reports", icon: FileBarChart, roles: ["ADMIN", "HR", "MANAGER"] },
   { href: "/settings", label: "Settings", icon: Settings, roles: ["ADMIN", "HR"] },
 ];
@@ -72,7 +86,8 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
     router.refresh();
   }
 
-  const items = NAV.filter((n) => n.roles.includes(user.role));
+  const items = NAV.filter((n) => n.roles.includes(user.role) && (!("module" in n && n.module) || user.modules?.contractors));
+  const isProvider = user.role === "CONTRACTOR";
 
   const sidebar = (
     <div className="flex h-full flex-col">
@@ -103,7 +118,7 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
         })}
       </nav>
       <div className="border-t border-white/10 p-3">
-        {installEvt && (
+        {!isProvider && installEvt && (
           <button
             onClick={() => installEvt.prompt()}
             className="mb-2 flex w-full items-center gap-2 rounded-lg bg-accent/20 px-3 py-2 text-xs font-medium text-amber-200 hover:bg-accent/30"

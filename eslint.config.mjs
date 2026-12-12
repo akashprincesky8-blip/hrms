@@ -7,7 +7,22 @@ import { FlatCompat } from "@eslint/eslintrc";
 const compat = new FlatCompat({ baseDirectory: dirname(fileURLToPath(import.meta.url)) });
 
 const config = [
-  { ignores: [".next/**", "coverage/**", "public/sw.js", "next-env.d.ts", "node_modules/**", "test-results/**", "playwright-report/**"] },
+  {
+    ignores: [
+      ".next/**",
+      "coverage/**",
+      "public/sw.js",
+      "next-env.d.ts",
+      "node_modules/**",
+      "test-results/**",
+      "playwright-report/**",
+      // Third-party, copied verbatim (never bundled, never edited) so the
+      // on-device face engine can be imported at runtime instead of through
+      // the bundler. Linting minified vendor code only produced 2k+ warnings.
+      "public/vendor/**",
+      "public/face-models/**",
+    ],
+  },
   ...compat.extends("next/core-web-vitals", "next/typescript"),
 ];
 

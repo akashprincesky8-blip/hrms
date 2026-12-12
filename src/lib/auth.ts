@@ -1,10 +1,19 @@
 import { SignJWT, jwtVerify } from "jose";
 import { cookies } from "next/headers";
+import { NextResponse } from "next/server";
 import { db } from "./db";
 import { sessionSecret } from "./session-secret";
 import type { Role } from "@prisma/client";
 
 export const SESSION_COOKIE = "nupurhrms_session";
+
+/**
+ * Cookie a shared attendance terminal (`/attendance-app`) uses when an employee
+ * signs in with code + PIN. It is a *separate* cookie from the normal session so
+ * that a punched employee never replaces — or is blocked by — an HR person's
+ * signed-in browser, and a punch session can never be mistaken for a login.
+ */
+export const TERMINAL_COOKIE = "nupurhrms_terminal";
 
 export interface SessionPayload {
   sub: string;
@@ -18,6 +27,16 @@ export interface SessionPayload {
   tokenVersion?: number;
   /** Display name of the tenant company (fresh sessions only; never signed into the cookie). */
   companyName?: string;
+  /**
+   * How this session signed in. `code` sessions come from the shared attendance
+   * terminal (/attendance-app) and may only punch — the HRMS itself still needs
+   * a password. Absent means a normal password sign-in.
+   */
+  loginMethod?: "password" | "code";
+  /** Employee code, for the terminal to greet the worker without a lookup. */
+  employeeCode?: string;
+  /** Labour provider a `CONTRACTOR` login belongs to (one provider per login). */
+  contractorId?: string;
 }
 
 export async function signSession(payload: SessionPayload): Promise<string> {
@@ -29,6 +48,45 @@ export async function signSession(payload: SessionPayload): Promise<string> {
     .setIssuedAt()
     .setExpirationTime("7d")
     .sign(sessionSecret());
+}
+
+export interface SessionCookieOptions {
+  /** Shorter lifetime for shared-terminal sessions. */
+  maxAgeSeconds?: number;
+}
+
+export const DEFAULT_SESSION_MAX_AGE = 60 * 60 * 24 * 7;
+
+/** Attach the signed session to a response (single place for cookie flags). */
+export function applySessionCookie(response: NextResponse, token: string, options: SessionCookieOptions = {}) {
+  response.cookies.set(SESSION_COOKIE, token, {
+    httpOnly: true,
+    sameSite: "lax",
+    path: "/",
+    maxAge: options.maxAgeSeconds ?? DEFAULT_SESSION_MAX_AGE,
+    secure: process.env.NODE_ENV === "production",
+  });
+  return response;
+}
+
+/** Signed token pair for the short-lived "prove it is you" step. */
+export async function signTerminalChallenge(payload: { employeeId: string; companyId: string; exp: number }) {
+  return new SignJWT({ ...payload, purpose: "TERMINAL_CHALLENGE" })
+    .setProtectedHeader({ alg: "HS256" })
+    .setIssuedAt()
+    .setExpirationTime("3m")
+    .sign(sessionSecret());
+}
+
+export async function verifyTerminalChallenge(token: string) {
+  try {
+    const { payload } = await jwtVerify(token, sessionSecret());
+    const p = payload as unknown as { purpose?: string; employeeId?: string; companyId?: string; exp?: number };
+    if (p.purpose !== "TERMINAL_CHALLENGE" || !p.employeeId || !p.companyId || (p.exp ?? 0) * 1000 < Date.now()) return null;
+    return p as { employeeId: string; companyId: string; exp: number };
+  } catch {
+    return null;
+  }
 }
 
 export async function verifySessionToken(token: string): Promise<SessionPayload | null> {
@@ -47,15 +105,45 @@ export async function getSession(): Promise<SessionPayload | null> {
   return token ? verifySessionToken(token) : null;
 }
 
+/**
+ * The session that authorises *attendance only*: the terminal cookie first, then
+ * a normal session. Used solely by the punch APIs and the terminal page.
+ */
+export async function getPunchSession(): Promise<SessionPayload | null> {
+  const store = await cookies();
+  const terminal = store.get(TERMINAL_COOKIE)?.value;
+  if (terminal) {
+    const claims = await verifySessionToken(terminal);
+    if (claims) return claims;
+  }
+  return getSession();
+}
+
+/** Display name of a provider login; called only for the CONTRACTOR role. */
+async function contractorName(contractorId: string) {
+  const contractor = await db.contractor.findUnique({ where: { id: contractorId }, select: { name: true } });
+  return contractor?.name ?? null;
+}
+
 /** Re-read role, company, employee link and active status on every authorized request. */
-export async function getFreshSession(): Promise<SessionPayload | null> {
-  const claims = await getSession();
+export async function getFreshSession(cookieName: string = SESSION_COOKIE): Promise<SessionPayload | null> {
+  const store = await cookies();
+  const raw = store.get(cookieName)?.value;
+  const claims = raw ? await verifySessionToken(raw) : null;
   if (!claims) return null;
   const user = await db.user.findUnique({
     where: { id: claims.sub },
-    include: { employee: true, company: { select: { isSuspended: true, name: true } } },
+    include: {
+      employee: true,
+      company: { select: { isSuspended: true, name: true } },
+      // A supplier login must not keep working after its provider is removed.
+      contractorAccount: { select: { id: true } },
+    },
   });
   if (!user?.isActive || user.company?.isSuspended) return null;
+  // A labour-provider login without a live provider record is a dangling
+  // credential: refuse it rather than open an empty portal.
+  if (user.role === "CONTRACTOR" && !user.contractorAccount) return null;
   // Tokens issued before a password change/reset (or deactivation) carry an
   // older tokenVersion and stop verifying here. Tokens minted before this
   // column existed have no version claim and count as version 0.
@@ -66,7 +154,12 @@ export async function getFreshSession(): Promise<SessionPayload | null> {
     role: user.role,
     companyId: user.companyId,
     employeeId: user.employee?.id,
-    name: user.employee ? `${user.employee.firstName} ${user.employee.lastName}` : user.email,
+    name: user.employee
+      ? `${user.employee.firstName} ${user.employee.lastName}`
+      : user.contractorAccount?.id
+        ? (await contractorName(user.contractorAccount.id)) ?? user.email
+        : user.email,
+    contractorId: user.contractorAccount?.id,
     mustChangePassword: user.mustChangePassword,
     tokenVersion: user.tokenVersion,
     companyName: user.company?.name,

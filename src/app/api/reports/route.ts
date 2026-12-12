@@ -1,3 +1,4 @@
+import { teamScope } from "@/lib/workforce";
 import { handle, requireAuth } from "@/lib/api";
 import { buildReportRows, type ReportType } from "@/lib/reports";
 import { currentMonth } from "@/lib/utils";
@@ -17,6 +18,6 @@ export const GET = handle(async (req: Request) => {
   const rawType = url.searchParams.get("type") || "attendance";
   const type: ReportType = ["attendance", "late", "overtime"].includes(rawType) ? (rawType as ReportType) : "attendance";
 
-  const rows = await buildReportRows(session.companyId, month, type);
+  const rows = await buildReportRows(session.companyId, month, type, teamScope(session));
   return Response.json({ month, type, rows });
 });

@@ -1,9 +1,10 @@
+import { teamScope, leaveCalendar } from "@/lib/workforce";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { getCompanySettings, isRangeInLockedPayroll, PAYROLL_LOCKED_MESSAGE } from "@/lib/attendance";
 import { dateOnlySchema } from "@/lib/validation";
-import { addCalendarDays, parseDateOnly, todayISO } from "@/lib/utils";
+import { parseDateOnly, todayISO } from "@/lib/utils";
 import { computeOpeningBalance } from "@/lib/leave";
 
 export const GET = handle(async () => {
@@ -18,7 +19,7 @@ export const GET = handle(async () => {
       where: { employeeId: session.employeeId, year }, include: { leaveType: true },
     }) : Promise.resolve([]),
     db.leaveRequest.findMany({
-      where: isApprover ? { employee: { companyId: session.companyId } } : { employeeId: session.employeeId ?? "" },
+      where: isApprover ? { employee: { companyId: session.companyId, AND: teamScope(session) } } : { employeeId: session.employeeId ?? "" },
       include: {
         employee: { select: { firstName: true, lastName: true, employeeCode: true } },
         leaveType: true,
@@ -70,18 +71,12 @@ export const POST = handle(async (req: Request) => {
   if (input.isHalfDay && start.getTime() !== end.getTime()) return jsonError("Half-day leave must use the same start and end date");
   if (await isRangeInLockedPayroll(session.companyId, start, end)) return jsonError(PAYROLL_LOCKED_MESSAGE, 409);
 
-  const [leaveType, settings, holidays] = await Promise.all([
+  const [leaveType, settings] = await Promise.all([
     db.leaveType.findFirst({ where: { id: input.leaveTypeId, companyId: session.companyId } }),
     getCompanySettings(session.companyId),
-    db.holiday.findMany({ where: { companyId: session.companyId, date: { gte: start, lte: end } }, select: { date: true } }),
   ]);
   if (!leaveType) return jsonError("Leave type not found", 404);
-
-  const holidaySet = new Set(holidays.map((h) => h.date.toISOString().slice(0, 10)));
-  let workingDays = 0;
-  for (let cursor = start; cursor <= end; cursor = addCalendarDays(cursor, 1)) {
-    if (cursor.getUTCDay() !== settings.weekOffDay && !holidaySet.has(cursor.toISOString().slice(0, 10))) workingDays++;
-  }
+  const workingDays = (await leaveCalendar(session.companyId,session.employeeId,start,end,settings.weekOffDay)).length;
   const days = input.isHalfDay ? (workingDays ? 0.5 : 0) : workingDays;
   if (days <= 0) return jsonError("The selected range contains no working days");
   const year = start.getUTCFullYear();

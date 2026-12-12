@@ -1,3 +1,4 @@
+import { teamScope } from "@/lib/workforce";
 import { z } from "zod";
 import { handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { clientIp } from "@/lib/ratelimit";
@@ -31,7 +32,7 @@ export const POST = handle(async (req: Request) => {
   const parsed = insightsSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid request"));
 
-  const rows = await buildReportRows(session.companyId, parsed.data.month, parsed.data.type);
+  const rows = await buildReportRows(session.companyId, parsed.data.month, parsed.data.type, teamScope(session));
   if (rows.length === 0) return jsonError("No report data for this month — generate insights after attendance exists");
 
   const insights = await aiComplete({

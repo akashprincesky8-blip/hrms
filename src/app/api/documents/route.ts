@@ -1,0 +1,64 @@
+import {createCipheriv,createDecipheriv,randomBytes,randomUUID} from 'node:crypto';
+import {z} from 'zod';
+import {db} from '@/lib/db';
+import {ApiError,handle,jsonError,requireAuth} from '@/lib/api';
+import {writeAudit} from '@/lib/audit';
+import {dateOnlySchema} from '@/lib/validation';
+
+function key(){
+ const value=process.env.DOCUMENT_KEY_HEX??'';
+ if(!/^[a-fA-F0-9]{64}$/.test(value))throw new ApiError(503,'Private document storage requires a dedicated encryption key. Contact the system operator.');
+ return Buffer.from(value,'hex');
+}
+const privateHeaders={'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'};
+export const GET=handle(async req=>{
+ const {companyId,employeeId,role,sub}=await requireAuth();
+ const admin=['ADMIN','HR'].includes(role);
+ const where={employee:{companyId},...(admin?{}:{employeeId:employeeId??''}),encrypted:{not:null}};
+ const id=new URL(req.url).searchParams.get('id');
+ if(!id){
+ const rows=await db.document.findMany({where,select:{id:true,category:true,uploadedAt:true,status:true,expiryDate:true,verifiedAt:true,verifiedBy:admin,remarks:admin,employee:{select:{employeeCode:true,firstName:true,lastName:true}}},orderBy:{uploadedAt:'desc'}});
+ return Response.json({rows,admin,configured:/^[a-fA-F0-9]{64}$/.test(process.env.DOCUMENT_KEY_HEX??'')},{headers:privateHeaders});
+ }
+ const row=await db.document.findFirst({where:{...where,id}});
+ if(!row?.encrypted||!row.mime)return jsonError('Document not found',404);
+ const data=Buffer.from(row.encrypted);
+ const decrypt=createDecipheriv('aes-256-gcm',key(),data.subarray(0,12));
+ decrypt.setAuthTag(data.subarray(12,28));decrypt.setAAD(Buffer.from(`${companyId}:${row.employeeId}:${row.id}:${row.category}`));
+ const bytes=Buffer.concat([decrypt.update(data.subarray(28)),decrypt.final()]);
+ await writeAudit({companyId,userId:sub,action:'DOCUMENT_DOWNLOADED',entity:'Document',entityId:id});
+ return new Response(bytes,{headers:{...privateHeaders,'Content-Type':row.mime,'Content-Disposition':`attachment; filename="document-${id}.${row.mime.split('/')[1]}"`}});
+});
+export const POST=handle(async req=>{
+ const {companyId,employeeId,role,sub}=await requireAuth();
+ const secret=key();
+ const size=Number(req.headers.get('content-length'));
+ if(!size||size>3300000)return jsonError('Upload limit is 3 MB',413);
+ const form=await req.formData();
+ const category=z.string().trim().min(2).max(80).safeParse(form.get('category'));
+ const file=form.get('file');const expiry=form.get('expiry');const code=form.get('code');
+ if(!category.success||!(file instanceof File)||!file.size||file.size>3145728||(expiry&&!dateOnlySchema.safeParse(expiry).success))return jsonError('Check document, category and expiry date');
+ const owner=await db.employee.findFirst({where:{companyId,...(code&&['ADMIN','HR'].includes(role)?{employeeCode:String(code)}:{id:employeeId??''})},select:{id:true}});
+ if(!owner)return jsonError('Employee not found',404);
+ const content=Buffer.from(await file.arrayBuffer());
+ const mime=content.subarray(0,5).toString()==='%PDF-'?'application/pdf':content.subarray(0,8).toString('hex')==='89504e470d0a1a0a'?'image/png':content.subarray(0,3).toString('hex')==='ffd8ff'?'image/jpeg':null;
+ if(!mime)return jsonError('Only PDF, JPEG or PNG accepted');
+ const id=randomUUID(),iv=randomBytes(12),encrypt=createCipheriv('aes-256-gcm',secret,iv);
+ encrypt.setAAD(Buffer.from(`${companyId}:${owner.id}:${id}:${category.data}`));
+ const stored=Buffer.concat([encrypt.update(content),encrypt.final()]);
+ await db.$transaction(async tx=>{
+ await tx.document.create({data:{id,name:category.data,category:category.data,employeeId:owner.id,fileUrl:`/api/documents?id=${id}`,mime,expiryDate:expiry?new Date(String(expiry)):null,encrypted:Buffer.concat([iv,encrypt.getAuthTag(),stored])}});
+ await writeAudit({companyId,userId:sub,entity:'Document',entityId:id,action:'DOCUMENT_UPLOADED'},tx);
+ });return Response.json({id},{status:201});
+});
+export const PATCH=handle(async req=>{
+ const {companyId,employeeId,sub}=await requireAuth(['ADMIN','HR']);
+ const parsed=z.object({id:z.string().min(1),status:z.enum(['APPROVED','REJECTED']),remarks:z.string().trim().min(2).max(500)}).safeParse(await req.json().catch(()=>null));
+ if(!parsed.success)return jsonError('Enter a decision and remarks');
+ const {id,status,remarks}=parsed.data;
+ await db.$transaction(async tx=>{
+ const result=await tx.document.updateMany({where:{id,employee:{companyId},employeeId:{not:employeeId??''},encrypted:{not:null},status:'PENDING'},data:{status,remarks,verifiedAt:new Date(),verifiedBy:sub}});
+ if(!result.count)throw new ApiError(409,'A different reviewer or pending document is required');
+ await writeAudit({companyId,userId:sub,entity:'Document',entityId:id,action:`DOCUMENT_${status}`},tx);
+ });return Response.json({ok:true});
+});

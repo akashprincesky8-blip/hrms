@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { Banknote, Play, FileText, Download, Printer } from "lucide-react";
-import { api, post, del, downloadCsv } from "@/lib/client";
+import { api, register, patch, post, del, downloadCsv } from "@/lib/client";
 import { Card, Badge, Spinner, Modal, EmptyState } from "@/components/ui";
 import { fmtMoney, currentMonth, fmtInstantDate } from "@/lib/utils";
 
@@ -12,6 +12,9 @@ function previousMonth(month: string): string {
 }
 
 interface Run {
+  processedById: string | null;
+  paidAt: string | null;
+  bankLedger?:string|null;
   id: string;
   month: string;
   status: string;
@@ -31,12 +34,24 @@ interface Payslip {
   netPay: string;
   payrollRun?: { month: string; status: string; processedAt: string | null };
   componentsJson: {
+    cost?:{monthly:number;annual:number;pf:number;esi:number;fixed:number;employerCost:number};
     lines?: { code: string; name: string; type: string; amount: number }[];
   } | null;
   employee: { firstName: string; lastName: string; employeeCode: string; department?: { name: string } | null };
 }
 
 export default function PayrollPage() {
+  const [preview,setPreview] = useState<{month:string;count:number;total:number;ledgers:string[];company?:string} | null>(null);
+  async function previewJournal() {
+    setError(null);
+    setRunning(true);
+    try {
+      const data = await api<{count:number;total:number;ledgers:string[];company?:string}>(`/api/tally/payroll?month=${month}`);
+      setPreview({...data,month});
+    } catch(e) {setError(e instanceof Error ? e.message : "Preview failed");}
+    finally {setRunning(false);}
+  }
+  const [adminId, setAdminId] = useState<string | null>(null);
   const [runs, setRuns] = useState<Run[]>([]);
   const [payslips, setPayslips] = useState<Payslip[]>([]);
   const [isApprover, setIsApprover] = useState(false);
@@ -54,7 +69,8 @@ export default function PayrollPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await api<{ runs: Run[]; payslips: Payslip[]; isApprover: boolean }>(`/api/payroll/payslips?month=${month}`);
+      const data = await register<{ admin: boolean; userId: string; runs: Run[]; payslips: Payslip[]; isApprover: boolean }, "payslips">(`/api/payroll/payslips?month=${month}`, "payslips");
+      setAdminId(data.admin ? data.userId : null);
       setRuns(data.runs);
       setPayslips(data.payslips);
       setIsApprover(data.isApprover);
@@ -75,7 +91,7 @@ export default function PayrollPage() {
     setSuccess(null);
     try {
       const res = await post<{ payslips: number; totalNet: number }>("/api/payroll/run", { month });
-      setSuccess(`Payroll completed: ${res.payslips} payslips, net ₹${res.totalNet.toLocaleString("en-IN")}`);
+      setSuccess(`Calculated, awaiting independent approval: ${res.payslips} payslips, net ₹${res.totalNet.toLocaleString("en-IN")}`);
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Payroll failed");
@@ -87,6 +103,23 @@ export default function PayrollPage() {
     if (!window.confirm("Delete this failed payroll run so the month can be retried?")) return;
     try { await del(`/api/payroll/run?id=${encodeURIComponent(id)}`); await load(); }
     catch (error) { setError(error instanceof Error ? error.message : "Could not delete run"); }
+  }
+
+  async function decide(run: Run, action: "approve" | "record-payment") {
+    const reference = action === "record-payment" ? window.prompt("Enter the completed payment reference. This does not send money.") : undefined;
+    if (reference === null || (action === "approve" && !window.confirm(`Approve payroll for ${run.month}?`))) return;
+    const bankLedger=action==='record-payment'?window.prompt('Tally bank ledger name (leave blank to skip payment XML)')?.trim():undefined;
+    if(action==='record-payment'&&bankLedger===undefined)return;
+    const paymentDate=bankLedger?window.prompt('Completed bank payment date (YYYY-MM-DD)'):undefined;
+    if(bankLedger&&!paymentDate)return;
+    setRunning(true);
+    setSuccess(null);
+    try {
+      await patch("/api/payroll/run", {id:run.id, action, reference,bankLedger:bankLedger||undefined,paymentDate});
+      await load();
+      setSuccess(action === "approve" ? "Payroll approved" : "Payment recorded");
+    } catch (e) { setError(e instanceof Error ? e.message : "Decision failed"); }
+    finally { setRunning(false); }
   }
 
   function exportCsv() {
@@ -134,20 +167,31 @@ export default function PayrollPage() {
       {error && <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600">{error}</p>}
       {success && <p className="rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{success}</p>}
 
+      {monthRun?.status === "LOCKED" && <Card title="Tally · salary journals">
+        <button className="btn-secondary" disabled={running} onClick={previewJournal}>Validate and preview XML</button>
+        {preview?.month === month && <div className="mt-3 space-y-2 text-sm">
+          <p>{preview.company || "Current Tally company"} · {preview.count} journals · debit and credit {fmtMoney(preview.total)} each</p>
+          <details><summary className="cursor-pointer">{preview.ledgers.length} ledgers</summary><p className="break-words">{preview.ledgers.join(" · ")}</p></details>
+          <p>Import masters before journals. Repeated downloads have the same voucher IDs. Check existing imports before retrying.</p>
+          <div className="flex flex-wrap gap-2">{["masters","journals",...(monthRun.paidAt&&monthRun.bankLedger?["payments"]:[])].map(type=><a key={type} className="btn-secondary" href={`/api/tally/payroll?month=${month}&type=${type}`} download>Download {type}</a>)}</div>
+        </div>}
+      </Card>}
       {/* Runs */}
       {isApprover && runs.length > 0 && (
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          {runs.slice(0, 4).map((r) => (
+          {(monthRun ? [monthRun, ...runs.filter(r => r !== monthRun)] : runs).slice(0, 4).map((r) => (
             <Card key={r.id}>
               <div className="flex items-center justify-between">
                 <span className="rounded-lg bg-brand-50 p-2 text-brand-600"><Banknote size={18} /></span>
-                <Badge tone={r.status === "COMPLETED" ? "green" : "amber"}>{r.status}</Badge>
+                <Badge tone={r.status === "COMPLETED" ? "green" : "amber"}>{r.paidAt ? "Paid" : r.status === "LOCKED" ? "Approved" : r.status === "COMPLETED" ? "Awaiting approval" : r.status}</Badge>
               </div>
               <p className="mt-2 font-semibold">{r.month}</p>
               <p className="text-xs text-slate-500">
                 {r.totalsJson?.employees ?? 0} employees · net {fmtMoney(r.totalsJson?.totalNet ?? 0)}
                 {r.totalsJson?.totalOtPay ? ` · OT ${fmtMoney(r.totalsJson.totalOtPay)}` : ""}
               </p>
+              {adminId && r.month === month && r.status === "COMPLETED" && r.processedById !== adminId && <button className="btn-primary mt-2" disabled={running} onClick={() => decide(r,"approve")}>Approve payroll</button>}
+              {adminId && r.month === month && r.status === "LOCKED" && !r.paidAt && <button className="btn-secondary mt-2" disabled={running} onClick={() => decide(r,"record-payment")}>Record payment</button>}
               {r.status === "FAILED" && <button className="mt-2 text-xs font-medium text-red-600" onClick={() => removeFailedRun(r.id)}>Delete and retry</button>}
             </Card>
           ))}
@@ -207,6 +251,7 @@ export default function PayrollPage() {
                 <div className="rounded-lg bg-slate-50 p-3"><p className="text-xs text-slate-500">LOP days</p><p className="font-bold">{selected.lopDays}</p></div>
                 <div className="rounded-lg bg-emerald-50 p-3"><p className="text-xs text-emerald-600">Net pay</p><p className="font-bold text-emerald-700">{fmtMoney(selected.netPay)}</p></div>
               </div>
+              {selected.componentsJson?.cost && <div className="rounded-lg bg-slate-50 p-3 text-xs leading-6"><b>Employer contributions · not deducted from net pay</b><p>PF {fmtMoney(selected.componentsJson.cost.pf)} · ESI {fmtMoney(selected.componentsJson.cost.esi)} · Benefits and provisions {fmtMoney(selected.componentsJson.cost.fixed)}</p><p>Employer cost {fmtMoney(selected.componentsJson.cost.employerCost)} · Monthly CTC {fmtMoney(selected.componentsJson.cost.monthly)} · Annualized CTC {fmtMoney(selected.componentsJson.cost.annual)}</p></div>}
               <p className="hidden print:block"><b>Nypun HRMS</b> · Payslip for {month} · {selected.employee.firstName} {selected.employee.lastName} ({selected.employee.employeeCode})</p>
               <table className="w-full">
                 <thead><tr className="border-b"><th className="th">Component</th><th className="th text-right">Amount</th></tr></thead>

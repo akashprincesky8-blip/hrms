@@ -8,14 +8,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:net";
 
-const shared = vi.hoisted(() => ({ db: null as unknown as PrismaClient, role: "ADMIN" }));
+const shared = vi.hoisted(() => ({ db: null as unknown as PrismaClient, role: "ADMIN", sub: "u", employeeId: "e", loginMethod: undefined as undefined | string }));
 vi.mock("@/lib/db", () => ({ get db() { return shared.db; } }));
 vi.mock("@/lib/auth", () => ({
-  getFreshSession: async () => ({ sub: "u", email: "user@example.test", role: shared.role, companyId: "c", employeeId: "e", name: "Employee", tokenVersion: 0 }),
+  getFreshSession: async () => ({ sub: shared.sub, email: "user@example.test", role: shared.role, companyId: "c", employeeId: shared.employeeId, name: "Employee", tokenVersion: 0, loginMethod: shared.loginMethod }),
   signSession: async () => "test-token", SESSION_COOKIE: "nupurhrms_session",
+  // The attendance APIs now also accept the shared terminal's punch cookie.
+  getPunchSession: async () => ({ sub: shared.sub, email: "user@example.test", role: shared.role, companyId: "c", employeeId: shared.employeeId, name: "Employee", tokenVersion: 0, loginMethod: shared.loginMethod }),
 }));
 vi.mock("@/lib/logger", () => ({ logError: vi.fn(), logInfo: vi.fn() }));
 
+import { GET as contractors, POST as mutateProvider } from "../src/app/api/contractors/route";
+import { PATCH as updateEmployee } from "../src/app/api/employees/[id]/route";
+import { GET as payrollExport } from "../src/app/api/tally/payroll/route";
 import { POST as createClient } from "../src/app/api/clients/route";
 import { GET as getLeave, POST as applyLeave } from "../src/app/api/leave/route";
 import { POST as login } from "../src/app/api/auth/login/route";
@@ -23,10 +28,20 @@ import { GET as getShifts, POST as createShift } from "../src/app/api/shifts/rou
 import { POST as createOrg } from "../src/app/api/departments/route";
 import { GET as getAttendance } from "../src/app/api/attendance/route";
 import { GET as getRegularizations, PATCH as reviewRegularization, POST as requestRegularization } from "../src/app/api/attendance/regularize/route";
-import { addCalendarDays, dateOnlyInTimeZone } from "../src/lib/utils";
+import {POST as field,GET as getField} from '../src/app/api/field/route';
+import {POST as finance,GET as getFinance} from '../src/app/api/finance/route';
+import {POST as upload,GET as readDoc,PATCH as verifyDoc} from '../src/app/api/documents/route';
+import {POST as compensationRoute} from '../src/app/api/compensation/route';
+import {POST as settle, GET as settlementPdf} from '../src/app/api/settlements/route';
+import {POST as tasks} from '../src/app/api/tasks/route';
+import { addCalendarDays, currentMonth, dateOnlyInTimeZone } from "../src/lib/utils";
 import { POST as checkIn } from "../src/app/api/attendance/check-in/route";
 import { POST as checkOut } from "../src/app/api/attendance/check-out/route";
-import { POST as runPayroll } from "../src/app/api/payroll/run/route";
+import { POST as submitLate, PATCH as reviewLate } from "../src/app/api/attendance/late-adjustments/route";
+import { GET as payslips } from "../src/app/api/payroll/payslips/route";
+import { PATCH as settingsPatch } from "../src/app/api/settings/route";
+import { DEFAULT_PAYROLL_RULES } from "../src/lib/rules";
+import { POST as runPayroll, PATCH as decidePayroll } from "../src/app/api/payroll/run/route";
 import { GET as listLocations, POST as createLocation, PATCH as updateLocation, DELETE as deleteLocation } from "../src/app/api/locations/route";
 import { GET as listLeaveTypes, POST as createLeaveType, PATCH as updateLeaveType, DELETE as deleteLeaveType } from "../src/app/api/leave/types/route";
 
@@ -50,7 +65,7 @@ describe("database-backed route workflows", () => {
     client = pg.getPgClient(); await client.connect();
     const root = join(process.cwd(), "prisma/migrations");
     for (const name of (await readdir(root)).filter((n) => /^\d/.test(n)).sort()) await client.query(await readFile(join(root, name, "migration.sql"), "utf8"));
-    await client.query(`INSERT INTO "Company" (id,name,code,"updatedAt") VALUES ('c','Company','C',now());
+    await client.query(`INSERT INTO "Company" (id,name,code,"updatedAt","modulesJson") VALUES ('c','Company','C',now(),'{"contractors":true}'::jsonb);
       INSERT INTO "Employee" (id,"companyId","employeeCode","firstName","lastName",email,"dateOfJoining","updatedAt") VALUES ('e','c','E','First','Last','e@example.test','2020-01-01',now());
       INSERT INTO "LeaveType" (id,"companyId",name,code,"annualQuota") VALUES ('lt','c','Annual','AL',30);
       INSERT INTO "LeaveBalance" (id,"employeeId","leaveTypeId",year,entitled) VALUES ('lb','e','lt',2030,30);`);
@@ -59,7 +74,13 @@ describe("database-backed route workflows", () => {
     shared.db = new generated.PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:test@localhost:${port}/postgres` }) });
   }, 120_000);
 
-  beforeEach(() => { shared.role = "ADMIN"; });
+  beforeEach(async () => {
+    shared.role = "ADMIN"; shared.sub = "u"; shared.employeeId = "e";
+    // Module switches are per organization; tests that flip them start clean.
+    await shared.db.company.update({ where: { id: "c" }, data: { modulesJson: { contractors: true } } });
+    const { clearModuleCache } = await import("../src/lib/modules");
+    clearModuleCache();
+  });
   afterAll(async () => {
     await shared.db?.$disconnect(); await client?.end(); await pg?.stop();
     // Windows can hold the data directory briefly after postgres exits.
@@ -104,6 +125,8 @@ describe("database-backed route workflows", () => {
     await make("reg-reject", "2031-03-02");
     const listed = await call(getRegularizations, new Request("http://localhost/api/attendance/regularize"));
     expect((await listed.json()).requests.map((r: { id: string }) => r.id)).toContain("reg-ok");
+    expect((await review("reg-ok", "APPROVED")).status).toBe(403);
+    shared.employeeId = "reviewer";
     expect((await review("reg-ok", "APPROVED")).status).toBe(200);
     expect((await shared.db.attendanceRecord.findUniqueOrThrow({ where: { employeeId_date: { employeeId: "e", date: new Date("2031-03-01") } } })).isRegularized).toBe(true);
     expect((await review("reg-ok", "APPROVED")).status).toBe(409);
@@ -116,6 +139,7 @@ describe("database-backed route workflows", () => {
   });
 
   it("refuses to overwrite approved leave or paid overtime when regularizing", async () => {
+    shared.employeeId = "reviewer";
     for (const [id, day, blocked] of [["reg-leave", "2031-04-01", "leave"], ["reg-paid", "2031-04-02", "paid"], ["reg-half", "2031-04-03", "half"]]) {
       const date = new Date(day);
       await shared.db.regularizationRequest.create({ data: { id, employeeId: "e", date, checkInAt: new Date(`${day}T03:30:00Z`), checkOutAt: new Date(`${day}T12:30:00Z`), reason: "Missed punch" } });
@@ -204,6 +228,7 @@ describe("database-backed route workflows", () => {
   });
 
   it("rolls payroll back if its completion audit fails", async () => {
+    await shared.db.employee.update({where:{id:"e"},data:{baseSalary:25000}});
     await client.query(`CREATE FUNCTION reject_payroll_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.action='PAYROLL_COMPLETED' THEN RAISE EXCEPTION 'audit unavailable'; END IF; RETURN NEW; END $$;
       CREATE TRIGGER reject_payroll_audit BEFORE INSERT ON "AuditLog" FOR EACH ROW EXECUTE FUNCTION reject_payroll_audit()`);
     try {
@@ -312,6 +337,322 @@ describe("database-backed route workflows", () => {
       expect(response.status).toBe(403);
       expect((await shared.db.regularizationRequest.findUniqueOrThrow({ where: { id: own.id } })).status).toBe("PENDING");
     } finally { await shared.db.regularizationRequest.delete({ where: { id: own.id } }); }
+  });
+
+  it("refuses employee payslip data and logs restricted settings attempts", async () => {
+    shared.role = "EMPLOYEE";
+    expect((await call(payslips,new Request("http://localhost/api/payroll/payslips"))).status).toBe(403);
+    shared.role = "ADMIN";
+    expect((await call(settingsPatch,send("PATCH","/api/settings",{payrollRules:{...DEFAULT_PAYROLL_RULES,countryPreset:"NONE"}}))).status).toBe(403);
+    expect(await shared.db.auditLog.count({where:{action:"STATUTORY_CHANGE_DENIED"}})).toBe(1);
+  });
+
+  it("blocks unresolved punches before payment", async () => {
+    await shared.db.attendanceRecord.create({data:{companyId:"c",employeeId:"e",date:new Date("2024-11-06"),status:"PRESENT",checkInAt:new Date("2024-11-06T04:00Z")}});
+    const response = await call(runPayroll,post("/api/payroll/run",{month:"2024-11"}));
+    expect(response.status).toBe(409);
+    expect((await response.json()).error).toMatch(/incomplete punch/);
+  });
+
+  it("keeps raw late time through rejection, partial approval, calculation, independent approval and payment", async () => {
+    const date = new Date("2024-12-05");
+    await shared.db.employee.update({where:{id:"e"},data:{baseSalary:26000}});
+    await shared.db.companySettings.upsert({where:{companyId:"c"},create:{companyId:"c",otRuleJson:{},payrollJson:{},lateRuleJson:{deductionType:"PER_MINUTE",perMinuteAmount:2}},update:{lateRuleJson:{deductionType:"PER_MINUTE",perMinuteAmount:2}}});
+    const row = await shared.db.attendanceRecord.create({data:{companyId:"c",employeeId:"e",date,status:"LATE",lateMinutes:90,appliedGraceMinutes:15,workedMinutes:480,checkInAt:new Date("2024-12-05T05:00Z"),checkOutAt:new Date("2024-12-05T13:00Z")}});
+    const ot = await shared.db.overtimeLog.create({data:{companyId:"c",employeeId:"e",date,status:"APPROVED",actualMinutes:300,otType:"WEEKDAY"}});
+    const path = "/api/attendance/late-adjustments";
+    for (const approvedMinutes of [0,30]) {
+      shared.role = "EMPLOYEE"; shared.employeeId = "e";
+      const response = await call(submitLate,post(path,{attendanceId:row.id,requestedMinutes:60,reason:"Client visit"}));
+      expect(response.status).toBe(201);
+      const {request} = await response.json();
+      const decision = () => call(reviewLate,send("PATCH",path,{id:request.id,approvedMinutes,note:"Reviewed"}));
+      shared.role = "HR";
+      expect((await decision()).status).toBe(403);
+      shared.employeeId = "reviewer";
+      expect((await decision()).status).toBe(200);
+      expect((await decision()).status).toBe(409);
+      expect(await shared.db.attendanceRecord.findUnique({where:{id:row.id}})).toMatchObject({adjustedMinutes:approvedMinutes,lateMinutes:90,checkInAt:row.checkInAt});
+    }
+    const runPath = "/api/payroll/run";
+    const calculated = await call(runPayroll,post(runPath,{month:"2024-12"}));
+    expect(calculated.status).toBe(200);
+    const {run} = await calculated.json();
+    const slip = await shared.db.payslip.findFirstOrThrow({where:{payrollRunId:run.id}});
+    expect(Number(slip.lateDeduction)).toBe(90);
+    const log = () => shared.db.overtimeLog.findUnique({where:{id:ot.id}});
+    expect(await log()).toMatchObject({actualMinutes:300,payableMinutes:240,status:"APPROVED"});
+    shared.role = "ADMIN";
+    const approve = () => call(decidePayroll,send("PATCH",runPath,{id:run.id,action:"approve"}));
+    const pay = () => call(decidePayroll,send("PATCH",runPath,{id:run.id,action:"record-payment",reference:"BANK-456",bankLedger:"A & B Bank",paymentDate:"2025-01-05"}));
+    expect((await approve()).status).toBe(409);
+    shared.sub = "other-admin";
+    expect((await pay()).status).toBe(409);
+    const preview = () => call(payrollExport,new Request("http://localhost/api/tally/payroll?month=2024-12"));
+    expect((await preview()).status).toBe(409);
+    expect((await approve()).status).toBe(200);
+    expect((await preview()).status).toBe(200);
+    const payments=()=>call(payrollExport,new Request("http://localhost/api/tally/payroll?month=2024-12&type=payments"));
+    expect((await payments()).status).toBe(409);
+    expect((await pay()).status).toBe(200);
+    const xml=await (await payments()).text();
+    expect(xml).toContain('VCHTYPE="Payment"');
+    expect(xml).toContain('A &amp; B Bank');
+    expect(xml).toContain('<DATE>20250105</DATE>');
+    expect(xml).toContain(`<AMOUNT>-${Number(slip.netPay).toFixed(2)}</AMOUNT>`);
+    expect((await pay()).status).toBe(409);
+    expect(await log()).toMatchObject({actualMinutes:300,payableMinutes:240,status:"PAID"});
+  });
+
+  it("isolates contractor rosters by month, provider and role and locks them with payroll", async () => {
+    const path = "/api/contractors";
+    const create = async (name:string) => (await (await call(mutateProvider,post(path,{action:"create",name,contactPerson:"",phone:"",licenseNo:""}))).json()).id;
+    const first = await create("First");
+    const second = await create("Second");
+    await shared.db.employee.update({where:{id:"e"},data:{employmentType:"CONTRACT"}});
+    const assign = (id:string,month:string) => call(mutateProvider,post(path,{id,month,action:"assign",code:"E"}));
+    const list = (id:string) => call(contractors,new Request(`http://localhost/api/contractors?id=${id}&month=2024-03`));
+    expect((await assign(first,"2024-03")).status).toBe(200);
+    expect((await assign(second,"2024-03")).status).toBe(409);
+    expect((await assign(second,"2024-04")).status).toBe(200);
+    expect((await (await list(first)).json()).workers).toHaveLength(1);
+    expect((await (await list(second)).json()).workers).toHaveLength(0);
+    await shared.db.payrollRun.create({data:{companyId:"c",month:"2024-06",status:"LOCKED"}});
+    expect((await assign(first,"2024-06")).status).toBe(409);
+    shared.role = "EMPLOYEE";
+    expect((await list(first)).status).toBe(403);
+  });
+
+  it("keeps a monthly basic revision and the preceding salary without adding allowances", async () => {
+    const employee = await shared.db.employee.create({data:{companyId:"c",firstName:"A",lastName:"B",employeeCode:"REV",email:"rev@example.test",dateOfJoining:new Date("2020-01-02"),baseSalary:20000}});
+    const response = await updateEmployee(send("PATCH",`/api/employees/${employee.id}`,{baseSalary:30000}),{params:Promise.resolve({id:employee.id})});
+    expect(response.status).toBe(200);
+    const rows = await shared.db.salaryRevision.findMany({where:{employeeId:employee.id},orderBy:{effectiveFrom:"asc"}});
+    expect(rows.map(r=>Number(r.basicAmount))).toEqual([20000,30000]);
+    expect(rows[1].effectiveFrom.getUTCDate()).toBe(1);
+  });
+
+  it("requires re-review of a revised correction and retains the prior submission", async () => {
+    const path = "/api/attendance/regularize";
+    const submit = (reason:string) => call(requestRegularization,post(path,{date:"2023-08-10",checkIn:"09:00",checkOut:"18:00",reason}));
+    const first = (await (await submit("Original reason")).json()).request;
+    const second = (await (await submit("Revised reason")).json()).request;
+    expect(second.revision).toBe(first.revision + 1);
+    shared.employeeId = "reviewer";
+    const review = (revision:number) => call(reviewRegularization,send("PATCH",path,{id:first.id,revision,status:"APPROVED"}));
+    expect((await review(first.revision)).status).toBe(409);
+    expect((await review(second.revision)).status).toBe(200);
+    const history = await shared.db.auditLog.findMany({where:{entityId:first.id,action:"REGULARIZATION_SUBMITTED"}});
+    expect(history).toHaveLength(2);
+    expect(JSON.stringify(history)).toContain("Original reason");
+  });
+
+  it("rejects an enforced punch with no configured location and records the denial", async () => {
+    await shared.db.companySettings.upsert({where:{companyId:"c"},create:{companyId:"c",otRuleJson:{},payrollJson:{},lateRuleJson:{},enforceGeoFence:true},update:{enforceGeoFence:true}});
+    shared.employeeId = (await shared.db.employee.create({data:{companyId:"c",employeeCode:"NO-SITE",firstName:"No",lastName:"Site",email:"nosite@example.test",dateOfJoining:new Date("2021-01-01")}})).id;
+    shared.role = "EMPLOYEE";
+    const response = await call(checkIn,post("/api/attendance/check-in",{lat:18,lng:74,accuracy:10}));
+    expect(response.status).toBe(403);
+    expect(await shared.db.auditLog.count({where:{action:"GEOFENCE_DENIED",entityId:shared.employeeId}})).toBe(1);
+  });
+
+  it('requires the assigned client geofence, preserves official duty and blocks checkout while outside',async()=>{
+    vi.useFakeTimers({toFake:['Date']});
+    try{
+    vi.setSystemTime(new Date('2032-04-12T03:30:00Z'));
+    const emp=await shared.db.employee.create({data:{companyId:'c',employeeCode:'SITE',firstName:'Field',lastName:'Staff',email:'site@example.test',dateOfJoining:new Date('2026-01-01'),baseSalary:20000}});
+    const customer=await shared.db.client.create({data:{companyId:'c',code:'SITE',name:'Customer'}});
+    const shift=await shared.db.shiftType.create({data:{companyId:'c',name:'Site',code:'SITE',startTime:'09:00',endTime:'18:00',breakMinutes:60}});
+    const change=(d:object)=>call(field,post('/api/field',d));
+    const coords={lat:18.5,lng:73.8,accuracy:10};
+    const {id:siteId}=await(await change({action:'site',clientId:customer.id,name:'Factory',address:'Pune',radius:100,...coords})).json();
+    const assignment={action:'assign',code:'SITE',siteId,shiftId:shift.id,start:'2032-04-12',end:'2032-04-12',purpose:'Inspection',supervisor:'Client supervisor'};
+    expect((await change(assignment)).status).toBe(200);
+    const asWorker=()=>{shared.role='EMPLOYEE';shared.employeeId=emp.id;shared.sub='staff'};
+    const asHR=()=>{shared.role='HR';shared.employeeId='e';shared.sub='hr'};
+    asWorker();
+    expect((await change(assignment)).status).toBe(403);
+    for(const point of [{},{...coords,lat:19},{...coords,accuracy:500}])expect((await call(checkIn,post('/api/attendance/check-in',point))).status).toBe(403);
+    expect((await call(checkIn,post('/api/attendance/check-in',coords))).status).toBe(200);
+    const {id}=await(await change({action:'request',kind:'Official',destination:'Lab',reason:'Collect report',expected:'2032-04-12T06:30:00Z'})).json();
+    expect((await change({action:'exit',id,...coords})).status).toBe(409);
+    asHR();
+    const review={action:'review',id,note:'Private',decision:'UNPAID'};
+    expect((await change(review)).status).toBe(400);
+    expect((await change({...review,decision:'PAID'})).status).toBe(200);
+    asWorker();
+    expect((await change({action:'exit',id,...coords,lat:19})).status).toBe(403);
+    expect((await change({action:'exit',id,...coords})).status).toBe(200);
+    expect((await call(checkOut,post('/api/attendance/check-out',coords))).status).toBe(409);
+    vi.setSystemTime(new Date('2032-04-12T04:30:00Z'));
+    expect((await change({action:'return',id,...coords})).status).toBe(200);
+    expect((await change({action:'return',id,...coords})).status).toBe(409);
+    vi.setSystemTime(new Date('2032-04-12T12:30:00Z'));
+    expect((await call(checkOut,post('/api/attendance/check-out',{...coords,lng:70}))).status).toBe(403);
+    expect((await call(checkOut,post('/api/attendance/check-out',coords))).status).toBe(200);
+    const view=await(await call(getField,new Request('http://localhost/api/field?month=2032-04'))).json();
+    expect(view.assignments[0].attendance).toMatchObject({workedMinutes:480,inDistance:0,outDistance:0,otMinutes:0});
+    expect(view.passes[0].minutes).toBe(60);
+    for(const key of ['note','paid','exitPoint','returnPoint'])expect(view.passes[0]).not.toHaveProperty(key);
+    }finally{vi.useRealTimers()}
+  });
+
+  it('only recovers funded advances and keeps petty cash and reimbursements separate',async()=>{
+    const change=(d:object)=>call(finance,post('/api/finance',d));
+    const list=async()=> (await call(getFinance,new Request('http://localhost/api/finance'))).json();
+    const month=currentMonth(new Date(),'Asia/Kolkata');
+    shared.role='EMPLOYEE';
+    expect((await change({action:'advance',amount:100,reason:'Emergency'})).status).toBe(200);
+    expect((await change({action:'expense',amount:120,reason:'Bus',category:'Travel',date:'2024-01-01'})).status).toBe(200);
+    const data=await list();const loan=data.advances[0].id,expense=data.expenses[0].id;
+    const review=(type:string,id:string)=>change({action:'review',type,id,note:'Verified',approve:true});
+    shared.role='HR';
+    expect((await review('advance',loan)).status).toBe(409);
+    shared.employeeId='reviewer';shared.sub='hr';
+    expect((await review('advance',loan)).status).toBe(200);
+    expect((await review('expense',expense)).status).toBe(200);
+    const fund=()=>change({action:'pay',type:'advance',id:loan,reference:'Bank #7',month,count:3});
+    expect((await fund()).status).toBe(403);
+    shared.role='ADMIN';
+    expect((await fund()).status).toBe(200);
+    expect((await fund()).status).toBe(409);
+    expect((await change({action:'pay',type:'expense',id:expense,reference:'Bank #8'})).status).toBe(200);
+    expect((await list()).advances[0].dues.map((r:{amount:string})=>Number(r.amount))).toEqual([33.34,33.33,33.33]);
+    for(const direction of ['IN','OUT']) expect((await change({action:'cash',category:'Office',amount:direction==='IN'?50:75,direction,voucher:direction,date:'2024-01-01',reason:'Office expense'})).status).toBe(200);
+    const cash=(await list()).cash;
+    const voucher=(v:string)=>cash.find((r:{voucher:string})=>r.voucher===v).id;
+    expect((await review('cash',voucher('IN'))).status).toBe(409);
+    shared.sub='admin2';
+    expect((await review('cash',voucher('IN'))).status).toBe(200);
+    expect((await review('cash',voucher('OUT'))).status).toBe(409);
+    expect((await list()).balance).toBe(50);
+    shared.role='EMPLOYEE';shared.employeeId='e';
+    const personal=await list();expect(personal.cash).toEqual([]);expect(personal.advances[0]).not.toHaveProperty('dues');
+  });
+
+  it('encrypts documents, restricts reads and requires independent verification',async()=>{
+    vi.stubEnv('DOCUMENT_KEY_HEX','ab'.repeat(32));
+    try{
+    const form=new FormData();form.set('category','Resume');form.set('file',new Blob(['%PDF-1.4 confidential']),'file.pdf');
+    const req=new Request('http://localhost/api/documents',{method:'POST',body:form});
+    req.headers.set('content-length',String((await req.clone().arrayBuffer()).byteLength));
+    const res=await call(upload,req);expect(res.status).toBe(201);
+    const {id}=await res.json();const doc=await shared.db.document.findUniqueOrThrow({where:{id}});
+    expect(Buffer.from(doc.encrypted!).toString()).not.toContain('confidential');
+    const read=()=>call(readDoc,new Request(`http://localhost/api/documents?id=${id}`));
+    const verify=()=>call(verifyDoc,send('PATCH','/api/documents',{id,status:'APPROVED',remarks:'checked'}));
+    expect((await verify()).status).toBe(409);
+    shared.role='EMPLOYEE';expect(await(await read()).text()).toBe('%PDF-1.4 confidential');
+    shared.employeeId='another';expect((await read()).status).toBe(404);
+    shared.role='HR';expect((await verify()).status).toBe(200);expect((await verify()).status).toBe(409);
+    }finally{vi.unstubAllEnvs()}
+  });
+
+  it('roles, completes, reopens and reminds internal tasks while refusing after closure',async()=>{
+    const hr=await shared.db.user.create({data:{companyId:'c',role:'HR',email:'hr@example.test',passwordHash:'unused'}});
+    const action=(d:object)=>call(tasks,post('/api/tasks',d));
+    expect((await action({action:'create',title:'Verify payroll',priority:'High',due:'2030-01-01',assignedTo:hr.id})).status).toBe(200);
+    const {id}=await shared.db.hRTask.findFirstOrThrow({where:{assignedTo:hr.id}});
+    shared.role='EMPLOYEE';expect((await action({action:'comment',id,body:'Hello'})).status).toBe(403);
+    shared.role='HR';expect((await action({action:'submit',id,body:'Complete'})).status).toBe(404);
+    shared.sub=hr.id;expect((await action({action:'submit',id,body:'Complete'})).status).toBe(200);
+    shared.role='ADMIN';shared.sub='u';
+    const approve=()=>action({action:'review',id,body:'Approved',approve:true});
+    expect((await approve()).status).toBe(200);expect((await approve()).status).toBe(409);
+  });
+
+  it('separates reviewed employer costs from take-home pay and guards scheduled recoveries',async()=>{
+    vi.useFakeTimers({toFake:['Date']});
+    vi.stubEnv('COMPLIANCE_REVIEWERS','compliance-admin');
+    try{
+    vi.setSystemTime(new Date('2035-03-17T06:00:00Z'));
+    const date=new Date('2035-03-05');
+    const employee=await shared.db.employee.create({data:{companyId:'c',employeeCode:'FINAL',firstName:'Test',lastName:'Exit',email:'final@sample.test',dateOfJoining:new Date('2035-03-01'),baseSalary:26000}});
+    const terms={state:'Test state',category:'Test category',eligibility:'Test only',source:'Synthetic fixture',minimum:12000,pfWageCeiling:15000,pfEmployeeRate:10,pfEmployerRate:11,esiGrossCeiling:21000,esiEmployeeRate:1,esiEmployerRate:2,insurance:100,mediclaim:30,transport:100,food:200,gratuityProvision:500,welfareEmployee:5,welfareEmployer:10,ptAnnualSlabs:[{from:0,to:999999,monthly:10}]};
+    const policy=(data:object)=>call(compensationRoute,post('/api/compensation',data));
+    expect((await policy({action:'propose',code:'FINAL',start:'2035-03',end:'2035-12',terms})).status).toBe(200);
+    const proposal=await shared.db.compensationPolicy.findFirstOrThrow({where:{employeeId:employee.id}});
+    const approve=()=>policy({action:'review',id:proposal.id,approve:true,note:'Reviewed test data'});
+    expect((await approve()).status).toBe(403);
+    shared.sub='compliance-admin';expect((await approve()).status).toBe(200);
+    await shared.db.employee.updateMany({where:{companyId:'c',baseSalary:0},data:{baseSalary:20000}});
+    await shared.db.attendanceRecord.create({data:{employeeId:employee.id,date,companyId:'c',status:'PRESENT',workedMinutes:420,checkInAt:new Date('2035-03-05T03:30:00Z'),checkOutAt:new Date('2035-03-05T12:30:00Z')}});
+    await shared.db.gatePass.create({data:{employeeId:employee.id,date,kind:'Personal',reason:'Test',destination:'Test',expectedAt:date,status:'APPROVED',paid:false,exitAt:new Date('2035-03-05T04:00:00Z'),returnAt:new Date('2035-03-05T05:00:00Z'),minutes:60}});
+    const advance=await shared.db.salaryAdvance.create({data:{employeeId:employee.id,reason:'Test',amount:200,paidAt:date,status:'APPROVED'}});
+    await shared.db.advanceDue.createMany({data:['2035-03-01','2035-04-01'].map(day=>({employeeId:employee.id,advanceId:advance.id,date:new Date(day),amount:100}))});
+    vi.setSystemTime(new Date('2035-04-10T06:00:00Z'));
+    await shared.db.employee.update({where:{id:employee.id},data:{status:'EXITED',dateOfLeaving:new Date('2035-03-31')}});
+    const run=await call(runPayroll,post('/api/payroll/run',{month:'2035-03'}));
+    expect(run.status).toBe(200);
+    const id=(await run.json()).run.id;
+    const slip=await shared.db.payslip.findFirstOrThrow({where:{employeeId:employee.id,payrollRunId:id}});
+    expect(slip.componentsJson).toMatchObject({cost:{monthly:28590,annual:343080},policyId:proposal.id,lines:expect.arrayContaining([expect.objectContaining({code:'GATE',amount:125}),expect.objectContaining({code:'ADVANCE',amount:100})])});
+    shared.sub='independent';
+    for(const action of ['approve','record-payment'])expect((await call(decidePayroll,send('PATCH','/api/payroll/run',{action,id,reference:'bank-final'}))).status).toBe(200);
+    const exit=(input:object)=>call(settle,post('/api/settlements',input));
+    expect((await exit({action:'prepare',code:'FINAL',receiver:'E',pendingWork:'None',assets:'Returned',access:'Revoked',clearance:'HR',arrears:0,leave:200,overtime:0,bonus:100,gratuity:500,gratuityBasis:'Test',other:0,notice:0,deductions:0})).status).toBe(200);
+    const row=await shared.db.exitCase.findFirstOrThrow({where:{employeeId:employee.id}});
+    expect(Number(row.net)).toBe(700);
+    const decision={action:'review',id:row.id,approve:true,note:'Cleared'};
+    expect((await exit(decision)).status).toBe(409);shared.sub='reviewer';expect((await exit(decision)).status).toBe(200);
+    const pay=()=>exit({action:'pay',id:row.id,reference:'Bank 24',paidOn:'2035-04-02'});
+    expect((await pay()).status).toBe(200);expect((await pay()).status).toBe(409);
+    for(const type of ['handover','settlement']){
+      const pdf=await call(settlementPdf,new Request(`http://localhost/api/settlements?id=${row.id}&type=${type}`));
+      expect(pdf.headers.get('content-type')).toBe('application/pdf');expect((await pdf.text()).startsWith('%PDF-')).toBe(true);
+    }
+    }finally{vi.useRealTimers();vi.unstubAllEnvs()}
+  });
+
+  it('reconciles provider invoices to employee payroll with independent review and private task files',async()=>{
+    vi.stubEnv('DOCUMENT_KEY_HEX','11'.repeat(32));
+    try{
+    const {POST:invoice,GET:listInvoices}=await import('../src/app/api/contractors/invoices/route');
+    const {default:PDFDocument}=await import('pdfkit');
+    const pdf=()=>new Promise<Buffer>(resolve=>{const doc=new PDFDocument();const chunks:Buffer[]=[];doc.on('data',(c:Buffer)=>chunks.push(c));doc.on('end',()=>resolve(Buffer.concat(chunks)));doc.text('Test attachment');doc.end()});
+    const provider=await shared.db.contractor.create({data:{companyId:'c',name:'Provider',licenseNo:'LIC-1'}});
+    await shared.db.employee.update({where:{id:'e'},data:{employmentType:'CONTRACT',dateOfLeaving:null}});
+    const worker=await shared.db.contractorWorker.create({data:{contractorId:provider.id,date:new Date('2025-06-01'),employeeId:'e',name:'First Last'}});
+    const handle=async(d:object)=>call(invoice,post('/api/contractors/invoices',d));
+    const create=()=>handle({action:'create',contractorId:provider.id,month:'2025-06',number:'INV-1',date:'2025-06-10',taxable:1600,gst:0});
+    expect((await create()).status).toBe(200);
+    expect((await create()).status).toBe(409);
+    const row=await shared.db.supplierInvoice.findFirstOrThrow({where:{contractorId:provider.id}});
+    const review=(approve:boolean)=>handle({action:'review',id:row.id,approve,note:'Checked test data'});
+    expect((await review(true)).status).toBe(403);
+    shared.sub='invoice-admin';
+    expect((await review(true)).status).toBe(409);
+    const run=await shared.db.payrollRun.create({data:{companyId:'c',month:'2025-06',status:'LOCKED',processedById:'u',approvedById:'u',approvedAt:new Date('2025-07-02'),paidAt:new Date('2025-07-03'),paymentReference:'NEFT-90'}});
+    const slip=await shared.db.payslip.create({data:{payrollRunId:run.id,employeeId:'e',workedDays:1,paidDays:1,lopDays:0,grossEarnings:1600,totalDeductions:0,netPay:1600,componentsJson:{cost:{employerCost:150},lines:[{code:'BASIC',name:'Basic',type:'EARNING',amount:1600}]} as never}});
+    console.log('DBG',await shared.db.contractorWorker.count({where:{contractorId:provider.id}}),await shared.db.payslip.count({where:{employeeId:'e'}}),await shared.db.supplierInvoice.findFirstOrThrow({where:{id:row.id}}).then(r=>r.month.toISOString()));
+    expect((await review(true)).status).toBe(200);
+    const reconciliation=await shared.db.invoiceReconciliation.findFirstOrThrow({where:{invoiceId:row.id}});
+    expect(reconciliation).toMatchObject({workerId:worker.id,payslipId:slip.id,employeeId:'e'});
+    expect(Number(reconciliation.grossPaid)).toBe(1600);expect(Number(reconciliation.employerCost)).toBe(150);
+    expect((await handle({action:'pay',id:row.id,reference:'NEFT-INV-1',paidOn:'2025-05-01'})).status).toBe(400);
+    expect((await handle({action:'pay',id:row.id,reference:'NEFT-INV-1',paidOn:'2025-07-05'})).status).toBe(200);
+    expect((await handle({action:'pay',id:row.id,reference:'NEFT-INV-1',paidOn:'2025-07-05'})).status).toBe(409);
+    const listed=await (await call(listInvoices,new Request('http://localhost/api/contractors/invoices?month=2025-06'))).json();
+    expect(listed.invoices[0].reconciled).toHaveLength(1);
+    const {GET:pdfRoute}=await import('../src/app/api/contractors/invoices/pdf/route');
+    expect((await call(pdfRoute,new Request(`http://localhost/api/contractors/invoices/pdf?id=${row.id}`))).status).toBe(200);
+    // Private task attachment: ciphertext only, tenant-scoped key, verified signature.
+    const {POST:upload,GET:download}=await import('../src/app/api/tasks/files/route');
+    const hr=await shared.db.user.create({data:{companyId:'c',role:'HR',email:'hr-files@sample.test',passwordHash:'unused'}});
+    const task=await shared.db.hRTask.create({data:{companyId:'c',title:'Handover',assignedTo:hr.id,createdBy:'u',due:new Date('2040-06-30'),priority:'High'}});
+    const uploadPdf=async(data:Buffer)=>{const form=new FormData();form.set('taskId',task.id);form.set('file',new File([new Uint8Array(data)],'note.pdf',{type:'application/pdf'}));return call(upload,new Request('http://localhost/api/tasks/files',{method:'POST',body:form}))};
+    expect((await uploadPdf(Buffer.from('not a pdf'))).status).toBe(400);
+    expect((await uploadPdf(await pdf())).status).toBe(201);
+    const stored=await shared.db.taskAttachment.findFirstOrThrow({where:{taskId:task.id}});
+    expect(stored.encrypted.subarray(0,4).toString()).not.toBe('%PDF');expect(stored.size).toBeGreaterThan(0);
+    const file=await call(download,new Request(`http://localhost/api/tasks/files?taskId=${task.id}&id=${stored.id}`));
+    expect(file.status).toBe(200);
+    expect(Buffer.from(await file.arrayBuffer()).subarray(0,4).toString()).toBe('%PDF');
+    shared.sub=hr.id;shared.role='HR';
+    expect((await call(download,new Request(`http://localhost/api/tasks/files?taskId=${task.id}&id=${stored.id}`))).status).toBe(200);
+    const other=await shared.db.hRTask.create({data:{companyId:'c',title:'Other',assignedTo:'nobody',createdBy:'u',due:new Date('2040-06-30'),priority:'High'}});
+    expect((await call(download,new Request(`http://localhost/api/tasks/files?taskId=${other.id}&id=${stored.id}`))).status).toBe(404);
+    }finally{vi.unstubAllEnvs()}
   });
 
   it("limits a burst of concurrent wrong-password attempts", async () => {

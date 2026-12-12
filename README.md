@@ -16,6 +16,10 @@ Geo-fenced attendance · Manufacturing-grade overtime engine · Late-arrival pol
 
 ---
 
+## Payroll upgrade notice
+
+Read the [payroll operating guide](docs/PAYROLL_RULES.md) before upgrading. Apply migrations, reconcile legacy runs and verify all statutory assumptions before real payments. Payroll screens and salary data are restricted to HR/Admin.
+
 ## Why Nypun HRMS
 
 Most HR software is built for offices first and factories later. **Nypun HRMS starts from the factory floor** and works everywhere else too:
@@ -34,7 +38,8 @@ Most HR software is built for offices first and factories later. **Nypun HRMS st
 | **Overtime** | Auto-detection beyond shift hours, minimum OT block + rounding, weekday/week-off/holiday/night multipliers, daily-weekly-monthly caps, pre-approval queue, OT ledger per employee, OT line item in payslips |
 | **Shifts & roster** | Shift types (incl. overnight), roster assignments with history, shift-aware attendance computation, shift swap data model |
 | **Leave** | Leave types (CL/EL/SL/Comp-off…), yearly balances with carry-forward, apply → approve flow, attendance auto-marked ON_LEAVE |
-| **Payroll** | Monthly payroll run: salary structure components, OT pay at the applied multiplier, late-arrival deductions, LOP, India statutory deductions (PF, ESI, PT, TDS estimate) or global mode, payslip viewer |
+| **Contractors** | Provider master, monthly worker assignments, attendance and pay register, CSV |
+| **Payroll** | Monthly payroll run: salary structure components, OT pay at the applied multiplier, late-arrival deductions, LOP, India statutory deductions (PF, ESI, PT, TDS estimate) or global mode, HR/Admin payslip viewer, independent approval, payment records and Tally journal XML |
 | **Invoices & Tally** | GST sales invoicing with server-computed totals (proportional discount allocation, CGST+SGST vs IGST by GSTIN state, rupee round-off), GST tax-invoice PDF with amount in words, client ledger masters, Tally Prime 2.0/2.1 + ERP 9 XML exports and direct push to the Tally XML/HTTP server with SSRF-safe connection handling (see [docs/INTEGRATIONS.md](./docs/INTEGRATIONS.md)) |
 | **Employees** | Full master data: org (departments, designations, locations), statutory IDs (PAN/UAN/PF/ESI), bank details, employment types, login accounts, profile viewer, status management with soft-exit (history preserved), CSV export |
 | **Reports** | Attendance summary, late-arrival analysis, overtime analysis — per employee, per month, CSV export |

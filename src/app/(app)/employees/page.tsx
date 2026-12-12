@@ -35,7 +35,7 @@ interface EmployeeDetail extends Employee {
   uanNumber?: string | null;
   pfNumber?: string | null;
   esiNumber?: string | null;
-  salary?: { structure: { name: string }; basic: string } | null;
+  salary?: { structure: { name: string }; basicAmount: string } | null;
 }
 
 interface Dept { id: string; name: string; _count: { employees: number } }
@@ -66,6 +66,7 @@ export default function EmployeesPage() {
   const [editEmp, setEditEmp] = useState<Employee | null>(null);
   const [detail, setDetail] = useState<EmployeeDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [canEdit,setCanEdit] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
   const [newLogin, setNewLogin] = useState<{ email: string; password: string } | null>(null);
   const [copied, setCopied] = useState(false);
@@ -100,6 +101,7 @@ export default function EmployeesPage() {
       setShifts(shiftData.shiftTypes);
       const settings = await api<{ company: { locations: Location[] }; viewer: { role: string } }>("/api/settings");
       setLocations(settings.company?.locations ?? []);
+      setCanEdit(["ADMIN","HR"].includes(settings.viewer.role));
       setIsAdmin(settings.viewer?.role === "ADMIN");
       setError(null);
     } catch (e) {
@@ -202,7 +204,7 @@ export default function EmployeesPage() {
       Shift: e.defaultShift?.name ?? "",
       Type: e.employmentType,
       Status: e.status,
-      "Monthly gross": e.baseSalary,
+      ...(canEdit ? {"Monthly basic": e.baseSalary} : {}),
       "Date of joining": e.dateOfJoining?.slice(0, 10) ?? "",
     })));
   }
@@ -245,7 +247,7 @@ export default function EmployeesPage() {
             {["PERMANENT", "CONTRACT", "INTERN", "TRAINEE"].map((t) => <option key={t} value={t}>{t}</option>)}
           </select>
         </Field>
-        <Field label="Monthly gross (basic)"><input type="number" min={0} inputMode="numeric" placeholder="e.g. 25000" className="input" value={form.baseSalary || ""} onChange={(e) => setForm({ ...form, baseSalary: Number(e.target.value) })} /></Field>
+        <Field label="Monthly basic (from this month)"><input type="number" min={0} inputMode="numeric" placeholder="e.g. 25000" className="input" value={form.baseSalary || ""} onChange={(e) => setForm({ ...form, baseSalary: Number(e.target.value) })} /></Field>
       </div>
       {msg && <p className="text-xs text-red-600">{msg}</p>}
     </div>
@@ -260,7 +262,7 @@ export default function EmployeesPage() {
         </div>
         <div className="flex gap-2">
           <button className="btn-secondary" onClick={exportCsv} disabled={employees.length === 0}><Download size={15} /> Export CSV</button>
-          <button className="btn-primary" onClick={openAdd}><UserPlus size={15} /> Add employee</button>
+          {canEdit && <button className="btn-primary" onClick={openAdd}><UserPlus size={15} /> Add employee</button>}
         </div>
       </div>
 
@@ -315,7 +317,7 @@ export default function EmployeesPage() {
                     <td className="td text-right">
                       <div className="flex justify-end gap-1.5">
                         <button className="btn-secondary !px-2.5 !py-1.5" onClick={() => openDetail(e)} aria-label={`View ${e.firstName}'s profile`}><Eye size={13} /> View</button>
-                        <button className="btn-secondary !px-2.5 !py-1.5" onClick={() => openEdit(e)} aria-label={`Edit ${e.firstName}`}><Pencil size={13} /> Edit</button>
+                        {canEdit && <button className="btn-secondary !px-2.5 !py-1.5" onClick={() => openEdit(e)} aria-label={`Edit ${e.firstName}`}><Pencil size={13} /> Edit</button>}
                         {isAdmin && e.status !== "EXITED" && (
                           <button className="btn-danger !px-2.5 !py-1.5" onClick={() => exitEmployee(e)} aria-label={`Exit ${e.firstName}`}><UserMinus size={13} /> Exit</button>
                         )}
@@ -400,7 +402,7 @@ export default function EmployeesPage() {
               <p className="text-slate-500">Location: <b className="text-slate-700">{detail.location?.name ?? "—"}</b></p>
               <p className="text-slate-500">Shift: <b className="text-slate-700">{detail.defaultShift?.name ?? "—"}</b></p>
               <p className="text-slate-500">Manager: <b className="text-slate-700">{detail.manager ? `${detail.manager.firstName} ${detail.manager.lastName}` : "—"}</b></p>
-              <p className="text-slate-500">Monthly gross: <b className="text-slate-700">{fmtMoney(detail.baseSalary)}</b></p>
+              {canEdit && <p className="text-slate-500">Monthly basic: <b className="text-slate-700">{fmtMoney(detail.baseSalary)}</b></p>}
             </div>
 
             <div className="rounded-lg border border-slate-100 bg-slate-50 p-3">
@@ -418,7 +420,7 @@ export default function EmployeesPage() {
 
             {detail.salary && (
               <p className="text-slate-500">
-                Salary structure: <b className="text-slate-700">{detail.salary.structure.name}</b> · basic {fmtMoney(detail.salary.basic)}
+                Salary structure: <b className="text-slate-700">{detail.salary.structure.name}</b> · basic {fmtMoney(detail.salary.basicAmount)}
               </p>
             )}
           </div>

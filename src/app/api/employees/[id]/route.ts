@@ -1,8 +1,9 @@
+import { teamScope } from "@/lib/workforce";
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { handle, requireAuth, jsonError } from "@/lib/api";
+import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
 import { dateOnlySchema } from "@/lib/validation";
-import { dateOnlyInTimeZone, parseDateOnly } from "@/lib/utils";
+import { monthStart, currentMonth, dateOnlyInTimeZone, parseDateOnly } from "@/lib/utils";
 import { getCompanySettings } from "@/lib/attendance";
 
 type Ctx = { params: Promise<{ id: string }> };
@@ -11,7 +12,7 @@ export const GET = handle<Ctx>(async (_req, ctx) => {
   const session = await requireAuth(["ADMIN", "HR", "MANAGER"]);
   const { id } = await ctx.params;
   const employee = await db.employee.findFirst({
-    where: { id, companyId: session.companyId },
+    where: { id, companyId: session.companyId, AND: teamScope(session) },
     include: {
       department: true,
       designation: true,
@@ -28,7 +29,7 @@ export const GET = handle<Ctx>(async (_req, ctx) => {
       panNumber: _panNumber, uanNumber: _uanNumber, pfNumber: _pfNumber, esiNumber: _esiNumber,
       salary: _salary, ...safeEmployee } = employee;
     void [_baseSalary, _bankName, _bankAccount, _bankIfsc, _panNumber, _uanNumber, _pfNumber, _esiNumber, _salary];
-    return Response.json({ employee: safeEmployee });
+    return Response.json({ employee: {...safeEmployee, location:employee.location ? {id:employee.location.id,name:employee.location.name}:null} });
   }
   return Response.json({ employee });
 });
@@ -85,6 +86,29 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   }
 
   const employee = await db.$transaction(async (tx) => {
+    if (d.baseSalary !== undefined) {
+      await tx.$queryRaw`SELECT id FROM "Employee" WHERE id=${id} FOR UPDATE`;
+      const previous = await tx.employee.findUniqueOrThrow({ where: { id }, include: { salary: true } });
+      const oldBasic = previous.salary?.basicAmount ?? previous.baseSalary;
+      if (Number(oldBasic) !== d.baseSalary) {
+        const month = currentMonth(new Date(), (await getCompanySettings(session.companyId, tx)).timezone);
+        const start = monthStart(month);
+        const baseline = previous.salary?.effectiveFrom ?? previous.dateOfJoining;
+        if (previous.salary && baseline > start && baseline > previous.dateOfJoining) throw new ApiError(409, "Review the scheduled salary revision first");
+        const effectiveFrom = baseline > start ? baseline : start;
+        if (baseline < start) await tx.salaryRevision.upsert({
+          where: { employeeId_effectiveFrom: { employeeId: id, effectiveFrom: baseline } }, update: {},
+          create: { employeeId: id, effectiveFrom: baseline, basicAmount: oldBasic, changedBy: session.sub },
+        });
+        await tx.salaryRevision.upsert({ where: { employeeId_effectiveFrom: { employeeId: id, effectiveFrom } },
+          create: { employeeId: id, effectiveFrom, basicAmount: d.baseSalary, changedBy: session.sub },
+          update: { basicAmount: d.baseSalary, changedBy: session.sub },
+        });
+        if (previous.salary) await tx.employeeSalary.update({ where: { employeeId: id }, data: { basicAmount: d.baseSalary } });
+        await tx.auditLog.create({data: { companyId: session.companyId, userId: session.sub, action: "BASIC_REVISED", entity: "Employee", entityId: id,
+          metaJson: { before: String(oldBasic), after: d.baseSalary, effectiveFrom: effectiveFrom.toISOString() } }});
+      }
+    }
     const employee = await tx.employee.update({
     where: { id },
     data: {

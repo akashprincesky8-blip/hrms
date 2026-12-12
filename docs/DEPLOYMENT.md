@@ -54,6 +54,9 @@ Back up the database before baselining. New installations should only run `migra
 | `ZAI_API_KEY` / SDK config | no | Optional credentials for Nypun AI |
 | `TALLY_ENDPOINT` | no | Tally XML/HTTP fallback; company Settings normally wins |
 | `COMPANY_GSTIN`, `COMPANY_STATE_CODE`, `COMPANY_ADDRESS` | no | Billing identity fallbacks |
+| `DOCUMENT_KEY_HEX` | for documents/attachments | 64 hex characters (32 bytes) from a cryptographic generator. Encrypts employee documents and internal task attachments; back it up separately from PostgreSQL. Losing it makes those files unrecoverable |
+| `COMPLIANCE_REVIEWERS` | for Indian pay policies | Comma-separated Admin user IDs allowed to approve compensation schedules. Without it no schedule can be approved |
+| `CRON_SECRET` | for task reminders | 32+ random characters sent as `Authorization: Bearer …` to `POST /api/tasks/reminders` by your scheduler |
 
 ## 5. Continuous integration
 

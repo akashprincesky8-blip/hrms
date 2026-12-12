@@ -1,0 +1,38 @@
+CREATE TABLE "WorkSite" (
+ id TEXT PRIMARY KEY,"clientId" TEXT NOT NULL REFERENCES "Client"(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+ name TEXT NOT NULL,address TEXT NOT NULL,lat DOUBLE PRECISION NOT NULL CHECK(lat BETWEEN -90 AND 90),lng DOUBLE PRECISION NOT NULL CHECK(lng BETWEEN -180 AND 180),radius INTEGER NOT NULL CHECK(radius>0),active BOOLEAN NOT NULL DEFAULT TRUE, UNIQUE("clientId",name));
+CREATE TABLE "SiteAssignment" (
+ id TEXT PRIMARY KEY,"employeeId" TEXT NOT NULL REFERENCES "Employee"(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+ "siteId" TEXT NOT NULL REFERENCES "WorkSite"(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+ "shiftId" TEXT NOT NULL REFERENCES "ShiftType"(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+ date DATE NOT NULL,purpose TEXT NOT NULL,supervisor TEXT NOT NULL,"assignedBy" TEXT NOT NULL,"createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE("employeeId",date));
+CREATE INDEX "SiteAssignment_siteId_date_idx" ON "SiteAssignment"("siteId",date);
+ALTER TABLE "AttendanceRecord" ADD COLUMN "siteAssignmentId" TEXT UNIQUE REFERENCES "SiteAssignment"(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+ ADD COLUMN "inDistance" INTEGER, ADD COLUMN "outDistance" INTEGER, ADD COLUMN "inAccuracy" DOUBLE PRECISION, ADD COLUMN "outAccuracy" DOUBLE PRECISION;
+CREATE TABLE "GatePass" (
+ id TEXT PRIMARY KEY,"employeeId" TEXT NOT NULL,date DATE NOT NULL,kind TEXT NOT NULL,destination TEXT NOT NULL,reason TEXT NOT NULL,"expectedAt" TIMESTAMP(3) NOT NULL,
+ status "RequestStatus" NOT NULL DEFAULT 'PENDING',paid BOOLEAN NOT NULL DEFAULT TRUE,reviewer TEXT,note TEXT,"exitAt" TIMESTAMP(3),"returnAt" TIMESTAMP(3),"exitPoint" JSONB,"returnPoint" JSONB,minutes INTEGER NOT NULL DEFAULT 0,"createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ FOREIGN KEY("employeeId",date) REFERENCES "AttendanceRecord"("employeeId",date) ON DELETE RESTRICT ON UPDATE CASCADE);
+CREATE INDEX "GatePass_employeeId_date_idx" ON "GatePass"("employeeId",date);
+CREATE UNIQUE INDEX single_open_pass ON "GatePass"("employeeId") WHERE status IN ('PENDING','APPROVED') AND "returnAt" IS NULL;
+ALTER TABLE "Document" ADD COLUMN category TEXT, ADD COLUMN encrypted BYTEA, ADD COLUMN mime TEXT, ADD COLUMN status "RequestStatus" NOT NULL DEFAULT 'PENDING', ADD COLUMN "verifiedBy" TEXT, ADD COLUMN "verifiedAt" TIMESTAMP(3), ADD COLUMN remarks TEXT;
+ALTER TABLE "ExpenseClaim" ADD COLUMN "reviewNote" TEXT, ADD COLUMN "paidAt" TIMESTAMP(3), ADD COLUMN "paymentRef" TEXT;
+CREATE TABLE "SalaryAdvance" (
+ id TEXT PRIMARY KEY,"employeeId" TEXT NOT NULL REFERENCES "Employee"(id) ON DELETE RESTRICT ON UPDATE CASCADE,reason TEXT NOT NULL, amount DECIMAL(12,2) NOT NULL CHECK(amount>0),status "RequestStatus" NOT NULL DEFAULT 'PENDING',reviewer TEXT,note TEXT,"paidAt" TIMESTAMP(3),"paymentRef" TEXT,"createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE INDEX "SalaryAdvance_employeeId_status_idx" ON "SalaryAdvance"("employeeId",status);
+CREATE TABLE "AdvanceDue" (
+ id TEXT PRIMARY KEY,"advanceId" TEXT NOT NULL REFERENCES "SalaryAdvance"(id) ON DELETE RESTRICT ON UPDATE CASCADE,"employeeId" TEXT NOT NULL,date DATE NOT NULL, amount DECIMAL(12,2) NOT NULL CHECK(amount>0),"runId" TEXT REFERENCES "PayrollRun"(id) ON DELETE RESTRICT ON UPDATE CASCADE, UNIQUE("advanceId",date));
+CREATE INDEX "AdvanceDue_employeeId_date_idx" ON "AdvanceDue"("employeeId",date);
+CREATE TABLE "CashEntry" (
+ id TEXT PRIMARY KEY,"companyId" TEXT NOT NULL REFERENCES "Company"(id) ON DELETE RESTRICT ON UPDATE CASCADE,voucher TEXT NOT NULL,date DATE NOT NULL,amount DECIMAL(12,2) NOT NULL CHECK(amount<>0),category TEXT NOT NULL,purpose TEXT NOT NULL,"createdBy" TEXT NOT NULL,reviewer TEXT,status "RequestStatus" NOT NULL DEFAULT 'PENDING',note TEXT, UNIQUE("companyId",voucher));
+CREATE TABLE "HRTask" (
+ id TEXT PRIMARY KEY,"companyId" TEXT NOT NULL REFERENCES "Company"(id) ON DELETE RESTRICT ON UPDATE CASCADE,title TEXT NOT NULL,"assignedTo" TEXT NOT NULL,"createdBy" TEXT NOT NULL,due DATE NOT NULL,priority TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'OPEN',"updatedAt" TIMESTAMP(3) NOT NULL);
+ALTER TABLE "HRTask" ADD COLUMN "reminderAt" TIMESTAMP(3);
+CREATE TABLE "TaskAttachment" (id TEXT PRIMARY KEY,"taskId" TEXT NOT NULL REFERENCES "HRTask"(id) ON DELETE CASCADE ON UPDATE CASCADE,"companyId" TEXT NOT NULL,filename TEXT NOT NULL,mime TEXT NOT NULL,size INTEGER NOT NULL CHECK(size>0 AND size<=2097152),encrypted BYTEA NOT NULL,"uploadedBy" TEXT NOT NULL,"createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE INDEX "TaskAttachment_taskId_createdAt_idx" ON "TaskAttachment"("taskId","createdAt");
+CREATE INDEX "HRTask_companyId_status_idx" ON "HRTask"("companyId",status);
+CREATE TABLE "TaskComment" (id TEXT PRIMARY KEY,"taskId" TEXT NOT NULL REFERENCES "HRTask"(id) ON DELETE RESTRICT ON UPDATE CASCADE,author TEXT NOT NULL,body TEXT NOT NULL,"createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE INDEX "TaskComment_taskId_createdAt_idx" ON "TaskComment"("taskId","createdAt");
+CREATE TRIGGER gate_period_guard BEFORE INSERT OR UPDATE OR DELETE ON "GatePass" FOR EACH ROW EXECUTE FUNCTION hrms_guard_period_row();
+CREATE TRIGGER assignment_period_guard BEFORE INSERT OR UPDATE OR DELETE ON "SiteAssignment" FOR EACH ROW EXECUTE FUNCTION hrms_guard_period_row();
+CREATE TRIGGER due_period_guard BEFORE INSERT OR UPDATE OR DELETE ON "AdvanceDue" FOR EACH ROW EXECUTE FUNCTION hrms_guard_period_row();

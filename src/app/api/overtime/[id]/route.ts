@@ -1,8 +1,9 @@
+import { teamScope } from "@/lib/workforce";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
 import { getCompanySettings, isDateInLockedPayroll, isHoliday, PAYROLL_LOCKED_MESSAGE } from "@/lib/attendance";
-import { isWeekOff, roundTo } from "@/lib/rules";
+import { isPayrollWorkingDay, roundTo } from "@/lib/rules";
 import { monthStart, weekStart } from "@/lib/utils";
 import { writeAudit } from "@/lib/audit";
 
@@ -21,16 +22,16 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   const { status, actualMinutes, note } = parsed.data;
 
   const log = await db.overtimeLog.findFirst({
-    where: { id, companyId: session.companyId },
+    where: { id, companyId: session.companyId, employee:teamScope(session) },
     include: { shiftType: true },
   });
   if (!log) return jsonError("Overtime entry not found", 404);
   if (!["PENDING", "AUTO_DRAFT"].includes(log.status)) return jsonError("This overtime entry can no longer be reviewed", 409);
-  if (log.employeeId === session.employeeId && session.role !== "ADMIN") return jsonError("Your own request has to be reviewed by someone else", 403);
+  if (log.employeeId === session.employeeId) return jsonError("Your own request has to be reviewed by someone else", 403);
 
   const settings = await getCompanySettings(session.companyId);
   const holiday = await isHoliday(session.companyId, log.date);
-  const weekOff = isWeekOff(log.date, settings.weekOffDay);
+  const weekOff = !isPayrollWorkingDay(log.date, settings.weekOffDay, log.shiftType?.workingDays ?? 6, false);
   let multiplier = settings.otRules.weekdayMultiplier;
   let otType = log.otType;
   if (holiday) { multiplier = settings.otRules.holidayMultiplier; otType = "HOLIDAY"; }

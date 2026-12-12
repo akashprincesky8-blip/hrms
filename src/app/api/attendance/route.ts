@@ -1,30 +1,37 @@
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
 import { addCalendarDays, currentMonth, dateOnlyInTimeZone, monthEnd, monthStart } from "@/lib/utils";
-import { validMonth } from "@/lib/validation";
+import { remainingLate } from "@/lib/payroll-inputs";
+import { parsePagination, paginationMeta, validMonth } from "@/lib/validation";
 import { getCompanySettings } from "@/lib/attendance";
 
 export const GET = handle(async (req: Request) => {
-  const session = await requireAuth();
+  // The shared terminal reads only the signed-in employee's own punch card, so
+  // a code + PIN session is accepted here and nowhere else in the data APIs.
+  const session = await requireAuth(undefined, { allowCodeSession: true });
   const url = new URL(req.url);
   const settings = await getCompanySettings(session.companyId);
   const month = url.searchParams.get("month") || currentMonth(new Date(), settings.timezone);
   if (!validMonth(month)) return jsonError("month must be a valid YYYY-MM value");
   const employeeId = url.searchParams.get("employeeId") || undefined;
-  const isApprover = ["ADMIN", "HR", "MANAGER"].includes(session.role);
+  const isApprover = new URL(req.url).searchParams.get("self")!=="1" && ["ADMIN", "HR"].includes(session.role);
   if (employeeId && isApprover) {
     const employee = await db.employee.findFirst({ where: { id: employeeId, companyId: session.companyId }, select: { id: true } });
     if (!employee) return jsonError("Employee not found", 404);
   }
-  const records = await db.attendanceRecord.findMany({
-    where: {
+  const page = parsePagination(url, { defaultPageSize: 500, maxPageSize: 1000 });
+  if (!page) return jsonError("Invalid page or pageSize");
+  const where = {
       companyId: session.companyId, date: { gte: monthStart(month), lte: monthEnd(month) },
       ...(isApprover ? (employeeId ? { employeeId } : {}) : { employeeId: session.employeeId ?? "" }),
-    },
+    };
+  const total = await db.attendanceRecord.count({where});
+  const records = await db.attendanceRecord.findMany({
+    where,
     include: {
       employee: { select: { firstName: true, lastName: true, employeeCode: true } }, shiftType: true,
     },
-    orderBy: [{ date: "desc" }, { employeeId: "asc" }], take: 500,
+    orderBy: [{ date: "desc" }, { employeeId: "asc" }], skip: page.skip, take: page.take,
   });
   // The month list may contain other employees or a different month. The
   // punch card must always reflect the signed-in employee's company-local day.
@@ -43,5 +50,5 @@ export const GET = handle(async (req: Request) => {
     orderBy: { date: "desc" },
     include: { shiftType: true },
   }) : null;
-  return Response.json({ records, month, isApprover, todayRecord, openRecord, today: today.toISOString().slice(0, 10), timezone: settings.timezone });
+  return Response.json({ records: records.map(r => ({ ...r, own: r.employeeId === session.employeeId, remainingLate: remainingLate(r,settings.lateRules.graceMinutes) })), ...paginationMeta(total,page.page,page.pageSize), month, isApprover, todayRecord, openRecord, today: today.toISOString().slice(0, 10), timezone: settings.timezone });
 });

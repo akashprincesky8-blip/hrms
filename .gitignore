@@ -20,6 +20,11 @@ dist/
 # generated PWA icons (reproduce with: npm run icons)
 public/icons/*.png
 
+# self-hosted face models + browser bundle, copied from @vladmandic/face-api by
+# scripts/copy-face-assets.mjs (npm run assets:face) so no CDN is used at runtime
+public/face-models/
+public/vendor/
+
 # embedded demo database
 .embedded-pg/
 

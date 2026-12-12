@@ -1,8 +1,9 @@
+import { teamScope, leaveCalendar } from "@/lib/workforce";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
 import { getCompanySettings, isRangeInLockedPayroll, PAYROLL_LOCKED_MESSAGE } from "@/lib/attendance";
-import { addCalendarDays } from "@/lib/utils";
+
 
 type Ctx = { params: Promise<{ id: string }> };
 const reviewSchema = z.object({ status: z.enum(["APPROVED", "REJECTED", "CANCELLED"]), note: z.string().max(500).optional() });
@@ -15,7 +16,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   const { status, note } = parsed.data;
 
   const request = await db.leaveRequest.findFirst({
-    where: { id, employee: { companyId: session.companyId } },
+    where: { id, employee: { companyId: session.companyId, AND: teamScope(session) } },
     include: { leaveType: true },
   });
   if (!request) return jsonError("Leave request not found", 404);
@@ -32,27 +33,17 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
     return jsonError("You can only cancel your own pending request", 403);
   }
   // Conflict of interest: managers and HR cannot decide their own leave.
-  if (isOwner && status !== "CANCELLED" && session.role !== "ADMIN") return jsonError("Your own request has to be reviewed by someone else", 403);
+  if (isOwner && status !== "CANCELLED") return jsonError("Your own request has to be reviewed by someone else", 403);
   if (!reversing && isApprover && status === "CANCELLED" && !isOwner) return jsonError("Approvers should reject, not cancel, a request");
 
   const settings = await getCompanySettings(session.companyId);
-  const holidays = status === "APPROVED" && !request.isHalfDay
-    ? await db.holiday.findMany({
-        where: { companyId: session.companyId, date: { gte: request.startDate, lte: request.endDate } },
-        select: { date: true },
-      })
-    : [];
-  const holidaySet = new Set(holidays.map((h) => h.date.toISOString().slice(0, 10)));
-  const attendanceDays: Date[] = [];
-  if (status === "APPROVED" && !request.isHalfDay) {
-    for (let cursor = request.startDate; cursor <= request.endDate; cursor = addCalendarDays(cursor, 1)) {
-      if (cursor.getUTCDay() !== settings.weekOffDay && !holidaySet.has(cursor.toISOString().slice(0, 10))) attendanceDays.push(cursor);
-    }
-  }
+  const calendar = status === "APPROVED" ? await leaveCalendar(session.companyId,request.employeeId,request.startDate,request.endDate,settings.weekOffDay) : [];
+  if (status === "APPROVED" && calendar.length !== (request.isHalfDay ? 1 : Number(request.days))) return jsonError("Roster changed; resubmit leave for the updated calendar",409);
+  const attendanceDays = request.isHalfDay ? [] : calendar;
 
   await db.$transaction(async (tx) => {
     const claimed = await tx.leaveRequest.updateMany({
-      where: { id, status: reversing ? "APPROVED" : "PENDING", employee: { companyId: session.companyId } },
+      where: { id, status: reversing ? "APPROVED" : "PENDING", employee: { companyId: session.companyId, AND: teamScope(session) } },
       data: { status, reviewerId: session.employeeId, reviewedAt: new Date(), reviewNote: note },
     });
     if (claimed.count !== 1) throw new ApiError(409, "This request was already reviewed");

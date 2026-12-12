@@ -1,3 +1,4 @@
+import { teamScope } from "@/lib/workforce";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
@@ -16,7 +17,7 @@ export const GET = handle(async (req: Request) => {
   const isApprover = ["ADMIN", "HR", "MANAGER"].includes(session.role);
 
   const employeeScope = isApprover
-    ? { companyId: session.companyId }
+    ? { companyId: session.companyId, employee: teamScope(session) }
     : { employeeId: session.employeeId ?? "" };
 
   const logs = await db.overtimeLog.findMany({

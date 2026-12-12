@@ -26,6 +26,22 @@ new organizations retain the creator's name. Older organizations are marked
    hashed, never stored or listed in plaintext. Resetting an admin password
    requires a change at the next sign-in and revokes their sessions.
 
+## Organization modules
+
+Some organizations employ labour providers and some do not. Which modules an
+organization gets is a **platform** decision, not a tenant one:
+
+- Open *Modules* on an organization row in the console and tick what it uses.
+  Every module starts **off** — a new organization has no Contractors menu and
+  its APIs refuse, even for its own administrator.
+- `Labour providers (contractor roster & supplier invoices)` switches on the
+  contractor roster, supplier invoices and provider logins (`/contractors`).
+- Switching it **off** also removes the provider logins it granted: the link to
+  each provider is cleared, the logins are deactivated and their sessions are
+  revoked. Existing rosters and invoices stay in the database but are hidden.
+- The switch is audited as `SET_MODULES` in the platform audit trail and takes
+  effect within ~30 seconds (the tenant caches the flags briefly).
+
 ## Scope and safety
 
 - Plan names and prices, organization plan/cycle, trial extension and paid

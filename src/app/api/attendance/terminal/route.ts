@@ -1,0 +1,176 @@
+import bcrypt from "bcryptjs";
+import { z } from "zod";
+import { db } from "@/lib/db";
+import { ApiError, handle, jsonError } from "@/lib/api";
+import { signSession, signTerminalChallenge, TERMINAL_COOKIE, verifyTerminalChallenge } from "@/lib/auth";
+import { NextResponse } from "next/server";
+import { clientIp } from "@/lib/ratelimit";
+import { sharedRateLimit } from "@/lib/ratelimit-server";
+import { writeAudit } from "@/lib/audit";
+import { logError } from "@/lib/logger";
+
+/**
+ * Shared attendance terminal sign-in.
+ *
+ * A worker in a factory or on a site often has no smartphone — and many have no
+ * personal email either. The attendance terminal (`/attendance-app`, one phone
+ * or tablet kept at the office/gate) lets them punch in and out with an
+ * **employee code + PIN** instead of an email + password:
+ *
+ *   Step 1 (`action: "identify"`)  code + PIN → a 3-minute signed challenge that
+ *                                  names only that employee.
+ *   Step 2 (`action: "sign-in"`)   the challenge → a real, scoped session
+ *                                  (`loginMethod: "code"`) that can punch but
+ *                                  nothing else, expiring after 12 hours.
+ *
+ * Security notes:
+ *  - PINs are hashed with the same bcrypt cost as passwords and are only
+ *    created by an Admin/HR through `/api/users/pins` (never self-chosen
+ *    without an initial secret).
+ *  - Failures are throttled per employee code AND per source address, and an
+ *    unknown code still runs a bcrypt compare so response timing says nothing
+ *    about which codes exist.
+ *  - An employee with no PIN set gets a clear message; they can still use the
+ *    face kiosk (`/clock`) instead of creating a secret at the terminal.
+ */
+const DUMMY_PIN_HASH = "$2a$12$IpEUn6NXB/ndQMXfo/doTuXqTsrOMZhmZJSnGDZkk1gUF5ebVRyP2";
+const WINDOW_MS = 5 * 60 * 1000;
+const MAX_PER_IDENTITY = 8; // failed PIN attempts per employee code
+const MAX_PER_IP = 60; // failed attempts from one terminal address
+const TERMINAL_SESSION_MAX_AGE = 60 * 60 * 12;
+
+const schema = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("identify"),
+    code: z.string().trim().min(1).max(40),
+    pin: z.string().trim().min(4).max(12),
+  }),
+  z.object({ action: z.literal("sign-in"), challenge: z.string().min(10) }),
+]);
+
+const normalizeCode = (code: string) => code.trim().toUpperCase();
+
+export const POST = handle(async (req: Request) => {
+  const parsed = schema.safeParse(await req.json().catch(() => null));
+  if (!parsed.success) return jsonError("Enter your employee code and PIN");
+
+  if (parsed.data.action === "sign-in") {
+    const claims = await verifyTerminalChallenge(parsed.data.challenge);
+    if (!claims) return jsonError("That took too long. Enter your code and PIN again.", 401);
+    await requireActiveClaims(claims.employeeId, claims.companyId);
+    const token = await signSessionInto(claims.employeeId, claims.companyId);
+    // A dedicated cookie: an employee punching here never touches (or is
+    // blocked by) a colleague's normal HRMS session in the same browser.
+    const response = NextResponse.json({ user: token.user });
+    response.cookies.set(TERMINAL_COOKIE, token.token, {
+      httpOnly: true,
+      sameSite: "lax",
+      path: "/",
+      maxAge: TERMINAL_SESSION_MAX_AGE,
+      secure: process.env.NODE_ENV === "production",
+    });
+    return response;
+  }
+
+  const code = normalizeCode(parsed.data.code);
+  const ip = clientIp(req);
+  const [identityLimit, ipLimit] = await Promise.all([
+    sharedRateLimit(`terminal-pin:${code}`, MAX_PER_IDENTITY, WINDOW_MS),
+    sharedRateLimit(`terminal-ip:${ip}`, MAX_PER_IP, WINDOW_MS),
+  ]);
+  if (!identityLimit.allowed || !ipLimit.allowed) {
+    const retryAfter = Math.max(identityLimit.retryAfterSeconds ?? 0, ipLimit.retryAfterSeconds ?? 0, 1);
+    return Response.json(
+      { error: `Too many attempts. Ask HR to reset your PIN, or try again in ${retryAfter}s.` },
+      { status: 429, headers: { "Retry-After": String(retryAfter) } },
+    );
+  }
+
+  // Codes are unique per company, not globally, so resolve across tenants and
+  // require a single unambiguous match. The PIN decides which one it is, so a
+  // duplicated code can never open another company's records.
+  const candidates = await db.user.findMany({
+    where: {
+      isActive: true,
+      pinHash: { not: null },
+      employee: { employeeCode: code, status: { in: ["ACTIVE", "ON_LEAVE"] } },
+      company: { isSuspended: false },
+    },
+    select: { id: true, pinHash: true, companyId: true, employee: { select: { id: true } } },
+    take: 5,
+  });
+
+  let matched: (typeof candidates)[number] | null = null;
+  for (const candidate of candidates) {
+    if (candidate.pinHash && (await bcrypt.compare(parsed.data.pin, candidate.pinHash))) {
+      matched = candidate;
+      break;
+    }
+  }
+  if (!matched) {
+    // Same cost as a real check: an unknown code is indistinguishable by timing.
+    if (!candidates.length) await bcrypt.compare(parsed.data.pin, DUMMY_PIN_HASH);
+    await writeAudit({
+      companyId: candidates[0]?.companyId,
+      userId: candidates[0]?.id,
+      action: "TERMINAL_PIN_FAILED",
+      entity: "User",
+      entityId: candidates[0]?.id,
+      meta: { code, source: "attendance-terminal" },
+    }).catch((error) => logError("audit", error, { action: "TERMINAL_PIN_FAILED" }));
+    return jsonError("Employee code or PIN is incorrect. Ask HR if you have not received a PIN.", 401);
+  }
+  if (!matched.employee) return jsonError("No employee profile is linked to this login", 400);
+
+  const challenge = await signTerminalChallenge({
+    employeeId: matched.employee.id,
+    companyId: matched.companyId,
+    exp: Math.floor(Date.now() / 1000) + 180,
+  });
+  const employee = await db.employee.findUniqueOrThrow({
+    where: { id: matched.employee.id },
+    select: { employeeCode: true, firstName: true, lastName: true },
+  });
+  return Response.json({
+    challenge,
+    employee: { code: employee.employeeCode, name: `${employee.firstName} ${employee.lastName}` },
+  });
+});
+
+/** The session must still be valid at the moment the challenge is redeemed. */
+async function requireActiveClaims(employeeId: string, companyId: string) {
+  const employee = await db.employee.findFirst({
+    where: { id: employeeId, companyId, status: { in: ["ACTIVE", "ON_LEAVE"] }, user: { isActive: true, pinHash: { not: null } } },
+    select: { id: true },
+  });
+  if (!employee) throw new ApiError(403, "Your PIN access was disabled. Ask HR.");
+}
+
+async function signSessionInto(employeeId: string, companyId: string) {
+  const user = await db.user.findFirstOrThrow({
+    where: { companyId, employee: { is: { id: employeeId } }, isActive: true },
+    include: { employee: true },
+  });
+  const name = user.employee ? `${user.employee.firstName} ${user.employee.lastName}` : user.email;
+  const token = await signSession({
+    sub: user.id,
+    email: user.email,
+    role: user.role,
+    companyId: user.companyId,
+    employeeId: user.employee?.id,
+    name,
+    // A code session never unlocks HRMS pages or unrelated APIs.
+    mustChangePassword: false,
+    tokenVersion: user.tokenVersion,
+    loginMethod: "code",
+    employeeCode: user.employee?.employeeCode,
+  });
+  await db.$transaction(async (tx) => {
+    await tx.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } });
+    await writeAudit({ companyId, userId: user.id, action: "TERMINAL_LOGIN", entity: "User", entityId: user.id }, tx);
+  });
+  return {
+    token,
+    user: { id: user.id, name, employeeId: user.employee?.id, employeeCode: user.employee?.employeeCode, loginMethod: "code" as const },
+  };
+}

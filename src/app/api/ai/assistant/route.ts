@@ -29,7 +29,7 @@ const chatSchema = z.object({
     .max(24),
 });
 
-const isApprover = (role: string) => ["ADMIN", "HR", "MANAGER"].includes(role);
+const isApprover = (role: string) => ["ADMIN", "HR"].includes(role);
 
 async function buildFacts(
   role: string,

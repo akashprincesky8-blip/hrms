@@ -7,6 +7,7 @@ import { db } from "@/lib/db";
 import { handle, jsonError } from "@/lib/api";
 import { requirePlatformAdmin } from "@/lib/platform-auth";
 import { DEFAULT_LATE_RULES, DEFAULT_OT_RULES, DEFAULT_PAYROLL_RULES } from "@/lib/rules";
+import { MODULES, readModules } from "@/lib/modules";
 
 const schema = z.object({
   name: z.string().trim().min(2).max(120), code: z.string().trim().min(2).max(40).regex(/^[A-Za-z0-9-]+$/),
@@ -17,13 +18,17 @@ export const GET = handle(async () => {
   await requirePlatformAdmin();
   const organizations = await db.company.findMany({
     orderBy: { createdAt: "desc" }, take: 500,
-    select: { id: true, name: true, code: true, createdAt: true, isSuspended: true, trialEndsAt: true, paidUntil: true, billingCycle: true,
+    select: { id: true, name: true, code: true, createdAt: true, isSuspended: true, trialEndsAt: true, paidUntil: true, billingCycle: true, modulesJson: true,
       createdByPlatformAdmin: { select: { name: true, email: true } }, platformPlan: { select: { id: true, name: true } },
       users: { where: { role: "ADMIN" }, select: { id: true, email: true, isActive: true }, orderBy: { createdAt: "asc" } },
       _count: { select: { employees: true, users: true } },
     },
   });
-  return Response.json({ organizations });
+  return Response.json({
+    organizations: organizations.map((org) => ({ ...org, modules: readModules(org.modulesJson), modulesJson: undefined })),
+    // The switches the console can offer, with their human labels.
+    modules: Object.entries(MODULES).map(([key, label]) => ({ key, label })),
+  });
 });
 export const POST = handle(async (req: Request) => {
   const actor = await requirePlatformAdmin();
@@ -39,6 +44,9 @@ export const POST = handle(async (req: Request) => {
     const company = await tx.company.create({ data: {
       name: input.name, code: input.code.toUpperCase(), createdByPlatformAdminId: actor.id, platformPlanId: input.planId || null,
       billingCycle: input.billingCycle, trialEndsAt: input.trialDays ? date : null,
+      // Every module starts off; the platform administrator switches on what
+      // this organization actually uses (e.g. labour providers).
+      modulesJson: Object.fromEntries(Object.keys(MODULES).map((key) => [key, false])),
       settings: { create: { otRuleJson: DEFAULT_OT_RULES as unknown as Prisma.InputJsonObject, lateRuleJson: DEFAULT_LATE_RULES as unknown as Prisma.InputJsonObject, payrollJson: DEFAULT_PAYROLL_RULES as unknown as Prisma.InputJsonObject } },
     } });
     await tx.leaveType.createMany({ data: DEFAULT_LEAVE_TYPES.map((t) => ({ companyId: company.id, ...t })) });

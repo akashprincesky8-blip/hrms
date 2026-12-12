@@ -2,13 +2,14 @@ import { z } from "zod";
 import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { computePunchPair, getCompanySettings, isDateInLockedPayroll, PAYROLL_LOCKED_MESSAGE, resolveShift } from "@/lib/attendance";
+import { inOvernightTail, parseHHMM } from "@/lib/rules";
 import { dateOnlySchema } from "@/lib/validation";
 import { addCalendarDays, monthStart, parseDateOnly, zonedDateTimeToUtc } from "@/lib/utils";
 import { notifyApprovers, writeAudit } from "@/lib/audit";
 
-export const GET = handle(async () => {
+export const GET = handle(async (req:Request) => {
   const session = await requireAuth();
-  const isApprover = ["ADMIN", "HR", "MANAGER"].includes(session.role);
+  const isApprover = new URL(req.url).searchParams.get("self")!=="1" && ["ADMIN", "HR"].includes(session.role);
   const requests = await db.regularizationRequest.findMany({
     where: isApprover
       ? { employee: { companyId: session.companyId }, status: "PENDING" }
@@ -16,7 +17,7 @@ export const GET = handle(async () => {
     include: { employee: { select: { firstName: true, lastName: true, employeeCode: true } } },
     orderBy: { createdAt: "desc" }, take: 200,
   });
-  return Response.json({ requests, isApprover });
+  return Response.json({ requests: isApprover ? requests : requests.map(r => ({...r, reviewNote: undefined, reviewerId:undefined})), isApprover });
 });
 
 const createSchema = z.object({
@@ -38,9 +39,14 @@ export const POST = handle(async (req: Request) => {
   }
   const date = parseDateOnly(input.date)!;
   if (await isDateInLockedPayroll(session.companyId, date)) return jsonError(PAYROLL_LOCKED_MESSAGE, 409);
-  const checkInAt = zonedDateTimeToUtc(input.date, input.checkIn, settings.timezone)!;
-  let checkOutAt = zonedDateTimeToUtc(input.date, input.checkOut, settings.timezone)!;
+  if (input.checkIn === input.checkOut) return jsonError("Check-in and check-out cannot be identical");
+  const shift = await resolveShift(session.companyId, session.employeeId, date);
+  const afterMidnight = inOvernightTail(shift, parseHHMM(input.checkIn));
+  const punchDate = afterMidnight ? addCalendarDays(date,1).toISOString().slice(0,10) : input.date;
+  const checkInAt = zonedDateTimeToUtc(punchDate, input.checkIn, settings.timezone)!;
+  let checkOutAt = zonedDateTimeToUtc(punchDate, input.checkOut, settings.timezone)!;
   if (checkOutAt <= checkInAt) {
+    if (afterMidnight) return jsonError("Check-out must follow the overnight check-in");
     const nextDate = addCalendarDays(date, 1).toISOString().slice(0, 10);
     checkOutAt = zonedDateTimeToUtc(nextDate, input.checkOut, settings.timezone)!;
   }
@@ -49,18 +55,24 @@ export const POST = handle(async (req: Request) => {
   const employee = await db.employee.findUnique({ where: { id: session.employeeId }, select: { dateOfJoining: true } });
   if (employee && date < employee.dateOfJoining) return jsonError("The date is before your date of joining");
 
-  const request = await db.regularizationRequest.upsert({
-    where: { employeeId_date: { employeeId: session.employeeId, date } },
-    create: { employeeId: session.employeeId, date, checkInAt, checkOutAt, reason: input.reason },
-    update: { checkInAt, checkOutAt, reason: input.reason, status: "PENDING", reviewerId: null, reviewedAt: null, reviewNote: null },
+  const request = await db.$transaction(async tx => {
+    const existing = await tx.regularizationRequest.findUnique({ where: {employeeId_date: {employeeId: session.employeeId!,date}} });
+    const saved = await tx.regularizationRequest.upsert({
+    where: { employeeId_date: { employeeId: session.employeeId!, date } },
+    create: { employeeId: session.employeeId!, date, checkInAt, checkOutAt, reason: input.reason },
+    update: { revision: {increment: 1}, createdAt: new Date(), checkInAt, checkOutAt, reason: input.reason, status: "PENDING", reviewerId: null, reviewedAt: null, reviewNote: null },
   });
+    await writeAudit({companyId:session.companyId,userId:session.sub,entity:"RegularizationRequest",entityId:saved.id,action:"REGULARIZATION_SUBMITTED",
+      meta: JSON.parse(JSON.stringify({before:existing,after:saved}))},tx);
+    return saved;
+  }, {isolationLevel:"Serializable"});
   return Response.json({ request }, { status: 201 });
 });
 
-const reviewSchema = z.object({ id: z.string().min(1), status: z.enum(["APPROVED", "REJECTED"]), note: z.string().max(500).optional() });
+const reviewSchema = z.object({ revision: z.number().int().positive().default(1), id: z.string().min(1), status: z.enum(["APPROVED", "REJECTED"]), note: z.string().max(500).optional() });
 
 export const PATCH = handle(async (req: Request) => {
-  const session = await requireAuth(["ADMIN", "HR", "MANAGER"]);
+  const session = await requireAuth(["ADMIN", "HR"]);
   const parsed = reviewSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError("Invalid review");
   const { id, status, note } = parsed.data;
@@ -69,8 +81,9 @@ export const PATCH = handle(async (req: Request) => {
     include: { employee: { select: { firstName: true, lastName: true } } },
   });
   if (!request) return jsonError("Request not found", 404);
+  if (request.revision !== parsed.data.revision) return jsonError("This request changed; reload before reviewing",409);
   if (request.status !== "PENDING") return jsonError("This request was already reviewed", 409);
-  if (request.employeeId === session.employeeId && session.role !== "ADMIN") return jsonError("Your own request has to be reviewed by someone else", 403);
+  if (request.employeeId === session.employeeId) return jsonError("Your own request has to be reviewed by someone else", 403);
   if (await isDateInLockedPayroll(session.companyId, request.date)) return jsonError(PAYROLL_LOCKED_MESSAGE, 409);
 
   const settings = await getCompanySettings(session.companyId);
@@ -81,19 +94,21 @@ export const PATCH = handle(async (req: Request) => {
       date: { gte: monthStart(request.date.toISOString().slice(0, 7)), lt: request.date },
     },
   }) : 0;
+  const passes = await db.gatePass.findMany({where:{employeeId:request.employeeId,date:request.date,status:{in:["PENDING","APPROVED"]}}});
+  if(status==="APPROVED"&&passes.some(p=>!p.exitAt||!p.returnAt||p.exitAt<request.checkInAt||p.returnAt>request.checkOutAt))throw new ApiError(409,"Corrected punches must contain all completed gate passes");
   const computed = status === "APPROVED" ? await computePunchPair({
     companyId: session.companyId, employeeId: request.employeeId, date: request.date,
-    shift, checkInAt: request.checkInAt, checkOutAt: request.checkOutAt,
+    unpaidMinutes:passes.reduce((sum,p)=>sum+(p.paid?0:p.minutes),0),shift, checkInAt: request.checkInAt, checkOutAt: request.checkOutAt,
     settings, existingLateCountThisMonth: priorLateCount,
   }) : null;
 
   const result = await db.$transaction(async (tx) => {
     const claimed = await tx.regularizationRequest.updateMany({
-      where: { id, status: "PENDING", employee: { companyId: session.companyId } },
+      where: { id, revision: parsed.data.revision, status: "PENDING", employee: { companyId: session.companyId } },
       data: { status, reviewerId: session.employeeId, reviewedAt: new Date(), reviewNote: note },
     });
     if (claimed.count !== 1) throw new ApiError(409, "This request was already reviewed");
-    await writeAudit({ companyId: session.companyId, userId: session.sub, action: `REGULARIZATION_${status}`, entity: "RegularizationRequest", entityId: id }, tx);
+    await writeAudit({ companyId: session.companyId, userId: session.sub, action: `REGULARIZATION_${status}`, entity: "RegularizationRequest", entityId: id, meta: {revision:request.revision, reason:request.reason, note:note ?? null, checkIn:request.checkInAt.toISOString(),checkOut:request.checkOutAt.toISOString()} }, tx);
     if (!computed) return { record: null };
 
     // Reject overlaps with full- or half-day approved leave. The request
@@ -104,17 +119,22 @@ export const PATCH = handle(async (req: Request) => {
     });
     if (approvedLeave) throw new ApiError(409, "Approved leave exists for this date; cancel it before regularizing attendance");
 
+    const before = await tx.attendanceRecord.findUnique({where:{employeeId_date:{employeeId:request.employeeId,date:request.date}}});
+    if (before?.adjustedMinutes || await tx.lateAdjustment.count({where:{employeeId:request.employeeId,date:request.date,status:"PENDING"}})) {
+      throw new ApiError(409,"Resolve conflicting late adjustments before correcting punches");
+    }
     // Claim the attendance row without overwriting approved leave. This is
     // checked atomically against the current attendance row.
     await tx.attendanceRecord.createMany({
       data: [{ companyId: session.companyId, employeeId: request.employeeId, date: request.date }],
       skipDuplicates: true,
     });
+    const site=await tx.siteAssignment.findUnique({where:{employeeId_date:{employeeId:request.employeeId,date:request.date}}});
     const attendance = await tx.attendanceRecord.updateMany({
       where: { companyId: session.companyId, employeeId: request.employeeId, date: request.date, status: { not: "ON_LEAVE" } },
       data: {
-        shiftTypeId: shift?.id, checkInAt: request.checkInAt, checkOutAt: request.checkOutAt,
-        source: "MANUAL", status: computed.status, lateMinutes: computed.lateMinutes,
+        siteAssignmentId:site?.id,shiftTypeId: shift?.id, checkInAt: request.checkInAt, checkOutAt: request.checkOutAt,
+        appliedGraceMinutes: shift?.graceMinutes ?? settings.lateRules.graceMinutes, source: "MANUAL", status: computed.status, lateMinutes: computed.lateMinutes,
         earlyLeaveMinutes: computed.earlyLeaveMinutes, workedMinutes: computed.workedMinutes,
         otMinutes: computed.otMinutes, isRegularized: true, notes: `Regularized: ${request.reason}`,
       },
@@ -123,6 +143,10 @@ export const PATCH = handle(async (req: Request) => {
     const record = await tx.attendanceRecord.findUniqueOrThrow({
       where: { employeeId_date: { employeeId: request.employeeId, date: request.date } },
     });
+    const snapshot = (r: typeof record | null) => r && ({ checkIn: r.checkInAt?.toISOString() ?? null, checkOut: r.checkOutAt?.toISOString() ?? null,
+      status:r.status, late:r.lateMinutes, worked:r.workedMinutes, overtime:r.otMinutes, shift:r.shiftTypeId, early:r.earlyLeaveMinutes, source:r.source });
+    await writeAudit({companyId:session.companyId,userId:session.sub,action:"ATTENDANCE_CORRECTED",entity:"AttendanceRecord",entityId:record.id,
+      meta:{requestId:id,revision:request.revision,before:snapshot(before),after:snapshot(record)}},tx);
     const paidOvertime = await tx.overtimeLog.findFirst({
       where: { companyId: session.companyId, employeeId: request.employeeId, date: request.date, status: "PAID" },
       select: { id: true },

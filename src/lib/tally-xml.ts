@@ -187,7 +187,7 @@ export function accountLedgerXml(def: { name: string; parent: string; dutyHead?:
  * ISDEBIT tag is not a Tally field and is ignored, leaving the voucher
  * unbalanced.)
  */
-function ledgerEntry(name: string, isDebit: boolean, amount: number, isParty = false): string {
+export function ledgerEntry(name: string, isDebit: boolean, amount: number, isParty = false): string {
   const value = Math.abs(Number(amount || 0));
   return `        <ALLLEDGERENTRIES.LIST>
           <LEDGERNAME>${xmlEscape(name)}</LEDGERNAME>

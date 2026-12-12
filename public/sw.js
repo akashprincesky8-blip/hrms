@@ -1,5 +1,5 @@
 /* Nypun HRMS service worker — static assets only; authenticated HTML is never persisted. */
-const STATIC_CACHE = "nypunhrms-static-v6";
+const STATIC_CACHE = "nypunhrms-static-v7";
 const PRECACHE = ["/manifest.json", "/offline.html", "/icons/icon-192.png", "/icons/icon-512.png"];
 
 self.addEventListener("install", (event) => {
@@ -14,16 +14,16 @@ self.addEventListener("install", (event) => {
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches.keys().then((keys) => Promise.all(keys.filter((key) => key !== STATIC_CACHE).map((key) => caches.delete(key))))
+    caches.keys().then((keys) => Promise.all(keys.filter((key) => key.startsWith("nypunhrms-static-") && key !== STATIC_CACHE).map((key) => caches.delete(key))))
       .then(() => self.clients.claim())
   );
 });
 
 self.addEventListener("message", (event) => {
   if (event.data?.type === "PURGE_PRIVATE_DATA") {
-    // Older versions cached authenticated navigations. Remove every cache on logout,
+    // Older versions cached authenticated navigations. Remove HRMS caches on logout,
     // then recreate only the public static precache on the next install/load.
-    event.waitUntil(caches.keys().then((keys) => Promise.all(keys.map((key) => caches.delete(key)))));
+    event.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter(key => key.startsWith("nypunhrms-") && !key.startsWith("nypunhrms-attendance-")).map((key) => caches.delete(key)))));
   }
 });
 

@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import bcrypt from "bcryptjs";
 import { db } from "@/lib/db";
-import { signSession, SESSION_COOKIE } from "@/lib/auth";
+import { applySessionCookie, signSession } from "@/lib/auth";
 import { handle, jsonError } from "@/lib/api";
 import { clientIp } from "@/lib/ratelimit";
 import { releaseRateLimit, sharedRateLimit } from "@/lib/ratelimit-server";
@@ -80,17 +80,11 @@ export const POST = handle(async (req: Request) => {
     name,
     mustChangePassword: user.mustChangePassword,
     tokenVersion: user.tokenVersion,
+    loginMethod: "password",
   });
 
   const res = NextResponse.json({
     user: { id: user.id, email: user.email, role: user.role, name, employeeId: user.employee?.id, mustChangePassword: user.mustChangePassword },
   });
-  res.cookies.set(SESSION_COOKIE, token, {
-    httpOnly: true,
-    sameSite: "lax",
-    path: "/",
-    maxAge: 60 * 60 * 24 * 7,
-    secure: process.env.NODE_ENV === "production",
-  });
-  return res;
+  return applySessionCookie(res, token);
 });
