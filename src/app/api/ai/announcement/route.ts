@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { handle, requireAuth, jsonError } from "@/lib/api";
+import { handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { clientIp } from "@/lib/ratelimit";
 import { sharedRateLimit } from "@/lib/ratelimit-server";
 import {
@@ -35,7 +35,7 @@ export const POST = handle(async (req: Request) => {
   }
 
   const parsed = draftSchema.safeParse(await req.json().catch(() => null));
-  if (!parsed.success) return jsonError(parsed.error.issues[0]?.message || "Invalid request");
+  if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid request"));
 
   const text = await aiComplete({
     system:

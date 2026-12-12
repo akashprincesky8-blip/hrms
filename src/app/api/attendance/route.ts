@@ -43,5 +43,5 @@ export const GET = handle(async (req: Request) => {
     orderBy: { date: "desc" },
     include: { shiftType: true },
   }) : null;
-  return Response.json({ records, month, isApprover, todayRecord, openRecord, today: today.toISOString().slice(0, 10) });
+  return Response.json({ records, month, isApprover, todayRecord, openRecord, today: today.toISOString().slice(0, 10), timezone: settings.timezone });
 });

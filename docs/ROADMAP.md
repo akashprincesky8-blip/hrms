@@ -1,4 +1,4 @@
-# NupurHRMS — Roadmap
+# Nypun HRMS — Roadmap
 
 Status legend: ✅ shipped in MVP · 🚧 next · 🔮 later
 

@@ -16,10 +16,15 @@ export interface SessionPayload {
   mustChangePassword?: boolean;
   /** User.tokenVersion at issue time; bumped on password change/reset/deactivation. */
   tokenVersion?: number;
+  /** Display name of the tenant company (fresh sessions only; never signed into the cookie). */
+  companyName?: string;
 }
 
 export async function signSession(payload: SessionPayload): Promise<string> {
-  return new SignJWT({ ...payload })
+  // Display-only fields are re-read on every request; keep them out of the token.
+  const { companyName: _companyName, ...claims } = payload;
+  void _companyName;
+  return new SignJWT({ ...claims })
     .setProtectedHeader({ alg: "HS256" })
     .setIssuedAt()
     .setExpirationTime("7d")
@@ -48,7 +53,7 @@ export async function getFreshSession(): Promise<SessionPayload | null> {
   if (!claims) return null;
   const user = await db.user.findUnique({
     where: { id: claims.sub },
-    include: { employee: true, company: { select: { isSuspended: true } } },
+    include: { employee: true, company: { select: { isSuspended: true, name: true } } },
   });
   if (!user?.isActive || user.company?.isSuspended) return null;
   // Tokens issued before a password change/reset (or deactivation) carry an
@@ -64,5 +69,6 @@ export async function getFreshSession(): Promise<SessionPayload | null> {
     name: user.employee ? `${user.employee.firstName} ${user.employee.lastName}` : user.email,
     mustChangePassword: user.mustChangePassword,
     tokenVersion: user.tokenVersion,
+    companyName: user.company?.name,
   };
 }

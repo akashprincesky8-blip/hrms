@@ -15,7 +15,7 @@ setup("authenticate as admin", async ({ page }) => {
   await page.getByLabel("Password", { exact: true }).fill(ADMIN.password);
   await page.getByRole("button", { name: /sign in/i }).click();
   await page.waitForURL(/dashboard/);
-  await expect(page.getByText("NupurHRMS").first()).toBeVisible();
+  await expect(page.getByText("Nypun HRMS").first()).toBeVisible();
   await page.context().storageState({ path: adminFile });
 });
 

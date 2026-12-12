@@ -4,6 +4,7 @@ import {
   cn,
   currentMonth,
   fmtDate,
+  fmtInstantDate,
   fmtMoney,
   fmtTime,
   minutesBetween,
@@ -67,6 +68,14 @@ describe("calendar helpers", () => {
 });
 
 describe("formatters", () => {
+  it("fmtInstantDate shows a timestamp's calendar day in the given zone", () => {
+    // 01:30 IST on 12 Dec is still 11 Dec in UTC
+    const at = "2026-12-11T20:00:00.000Z";
+    expect(fmtDate(at)).toBe("11 Dec 2026");
+    expect(fmtInstantDate(at, "Asia/Kolkata")).toBe("12 Dec 2026");
+    expect(fmtInstantDate(null)).toBe("—");
+  });
+
   it("fmtDate renders UTC calendar dates and a dash for empty values", () => {
     expect(fmtDate(null)).toBe("—");
     expect(fmtDate(undefined)).toBe("—");

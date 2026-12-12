@@ -1,10 +1,10 @@
 <div align="center">
 
-# NupurHRMS
+# Nypun HRMS
 
 **A modern, installable (PWA) HR platform built for every industry — office, retail, services and the factory floor.**
 
-Geo-fenced attendance · Manufacturing-grade overtime engine · Late-arrival policy engine · Shifts & roster · Leave · Payroll · Reports · **Nupur AI (GLM-powered)**
+Geo-fenced attendance · Manufacturing-grade overtime engine · Late-arrival policy engine · Shifts & roster · Leave · Payroll · Reports · **Nypun AI (GLM-powered)**
 
 [![CI](https://github.com/akashprincesky8-blip/hrms/actions/workflows/ci.yml/badge.svg)](./.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
@@ -16,9 +16,9 @@ Geo-fenced attendance · Manufacturing-grade overtime engine · Late-arrival pol
 
 ---
 
-## Why NupurHRMS
+## Why Nypun HRMS
 
-Most HR software is built for offices first and factories later. **NupurHRMS starts from the factory floor** and works everywhere else too:
+Most HR software is built for offices first and factories later. **Nypun HRMS starts from the factory floor** and works everywhere else too:
 
 - **Overtime that actually works** — OT is auto-detected from punch data, rounded, capped (daily / weekly / monthly) and paid at the right multiplier: weekday, week-off, holiday or night shift. Pre-approval flows and per-employee OT ledgers included.
 - **Late arrivals handled with policy, not punishment** — grace periods, late-mark counting, automatic half-day LOP after N late marks, per-minute or per-mark deductions and HR escalation — all configurable, all auditable.
@@ -41,16 +41,16 @@ Most HR software is built for offices first and factories later. **NupurHRMS sta
 | **Dashboard** | Today's present / late / leave / absent counts, 14-day attendance trend, OT hours, pending approvals with one-click review, announcements, next holiday |
 | **Admin console** | Settings for company profile, week-off, OT engine, late engine; manage departments, designations, holiday calendar and dashboard announcements; payslip print / save-as-PDF; payroll & employee CSV export |
 | **Platform** | Role-based access (Admin / HR / Manager / Employee), JWT sessions in httpOnly cookies, login rate limiting (10 attempts / 5 min), route-level error boundary + 404, audit-log data model, multi-company data model, Docker + CI |
-| **Nupur AI** | GLM-powered assistant grounded in your live HRMS data — in-app HR chat, announcement drafting, report insights (see below) |
+| **Nypun AI** | GLM-powered assistant grounded in your live HRMS data — in-app HR chat, announcement drafting, report insights (see below) |
 
-## Nupur AI — your HR brain 🤖
+## Nypun AI — your HR brain 🤖
 
-NupurHRMS ships an AI layer powered by **GLM** (via the `z-ai-web-dev-sdk`, backend-only). The design principle: **the model never guesses — it answers from data the server pulls out of your own database**, scoped to the caller's role.
+Nypun HRMS ships an AI layer powered by **GLM** (via the `z-ai-web-dev-sdk`, backend-only). The design principle: **the model never guesses — it answers from data the server pulls out of your own database**, scoped to the caller's role.
 
 | Feature | Who | Where | What it does |
 | --- | --- | --- | --- |
-| **Nupur AI assistant** | Everyone | Floating chat on every page | Ask questions in English, Hindi or Hinglish. Employees get answers from their own attendance, leave balances and worked hours; Admin / HR / Managers also get company-wide headcount, today's attendance, pending approvals, OT hours, departments and announcements. Unrelated questions are politely redirected. |
-| **Announcement writer** | Admin / HR | Settings → Announcements → New | Type rough key points, pick a tone (formal / friendly / urgent / celebratory), and Nupur AI drafts a polished title + body into the form. **Publishing stays manual** — a human always signs off what goes to every dashboard. |
+| **Nypun AI assistant** | Everyone | Floating chat on every page | Ask questions in English, Hindi or Hinglish. Employees get answers from their own attendance, leave balances and worked hours; Admin / HR / Managers also get company-wide headcount, today's attendance, pending approvals, OT hours, departments and announcements. Unrelated questions are politely redirected. |
+| **Announcement writer** | Admin / HR | Settings → Announcements → New | Type rough key points, pick a tone (formal / friendly / urgent / celebratory), and Nypun AI drafts a polished title + body into the form. **Publishing stays manual** — a human always signs off what goes to every dashboard. |
 | **Report insights** | Admin / HR / Manager | Reports page | One click turns the monthly attendance / late / overtime table into a narrative: summary with real numbers, notable trends, three specific recommendations and next-month watch-outs. Rows are recomputed server-side with the same rule engine the table uses, so the AI only sees verified figures. |
 
 **Guardrails built in**
@@ -68,12 +68,26 @@ The AI layer is optional — everything else works without it. To enable it, pro
 
 ### Option 1 — Zero-setup demo (recommended)
 
-Boots an embedded PostgreSQL, seeds a demo manufacturing company with 12 employees and 30 days of realistic attendance, and starts the app:
+Boots an embedded PostgreSQL, seeds a demo manufacturing company with 12 employees and attendance from the start of the previous month (so a full payroll month is ready to run), and starts the app:
 
 ```bash
 npm ci
-npm run demo
+npm run demo              # dev server
+npm run demo -- --prod    # production build + `next start` (faster pages; random per-run session secret)
 ```
+
+**Step-by-step Hinglish tutorial** (16 min, 15 chapters in setup order —
+company setup → rules → shifts → employees → employee mobile → attendance →
+leave → overtime → payroll → reports → invoices → Tally → users → platform
+admin): [`NypunHRMS-Tutorial/`](NypunHRMS-Tutorial/) has one file per chapter
+and `00-Full-Tutorial-Hinglish.mp4` with chapter markers and an `.srt`.
+
+A short (2-minute) narrated Hinglish overview is in
+[`NypunHRMS-Hinglish-Walkthrough.mp4`](NypunHRMS-Hinglish-Walkthrough.mp4)
+(subtitles: `.srt` next to it), the platform-administrator console in
+[`NypunHRMS-Platform-Admin-Hinglish.mp4`](NypunHRMS-Platform-Admin-Hinglish.mp4),
+and a 20-second teaser in [`NypunHRMS-Teaser.mp4`](NypunHRMS-Teaser.mp4).
+Music in the tutorial and teaser: Sascha Ende, ende.app (CC BY 4.0).
 
 ### Option 2 — Docker
 
@@ -98,14 +112,14 @@ npm run dev
 
 | Role | Email | Password |
 | --- | --- | --- |
-| Admin | `admin@nupurhrms.dev` | `Admin@123` |
-| HR | `hr@nupurhrms.dev` | `Hr@123` |
-| Manager (Line Supervisor) | `manager@nupurhrms.dev` | `Manager@123` |
-| Employee (Plant worker) | `worker1@nupurhrms.dev` | `Worker@123` |
+| Admin | `admin@nypunhrms.dev` | `Admin@123` |
+| HR | `hr@nypunhrms.dev` | `Hr@123` |
+| Manager (Line Supervisor) | `manager@nypunhrms.dev` | `Manager@123` |
+| Employee (Plant worker) | `worker1@nypunhrms.dev` | `Worker@123` |
 
 ## The rule engines
 
-NupurHRMS separates HR policy from code. Every company gets its own JSON rule sets, editable from **Settings** (validated with Zod):
+Nypun HRMS separates HR policy from code. Every company gets its own JSON rule sets, editable from **Settings** (validated with Zod):
 
 ```jsonc
 // OvertimeRules — the factory-floor OT engine
@@ -146,7 +160,7 @@ The engines are pure functions ([`src/lib/rules.ts`](./src/lib/rules.ts)) covere
 - **Prisma 6** + **PostgreSQL** — 35+ models covering the full HRMS vision
 - **Tailwind CSS** + lucide-react — clean, responsive UI
 - **jose** (JWT sessions) + **bcryptjs** + **Zod** — secure auth & validation
-- **GLM** via `z-ai-web-dev-sdk` (server-side only) — the Nupur AI assistant, announcement writer and report insights
+- **GLM** via `z-ai-web-dev-sdk` (server-side only) — the Nypun AI assistant, announcement writer and report insights
 - **PWA** — web manifest, install prompts, and static-asset caching without persisting authenticated HR data
 - **Vitest** — regression tests for rule engines, timezone/payroll math, billing, Tally XML and SSRF guards (`npm test`)
 - **Playwright** — E2E coverage for auth flows, pages, invoice → Tally workflow, API authorization and RBAC (`npm run test:e2e`, zero-setup via the demo webServer)
@@ -156,11 +170,11 @@ The engines are pure functions ([`src/lib/rules.ts`](./src/lib/rules.ts)) covere
 
 ```
 ├── prisma/schema.prisma      # full-vision data model (35+ models)
-├── prisma/seed.ts            # demo manufacturing company + 30 days data
+├── prisma/seed.ts            # demo manufacturing company + attendance since last month
 ├── scripts/demo.mjs          # zero-setup demo (embedded PostgreSQL)
 ├── src/lib/rules.ts          # Overtime / LateArrival / Payroll engines
 ├── src/lib/attendance.ts     # shift resolution, punch computation, geo-fence
-├── src/lib/ai.ts             # Nupur AI helper: shared GLM client, timeouts, prompt builders
+├── src/lib/ai.ts             # Nypun AI helper: shared GLM client, timeouts, prompt builders
 ├── src/lib/reports.ts        # shared monthly report aggregation (Reports page + AI insights)
 ├── src/app/api/**            # REST route handlers (auth, employees, attendance,
 │                             #   overtime, shifts, leave, payroll, reports, ai/**…)

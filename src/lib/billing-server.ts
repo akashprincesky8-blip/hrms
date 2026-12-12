@@ -40,6 +40,10 @@ export async function getBillingConfig(companyId: string): Promise<BillingConfig
     roundOffLedger: str("roundOffLedger") ?? DEFAULT_BILLING.roundOffLedger,
     tallyEndpoint: str("tallyEndpoint", "TALLY_ENDPOINT") ?? DEFAULT_TALLY_FALLBACKS.tallyEndpoint,
     tallyVersion: str("tallyVersion") ?? DEFAULT_TALLY_FALLBACKS.tallyVersion,
+    tallyCompany: str("tallyCompany", "TALLY_COMPANY"),
+    tallyEducationMode: typeof stored.tallyEducationMode === "boolean"
+      ? stored.tallyEducationMode
+      : process.env.TALLY_EDUCATION_MODE === "true",
     defaultGstRate: num("defaultGstRate") ?? DEFAULT_BILLING.defaultGstRate,
     termsText: str("termsText"),
   };

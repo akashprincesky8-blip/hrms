@@ -1,10 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Save, Plus, Trash2, Building2, Cake, Megaphone, BadgeCheck, Sparkles } from "lucide-react";
+import { Save, Plus, Trash2, Building2, Cake, Megaphone, BadgeCheck, Sparkles, KeyRound, MapPin, Pencil, CalendarDays, LocateFixed } from "lucide-react";
 import { api, patch, post, del } from "@/lib/client";
 import { Card, Spinner, Field, Modal, EmptyState } from "@/components/ui";
-import { fmtDate } from "@/lib/utils";
+import { fmtDate, fmtInstantDate } from "@/lib/utils";
 
 interface OtRules {
   enabled: boolean; minMinutesPerBlock: number; roundingMinutes: number;
@@ -26,12 +26,23 @@ interface PayrollRules {
 interface Dept { id: string; name: string; code: string; _count: { employees: number } }
 interface Designation { id: string; title: string; level: number }
 interface Holiday { id: string; name: string; date: string; isPaid: boolean; region: string | null }
+interface WorkLocation { id: string; name: string; address: string | null; geoLat?: number | null; geoLng?: number | null; geoFenceRadiusM: number; employeeCount: number; hasGeoFence: boolean }
+interface LeaveTypeRow {
+  id: string; name: string; code: string; annualQuota: number; accrualPerMonth: number;
+  isCarryForward: boolean; maxCarryForward: number; isEncashable: boolean; requiresDocument: boolean; isPaid: boolean;
+  requestCount: number; balanceCount: number;
+}
+type LocationForm = { name: string; address: string; geoLat: string; geoLng: string; geoFenceRadiusM: number };
+type LeaveTypeForm = Omit<LeaveTypeRow, "id" | "requestCount" | "balanceCount">;
+const EMPTY_LOCATION: LocationForm = { name: "", address: "", geoLat: "", geoLng: "", geoFenceRadiusM: 200 };
+const EMPTY_LEAVE_TYPE: LeaveTypeForm = { name: "", code: "", annualQuota: 12, accrualPerMonth: 0, isCarryForward: false, maxCarryForward: 0, isEncashable: false, requiresDocument: false, isPaid: true };
 interface Announcement { id: string; title: string; body: string; publishedAt: string }
 interface AppUser { id: string; email: string; role: string; isActive: boolean; mustChangePassword: boolean; employee?: { firstName: string; lastName: string; employeeCode: string } | null }
 
 interface Billing {
   companyGstin?: string; companyStateCode?: string; companyAddress?: string; companyBank?: string;
   invoicePrefix?: string; tallyEndpoint?: string; tallyVersion?: string;
+  tallyCompany?: string; tallyEducationMode?: boolean;
   salesLedger?: string; cgstLedger?: string; sgstLedger?: string; igstLedger?: string;
   roundOffLedger?: string; defaultGstRate?: number; termsText?: string;
 }
@@ -48,15 +59,24 @@ export default function SettingsPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+  const [resetLogin, setResetLogin] = useState<{ email: string; password: string } | null>(null);
 
   // Org data
   const [departments, setDepartments] = useState<Dept[]>([]);
   const [designations, setDesignations] = useState<Designation[]>([]);
   const [holidays, setHolidays] = useState<Holiday[]>([]);
+  const [holidayYear, setHolidayYear] = useState(new Date().getFullYear());
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
   const [isEditor, setIsEditor] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
   const [users, setUsers] = useState<AppUser[]>([]);
+  const [locations, setLocations] = useState<WorkLocation[]>([]);
+  const [leaveTypes, setLeaveTypes] = useState<LeaveTypeRow[]>([]);
+  const [locationModal, setLocationModal] = useState<{ id: string | null } | null>(null);
+  const [locationForm, setLocationForm] = useState<LocationForm>(EMPTY_LOCATION);
+  const [locating, setLocating] = useState(false);
+  const [leaveTypeModal, setLeaveTypeModal] = useState<{ id: string | null } | null>(null);
+  const [leaveTypeForm, setLeaveTypeForm] = useState<LeaveTypeForm>(EMPTY_LEAVE_TYPE);
 
   // New-item modals
   const [orgModal, setOrgModal] = useState<"DEPARTMENT" | "DESIGNATION" | null>(null);
@@ -89,14 +109,19 @@ export default function SettingsPage() {
       setIsEditor(["ADMIN", "HR"].includes(data.viewer.role));
       setIsAdmin(data.viewer.role === "ADMIN");
 
-      const [org, hol, ann] = await Promise.all([
+      const [org, hol, ann, loc, lt] = await Promise.all([
         api<{ departments: Dept[]; designations: Designation[] }>("/api/departments"),
-        api<{ holidays: Holiday[] }>("/api/holidays"),
+        api<{ holidays: Holiday[]; year: number }>("/api/holidays"),
         api<{ announcements: Announcement[] }>("/api/announcements"),
+        api<{ locations: WorkLocation[] }>("/api/locations"),
+        api<{ leaveTypes: LeaveTypeRow[] }>("/api/leave/types"),
       ]);
+      setLocations(loc.locations);
+      setLeaveTypes(lt.leaveTypes);
       setDepartments(org.departments);
       setDesignations(org.designations);
       setHolidays(hol.holidays);
+      setHolidayYear(hol.year);
       setAnnouncements(ann.announcements);
       if (data.viewer.role === "ADMIN") {
         const userData = await api<{ users: AppUser[] }>("/api/users");
@@ -142,14 +167,25 @@ export default function SettingsPage() {
     }
   }
 
+  async function loadHolidays(year: number) {
+    try {
+      const hol = await api<{ holidays: Holiday[]; year: number }>(`/api/holidays?year=${year}`);
+      setHolidays(hol.holidays);
+      setHolidayYear(hol.year);
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : "Failed to load holidays");
+    }
+  }
+
   async function createHoliday() {
     setModalMsg(null);
     try {
       await post("/api/holidays", holidayForm);
       setHolidayOpen(false);
       setHolidayForm({ name: "", date: "", isPaid: true });
-      const hol = await api<{ holidays: Holiday[] }>("/api/holidays");
-      setHolidays(hol.holidays);
+      // Show the year the new holiday falls in (next year's holidays are
+      // usually added in December).
+      await loadHolidays(Number(holidayForm.date.slice(0, 4)));
     } catch (e) {
       setModalMsg(e instanceof Error ? e.message : "Failed");
     }
@@ -179,6 +215,93 @@ export default function SettingsPage() {
     }
   }
 
+  function openLocation(l?: WorkLocation) {
+    setModalMsg(null);
+    setLocationForm(l
+      ? { name: l.name, address: l.address ?? "", geoLat: l.geoLat != null ? String(l.geoLat) : "", geoLng: l.geoLng != null ? String(l.geoLng) : "", geoFenceRadiusM: l.geoFenceRadiusM }
+      : EMPTY_LOCATION);
+    setLocationModal({ id: l?.id ?? null });
+  }
+
+  function useDeviceLocation() {
+    if (!navigator.geolocation) { setModalMsg("This browser cannot share its location"); return; }
+    setLocating(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setLocationForm((f) => ({ ...f, geoLat: pos.coords.latitude.toFixed(6), geoLng: pos.coords.longitude.toFixed(6) }));
+        setLocating(false);
+      },
+      () => { setModalMsg("Location permission denied — type the coordinates instead"); setLocating(false); },
+      { enableHighAccuracy: true, timeout: 15000 },
+    );
+  }
+
+  async function saveLocation() {
+    if (!locationModal) return;
+    setModalMsg(null);
+    const lat = locationForm.geoLat.trim(), lng = locationForm.geoLng.trim();
+    if ((lat === "") !== (lng === "")) { setModalMsg("Enter both latitude and longitude, or leave both empty"); return; }
+    if (lat && (!Number.isFinite(Number(lat)) || !Number.isFinite(Number(lng)))) { setModalMsg("Latitude and longitude must be numbers"); return; }
+    const body = {
+      name: locationForm.name,
+      address: locationForm.address || null,
+      geoLat: lat ? Number(lat) : null,
+      geoLng: lng ? Number(lng) : null,
+      geoFenceRadiusM: Math.round(locationForm.geoFenceRadiusM),
+    };
+    try {
+      if (locationModal.id) await patch(`/api/locations?id=${locationModal.id}`, body);
+      else await post("/api/locations", body);
+      setLocationModal(null);
+      const loc = await api<{ locations: WorkLocation[] }>("/api/locations");
+      setLocations(loc.locations);
+    } catch (e) {
+      setModalMsg(e instanceof Error ? e.message : "Failed");
+    }
+  }
+
+  async function removeLocation(l: WorkLocation) {
+    if (!window.confirm(`Delete location "${l.name}"?`)) return;
+    try {
+      await del(`/api/locations?id=${l.id}`);
+      setLocations((all) => all.filter((x) => x.id !== l.id));
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : "Failed to delete");
+    }
+  }
+
+  function openLeaveType(t?: LeaveTypeRow) {
+    setModalMsg(null);
+    setLeaveTypeForm(t
+      ? { name: t.name, code: t.code, annualQuota: t.annualQuota, accrualPerMonth: t.accrualPerMonth, isCarryForward: t.isCarryForward, maxCarryForward: t.maxCarryForward, isEncashable: t.isEncashable, requiresDocument: t.requiresDocument, isPaid: t.isPaid }
+      : EMPTY_LEAVE_TYPE);
+    setLeaveTypeModal({ id: t?.id ?? null });
+  }
+
+  async function saveLeaveType() {
+    if (!leaveTypeModal) return;
+    setModalMsg(null);
+    try {
+      if (leaveTypeModal.id) await patch(`/api/leave/types?id=${leaveTypeModal.id}`, leaveTypeForm);
+      else await post("/api/leave/types", leaveTypeForm);
+      setLeaveTypeModal(null);
+      const lt = await api<{ leaveTypes: LeaveTypeRow[] }>("/api/leave/types");
+      setLeaveTypes(lt.leaveTypes);
+    } catch (e) {
+      setModalMsg(e instanceof Error ? e.message : "Failed");
+    }
+  }
+
+  async function removeLeaveType(t: LeaveTypeRow) {
+    if (!window.confirm(`Delete leave type "${t.name}"?`)) return;
+    try {
+      await del(`/api/leave/types?id=${t.id}`);
+      setLeaveTypes((all) => all.filter((x) => x.id !== t.id));
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : "Failed to delete");
+    }
+  }
+
   async function generateDraft() {
     setAiBusy(true);
     setModalMsg(null);
@@ -200,7 +323,7 @@ export default function SettingsPage() {
     try {
       const result = await patch<{ user: AppUser; temporaryPassword?: string }>("/api/users", { userId, ...change });
       setUsers((current) => current.map((user) => user.id === userId ? { ...user, ...result.user } : user));
-      if (result.temporaryPassword) window.alert(`Temporary password (shown once): ${result.temporaryPassword}\nThe user must change it at next sign-in.`);
+      if (result.temporaryPassword) setResetLogin({ email: result.user.email, password: result.temporaryPassword });
     } catch (error) {
       setMsg(error instanceof Error ? error.message : "Could not update user");
     }
@@ -219,7 +342,11 @@ export default function SettingsPage() {
           <h1 className="text-xl font-bold text-slate-800">Settings</h1>
           <p className="text-sm text-slate-500">Company profile, org structure and the rule engines behind attendance, OT and payroll</p>
         </div>
-        <button className="btn-primary" onClick={save} disabled={saving}><Save size={15} /> {saving ? "Saving..." : "Save settings"}</button>
+        {isAdmin ? (
+          <button className="btn-primary" onClick={save} disabled={saving}><Save size={15} /> {saving ? "Saving..." : "Save settings"}</button>
+        ) : (
+          <p className="rounded-lg bg-slate-100 px-3 py-2 text-xs text-slate-600">Company policy is read-only for your role — only an admin can change it.</p>
+        )}
       </div>
 
       {msg && <p className="rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{msg}</p>}
@@ -241,6 +368,183 @@ export default function SettingsPage() {
         </div>
       </Card>
 
+      {isEditor && (
+        <div className="pt-2">
+          <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">Organization setup</h2>
+          <p className="text-xs text-slate-400">Departments, locations, leave types and holidays — each item is saved as soon as you add it</p>
+        </div>
+      )}
+      {/* ---- Organization: departments & designations ---- */}
+      {isEditor && (
+        <Card
+          title="Departments & designations"
+          subtitle="Used across employees, filters and reporting"
+          action={
+            <div className="flex gap-2">
+              <button className="btn-secondary !px-3 !py-1.5" onClick={() => { setOrgForm({ name: "", code: "", level: 1 }); setOrgModal("DESIGNATION"); }}><BadgeCheck size={14} /> Add designation</button>
+              <button className="btn-primary !px-3 !py-1.5" onClick={() => { setOrgForm({ name: "", code: "", level: 1 }); setOrgModal("DEPARTMENT"); }}><Plus size={14} /> Add department</button>
+            </div>
+          }
+        >
+          <div className="grid gap-4 md:grid-cols-2">
+            <div>
+              <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">Departments</p>
+              {departments.length === 0 ? (
+                <EmptyState title="No departments yet" />
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {departments.map((d) => (
+                    <span key={d.id} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1 text-xs">
+                      <Building2 size={12} className="text-brand-500" />
+                      <b>{d.name}</b>
+                      <span className="text-slate-400">{d._count.employees} · {d.code}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div>
+              <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">Designations</p>
+              {designations.length === 0 ? (
+                <EmptyState title="No designations yet" />
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {designations.map((d) => (
+                    <span key={d.id} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1 text-xs">
+                      <b>{d.title}</b>
+                      <span className="text-slate-400">L{d.level}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </Card>
+      )}
+
+      {/* ---- Locations ---- */}
+      {isEditor && (
+        <Card
+          title="Locations & geo-fence"
+          subtitle="Plants / offices employees are assigned to. With geo-fence enforcement on, mobile check-in must be inside the radius"
+          action={
+            <button className="btn-primary !px-3 !py-1.5" onClick={() => openLocation()}>
+              <MapPin size={14} /> Add location
+            </button>
+          }
+        >
+          {!enforceGeoFence && locations.some((l) => l.hasGeoFence) && (
+            <p className="mb-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-700">Geo-fence enforcement is off (Company card) — punches are recorded but not rejected outside the radius.</p>
+          )}
+          {locations.length === 0 ? (
+            <EmptyState title="No locations yet" hint="Add your plant or office, then assign employees to it" />
+          ) : (
+            <div className="grid gap-2 sm:grid-cols-2">
+              {locations.map((l) => (
+                <div key={l.id} className="flex items-start justify-between gap-2 rounded-lg border border-slate-100 bg-slate-50 px-3 py-2">
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-slate-700">{l.name}</p>
+                    {l.address && <p className="truncate text-[11px] text-slate-500">{l.address}</p>}
+                    <p className="text-[11px] text-slate-400">
+                      {l.hasGeoFence ? `${l.geoLat?.toFixed(4)}, ${l.geoLng?.toFixed(4)} · ${l.geoFenceRadiusM} m radius` : "No coordinates — geo-fence not applied"} · {l.employeeCount} employee{l.employeeCount === 1 ? "" : "s"}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 gap-1">
+                    <button onClick={() => openLocation(l)} className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700" aria-label={`Edit ${l.name}`}><Pencil size={14} /></button>
+                    <button onClick={() => removeLocation(l)} className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600" aria-label={`Delete ${l.name}`}><Trash2 size={14} /></button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+      )}
+
+      {/* ---- Leave types ---- */}
+      {isEditor && (
+        <Card
+          title="Leave types"
+          subtitle="Quota and carry-forward rules used to open each employee's yearly balance"
+          action={
+            <button className="btn-primary !px-3 !py-1.5" onClick={() => openLeaveType()}>
+              <CalendarDays size={14} /> Add leave type
+            </button>
+          }
+        >
+          {leaveTypes.length === 0 ? (
+            <EmptyState title="No leave types" hint="Add CL / SL / EL so employees can apply for leave" />
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="text-left text-xs text-slate-500">
+                    <th className="py-1.5 pr-3">Type</th><th className="pr-3">Quota / yr</th><th className="pr-3">Accrual / mo</th>
+                    <th className="pr-3">Carry forward</th><th className="pr-3">Rules</th><th className="pr-3">In use</th><th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {leaveTypes.map((t) => (
+                    <tr key={t.id} className="border-t border-slate-100">
+                      <td className="py-2 pr-3"><span className="font-medium text-slate-700">{t.name}</span> <span className="text-xs text-slate-400">{t.code}</span></td>
+                      <td className="pr-3">{t.annualQuota}</td>
+                      <td className="pr-3">{t.accrualPerMonth || "—"}</td>
+                      <td className="pr-3">{t.isCarryForward ? `up to ${t.maxCarryForward}` : "No"}</td>
+                      <td className="pr-3 text-xs text-slate-500">{[t.isPaid ? "Paid" : "Unpaid", t.isEncashable && "Encashable", t.requiresDocument && "Document needed"].filter(Boolean).join(" · ")}</td>
+                      <td className="pr-3 text-xs text-slate-500">{t.requestCount} requests · {t.balanceCount} balances</td>
+                      <td className="whitespace-nowrap text-right">
+                        <button onClick={() => openLeaveType(t)} className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700" aria-label={`Edit ${t.name}`}><Pencil size={14} /></button>
+                        <button onClick={() => removeLeaveType(t)} className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600" aria-label={`Delete ${t.name}`}><Trash2 size={14} /></button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <p className="mt-2 text-[11px] text-slate-400">Changes apply to balances opened after the change; existing balances keep their values.</p>
+        </Card>
+      )}
+
+      {/* ---- Holidays ---- */}
+      {isEditor && (
+        <Card
+          title="Holiday calendar"
+          subtitle="Holidays feed the OT engine's holiday multiplier and the dashboard"
+          action={
+            <div className="flex items-center gap-2">
+              <select className="input !w-24 !py-1.5" aria-label="Holiday year" value={holidayYear} onChange={(e) => loadHolidays(Number(e.target.value))}>
+                {[holidayYear - 1, holidayYear, holidayYear + 1].map((y) => <option key={y} value={y}>{y}</option>)}
+              </select>
+              <button className="btn-primary !px-3 !py-1.5" onClick={() => { setHolidayForm({ name: "", date: "", isPaid: true }); setHolidayOpen(true); }}>
+                <Cake size={14} /> Add holiday
+              </button>
+            </div>
+          }
+        >
+          {holidays.length === 0 ? (
+            <EmptyState title={`No holidays configured for ${holidayYear}`} hint="Add company holidays so OT is paid at the holiday rate" />
+          ) : (
+            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              {holidays.map((h) => (
+                <div key={h.id} className="flex items-center justify-between rounded-lg border border-slate-100 bg-slate-50 px-3 py-2">
+                  <div>
+                    <p className="text-sm font-medium text-slate-700">{h.name}</p>
+                    <p className="text-[11px] text-slate-400">{fmtDate(h.date)} · {h.isPaid ? "paid" : "unpaid"}{h.region ? ` · ${h.region}` : ""}</p>
+                  </div>
+                  <button onClick={() => remove("holiday", h.id)} className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600" aria-label={`Remove ${h.name}`}>
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+      )}
+
+      <div className="pt-2">
+        <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">Rules & policies</h2>
+        <p className="text-xs text-slate-400">Overtime, late-arrival, payroll and billing rules — saved with the Save settings button</p>
+      </div>
       <Card title="Overtime engine" subtitle="Applies to every punch beyond the shift — the manufacturing-grade OT engine">
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <label className="flex items-center gap-2 text-sm text-slate-600">
@@ -297,8 +601,8 @@ export default function SettingsPage() {
         <p className="mt-3 text-xs text-slate-500">Professional-tax and TDS slabs are retained in the validated payroll policy API; use the India defaults unless your tax administrator supplies updated slabs.</p>
       </Card>
 
-      {/* ---- Billing & Tally ERP ---- */}
-      {isEditor && (
+      {/* ---- Billing & Tally ERP ---- (saved with company settings: admin only) */}
+      {isAdmin && (
         <Card
           title="Billing & Tally ERP"
           subtitle="Company identity for GST invoices, plus the Tally XML server and ledger names used by the sync"
@@ -329,7 +633,16 @@ export default function SettingsPage() {
                 <option value="erp9">Tally.ERP 9</option>
               </select>
             </Field>
-            <Field label="Sales ledger" hint="must exist in the Tally company">
+            <Field label="Tally company" hint="exact name; leave blank when only one company is open">
+              <input className="input" value={billing.tallyCompany ?? ""} onChange={(e) => setBilling({ ...billing, tallyCompany: e.target.value })} placeholder="e.g. Nypun Industries Demo Pvt Ltd" />
+            </Field>
+            <Field label="Tally Educational mode" hint="for unlicensed Tally; the real invoice date goes into the narration">
+              <label className="flex min-h-[38px] items-center gap-2 rounded-lg border border-slate-300 px-3 py-1.5 text-sm text-slate-700">
+                <input type="checkbox" checked={billing.tallyEducationMode === true} onChange={(e) => setBilling({ ...billing, tallyEducationMode: e.target.checked })} />
+                Post vouchers on 1 / 2 / 31
+              </label>
+            </Field>
+            <Field label="Sales ledger" hint="created in Tally by “Push masters” if missing">
               <input className="input" value={billing.salesLedger ?? ""} onChange={(e) => setBilling({ ...billing, salesLedger: e.target.value })} placeholder="Sales" />
             </Field>
             <Field label="Round-off ledger">
@@ -380,85 +693,6 @@ export default function SettingsPage() {
         </Card>
       )}
 
-      {/* ---- Organization: departments & designations ---- */}
-      {isEditor && (
-        <Card
-          title="Departments & designations"
-          subtitle="Used across employees, filters and reporting"
-          action={
-            <div className="flex gap-2">
-              <button className="btn-secondary !px-3 !py-1.5" onClick={() => { setOrgForm({ name: "", code: "", level: 1 }); setOrgModal("DESIGNATION"); }}><BadgeCheck size={14} /> Add designation</button>
-              <button className="btn-primary !px-3 !py-1.5" onClick={() => { setOrgForm({ name: "", code: "", level: 1 }); setOrgModal("DEPARTMENT"); }}><Plus size={14} /> Add department</button>
-            </div>
-          }
-        >
-          <div className="grid gap-4 md:grid-cols-2">
-            <div>
-              <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">Departments</p>
-              {departments.length === 0 ? (
-                <EmptyState title="No departments yet" />
-              ) : (
-                <div className="flex flex-wrap gap-1.5">
-                  {departments.map((d) => (
-                    <span key={d.id} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1 text-xs">
-                      <Building2 size={12} className="text-brand-500" />
-                      <b>{d.name}</b>
-                      <span className="text-slate-400">{d._count.employees} · {d.code}</span>
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-            <div>
-              <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">Designations</p>
-              {designations.length === 0 ? (
-                <EmptyState title="No designations yet" />
-              ) : (
-                <div className="flex flex-wrap gap-1.5">
-                  {designations.map((d) => (
-                    <span key={d.id} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1 text-xs">
-                      <b>{d.title}</b>
-                      <span className="text-slate-400">L{d.level}</span>
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        </Card>
-      )}
-
-      {/* ---- Holidays ---- */}
-      {isEditor && (
-        <Card
-          title="Holiday calendar"
-          subtitle="Holidays feed the OT engine's holiday multiplier and the dashboard"
-          action={
-            <button className="btn-primary !px-3 !py-1.5" onClick={() => { setHolidayForm({ name: "", date: "", isPaid: true }); setHolidayOpen(true); }}>
-              <Cake size={14} /> Add holiday
-            </button>
-          }
-        >
-          {holidays.length === 0 ? (
-            <EmptyState title="No holidays configured" hint="Add company holidays so OT is paid at the holiday rate" />
-          ) : (
-            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-              {holidays.map((h) => (
-                <div key={h.id} className="flex items-center justify-between rounded-lg border border-slate-100 bg-slate-50 px-3 py-2">
-                  <div>
-                    <p className="text-sm font-medium text-slate-700">{h.name}</p>
-                    <p className="text-[11px] text-slate-400">{fmtDate(h.date)} · {h.isPaid ? "paid" : "unpaid"}{h.region ? ` · ${h.region}` : ""}</p>
-                  </div>
-                  <button onClick={() => remove("holiday", h.id)} className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600" aria-label={`Remove ${h.name}`}>
-                    <Trash2 size={14} />
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-        </Card>
-      )}
-
       {/* ---- Announcements ---- */}
       {isEditor && (
         <Card
@@ -479,7 +713,7 @@ export default function SettingsPage() {
                   <div>
                     <p className="text-sm font-medium text-slate-700">{a.title}</p>
                     <p className="text-xs text-slate-500">{a.body}</p>
-                    <p className="mt-0.5 text-[10px] text-slate-400">{fmtDate(a.publishedAt)}</p>
+                    <p className="mt-0.5 text-[10px] text-slate-400">{fmtInstantDate(a.publishedAt)}</p>
                   </div>
                   <button onClick={() => remove("announcement", a.id)} className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600" aria-label={`Remove ${a.title}`}>
                     <Trash2 size={14} />
@@ -514,6 +748,60 @@ export default function SettingsPage() {
         </div>
       </Modal>
 
+      {/* Location modal */}
+      <Modal open={!!locationModal} onClose={() => setLocationModal(null)} title={locationModal?.id ? "Edit location" : "Add location"}>
+        <div className="space-y-3">
+          <Field label="Location name"><input className="input" value={locationForm.name} onChange={(e) => setLocationForm({ ...locationForm, name: e.target.value })} placeholder="Pune Plant" /></Field>
+          <Field label="Address"><input className="input" value={locationForm.address} onChange={(e) => setLocationForm({ ...locationForm, address: e.target.value })} placeholder="MIDC Bhosari, Pune" /></Field>
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Latitude"><input className="input" inputMode="decimal" value={locationForm.geoLat} onChange={(e) => setLocationForm({ ...locationForm, geoLat: e.target.value })} placeholder="18.6298" /></Field>
+            <Field label="Longitude"><input className="input" inputMode="decimal" value={locationForm.geoLng} onChange={(e) => setLocationForm({ ...locationForm, geoLng: e.target.value })} placeholder="73.7997" /></Field>
+          </div>
+          <button type="button" className="btn-secondary !py-1.5 text-xs" onClick={useDeviceLocation} disabled={locating}>
+            <LocateFixed size={14} /> {locating ? "Locating..." : "Use this device's location"}
+          </button>
+          <Field label="Geo-fence radius (metres)" hint="25 – 5000 m. Check-ins further than this from the coordinates are rejected when enforcement is on">
+            <input type="number" min={25} max={5000} className="input" value={locationForm.geoFenceRadiusM} onChange={(e) => setLocationForm({ ...locationForm, geoFenceRadiusM: Number(e.target.value) })} />
+          </Field>
+          {modalMsg && <p className="text-xs text-red-600">{modalMsg}</p>}
+          <div className="flex justify-end gap-2">
+            <button className="btn-secondary" onClick={() => setLocationModal(null)}>Cancel</button>
+            <button className="btn-primary" onClick={saveLocation} disabled={locationForm.name.trim().length < 2}>{locationModal?.id ? "Save" : "Add"}</button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Leave type modal */}
+      <Modal open={!!leaveTypeModal} onClose={() => setLeaveTypeModal(null)} title={leaveTypeModal?.id ? "Edit leave type" : "Add leave type"}>
+        <div className="space-y-3">
+          <div className="grid grid-cols-3 gap-3">
+            <div className="col-span-2"><Field label="Name"><input className="input" value={leaveTypeForm.name} onChange={(e) => setLeaveTypeForm({ ...leaveTypeForm, name: e.target.value })} placeholder="Casual Leave" /></Field></div>
+            <Field label="Code"><input className="input uppercase" value={leaveTypeForm.code} onChange={(e) => setLeaveTypeForm({ ...leaveTypeForm, code: e.target.value })} placeholder="CL" /></Field>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Annual quota (days)"><input type="number" min={0} step={0.5} className="input" value={leaveTypeForm.annualQuota} onChange={(e) => setLeaveTypeForm({ ...leaveTypeForm, annualQuota: Number(e.target.value) })} /></Field>
+            <Field label="Accrual per month" hint="Used to prorate the quota for employees who join mid-year. 0 = full quota"><input type="number" min={0} step={0.25} className="input" value={leaveTypeForm.accrualPerMonth} onChange={(e) => setLeaveTypeForm({ ...leaveTypeForm, accrualPerMonth: Number(e.target.value) })} /></Field>
+          </div>
+          <label className="flex items-center gap-2 text-sm text-slate-600">
+            <input type="checkbox" checked={leaveTypeForm.isCarryForward} onChange={(e) => setLeaveTypeForm({ ...leaveTypeForm, isCarryForward: e.target.checked })} /> Unused days carry forward to next year
+          </label>
+          {leaveTypeForm.isCarryForward && (
+            <Field label="Maximum days carried forward" hint="0 = no limit"><input type="number" min={0} className="input" value={leaveTypeForm.maxCarryForward} onChange={(e) => setLeaveTypeForm({ ...leaveTypeForm, maxCarryForward: Number(e.target.value) })} /></Field>
+          )}
+          <div className="grid gap-1.5 sm:grid-cols-3">
+            <label className="flex items-center gap-2 text-sm text-slate-600"><input type="checkbox" checked={leaveTypeForm.isPaid} onChange={(e) => setLeaveTypeForm({ ...leaveTypeForm, isPaid: e.target.checked })} /> Paid leave</label>
+            <label className="flex items-center gap-2 text-sm text-slate-600"><input type="checkbox" checked={leaveTypeForm.isEncashable} onChange={(e) => setLeaveTypeForm({ ...leaveTypeForm, isEncashable: e.target.checked })} /> Encashable</label>
+            <label className="flex items-center gap-2 text-sm text-slate-600"><input type="checkbox" checked={leaveTypeForm.requiresDocument} onChange={(e) => setLeaveTypeForm({ ...leaveTypeForm, requiresDocument: e.target.checked })} /> Needs document</label>
+          </div>
+          <p className="text-[11px] text-slate-400">Unpaid leave is deducted as loss-of-pay in payroll.</p>
+          {modalMsg && <p className="text-xs text-red-600">{modalMsg}</p>}
+          <div className="flex justify-end gap-2">
+            <button className="btn-secondary" onClick={() => setLeaveTypeModal(null)}>Cancel</button>
+            <button className="btn-primary" onClick={saveLeaveType} disabled={leaveTypeForm.name.trim().length < 2 || !leaveTypeForm.code.trim()}>{leaveTypeModal?.id ? "Save" : "Add"}</button>
+          </div>
+        </div>
+      </Modal>
+
       {/* Holiday modal */}
       <Modal open={holidayOpen} onClose={() => setHolidayOpen(false)} title="Add holiday">
         <div className="space-y-3">
@@ -536,7 +824,7 @@ export default function SettingsPage() {
           {/* AI draft helper — fills the fields below; publishing stays manual */}
           <div className="rounded-xl border border-brand-100 bg-brand-50/60 p-3">
             <p className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-brand-700">
-              <Sparkles size={13} /> Draft with Nupur AI
+              <Sparkles size={13} /> Draft with Nypun AI
             </p>
             <textarea
               className="input !bg-white text-xs"
@@ -568,6 +856,19 @@ export default function SettingsPage() {
             <button className="btn-primary" onClick={createAnnouncement} disabled={announceForm.title.length < 2 || announceForm.body.length < 2}>Publish</button>
           </div>
         </div>
+      </Modal>
+
+      <Modal open={!!resetLogin} onClose={() => setResetLogin(null)} title="Password reset">
+        {resetLogin && (
+          <div className="space-y-3 text-sm">
+            <p className="text-slate-600">Give this one-time password to the user. It is shown <b>only once</b>; existing sessions were signed out and a new password is required at next sign-in.</p>
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+              <p className="text-xs text-slate-500">{resetLogin.email}</p>
+              <p className="mt-1 flex items-center gap-2 font-mono text-base font-semibold text-slate-900"><KeyRound size={15} className="text-brand-600" /> {resetLogin.password}</p>
+            </div>
+            <div className="flex justify-end"><button className="btn-primary" onClick={() => setResetLogin(null)}>Done</button></div>
+          </div>
+        )}
       </Modal>
     </div>
   );

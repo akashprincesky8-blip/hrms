@@ -36,7 +36,7 @@ export default function ShiftsPage() {
 
   const [createOpen, setCreateOpen] = useState(false);
   const [assignOpen, setAssignOpen] = useState(false);
-  const [form, setForm] = useState({ name: "", code: "", startTime: "09:00", endTime: "18:00", isNightShift: false, workingDays: 6 });
+  const [form, setForm] = useState({ name: "", code: "", startTime: "09:00", endTime: "18:00", graceMinutes: 10, breakMinutes: 60, isNightShift: false, workingDays: 6 });
   const [assignForm, setAssignForm] = useState({ employeeId: "", shiftTypeId: "", startDate: fmtDateISO(new Date()) });
   const [employees, setEmployees] = useState<{ id: string; firstName: string; lastName: string; employeeCode: string }[]>([]);
   const [msg, setMsg] = useState<string | null>(null);
@@ -169,6 +169,14 @@ export default function ShiftsPage() {
             <Field label="Code"><input className="input" value={form.code} onChange={(e) => setForm({ ...form, code: e.target.value })} placeholder="C" /></Field>
             <Field label="Start time"><input type="time" className="input" value={form.startTime} onChange={(e) => setForm({ ...form, startTime: e.target.value })} /></Field>
             <Field label="End time" hint="If end ≤ start, it is an overnight shift"><input type="time" className="input" value={form.endTime} onChange={(e) => setForm({ ...form, endTime: e.target.value })} /></Field>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Grace minutes" hint="Check-ins within this many minutes of the start are not late">
+              <input type="number" min={0} max={120} className="input" value={form.graceMinutes} onChange={(e) => setForm({ ...form, graceMinutes: Number(e.target.value) })} />
+            </Field>
+            <Field label="Break minutes" hint="Subtracted from the shift length; OT starts after the remaining hours">
+              <input type="number" min={0} max={240} className="input" value={form.breakMinutes} onChange={(e) => setForm({ ...form, breakMinutes: Number(e.target.value) })} />
+            </Field>
           </div>
           <label className="flex items-center gap-2 text-sm text-slate-600">
             <input type="checkbox" checked={form.isNightShift} onChange={(e) => setForm({ ...form, isNightShift: e.target.checked })} />

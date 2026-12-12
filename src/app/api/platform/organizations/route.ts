@@ -1,3 +1,4 @@
+import { DEFAULT_LEAVE_TYPES } from "@/lib/leave";
 import { randomBytes } from "node:crypto";
 import bcrypt from "bcryptjs";
 import { z } from "zod";
@@ -40,6 +41,7 @@ export const POST = handle(async (req: Request) => {
       billingCycle: input.billingCycle, trialEndsAt: input.trialDays ? date : null,
       settings: { create: { otRuleJson: DEFAULT_OT_RULES as unknown as Prisma.InputJsonObject, lateRuleJson: DEFAULT_LATE_RULES as unknown as Prisma.InputJsonObject, payrollJson: DEFAULT_PAYROLL_RULES as unknown as Prisma.InputJsonObject } },
     } });
+    await tx.leaveType.createMany({ data: DEFAULT_LEAVE_TYPES.map((t) => ({ companyId: company.id, ...t })) });
     const user = await tx.user.create({ data: { companyId: company.id, email: input.adminEmail.toLowerCase(), passwordHash: hash, role: "ADMIN", mustChangePassword: true } });
     await tx.platformAuditLog.create({ data: { adminId: actor.id, companyId: company.id, action: "ORGANIZATION_CREATED", details: { code: company.code, adminEmail: user.email } } });
     return { id: company.id, name: company.name, adminEmail: user.email };

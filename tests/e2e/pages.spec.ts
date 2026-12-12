@@ -32,10 +32,60 @@ test.describe("App pages (admin)", () => {
     }
   });
 
+  test("typing in a modal form keeps focus on the input", async ({ page }) => {
+    // Regression: Modal re-ran its focus effect whenever the inline onClose
+    // changed, so every keystroke moved focus to the dialog panel.
+    await page.goto("/employees");
+    await page.getByRole("button", { name: /Add employee/ }).click();
+    const firstName = page.getByRole("dialog").locator('label:has(span:text-is("First name")) input');
+    await firstName.click();
+    await page.keyboard.type("Priyanka", { delay: 20 });
+    await expect(firstName).toHaveValue("Priyanka");
+    await expect(firstName).toBeFocused();
+  });
+
+  test("settings manages locations and leave types end to end", async ({ page }) => {
+    const suffix = Date.now().toString().slice(-5);
+    const field = (label: string) => page.getByRole("dialog").locator(`label:has(span:text-is("${label}")) input`);
+    page.on("dialog", (d) => d.accept());
+    await page.goto("/settings");
+
+    const locationName = `E2E Plant ${suffix}`;
+    await page.getByRole("button", { name: "Add location" }).click();
+    await field("Location name").fill(locationName);
+    await field("Latitude").fill("18.5");
+    await page.getByRole("dialog").getByRole("button", { name: "Add" }).click();
+    await expect(page.getByRole("dialog").getByText(/latitude and longitude/i)).toBeVisible();
+    await field("Longitude").fill("73.8");
+    await field("Geo-fence radius (metres)").fill("350");
+    await page.getByRole("dialog").getByRole("button", { name: "Add" }).click();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(page.getByText(locationName)).toBeVisible();
+    await expect(page.getByText(/350 m radius/).first()).toBeVisible();
+    await page.getByRole("button", { name: `Delete ${locationName}` }).click();
+    await expect(page.getByText(locationName)).toHaveCount(0);
+
+    const code = `T${suffix}`;
+    await page.getByRole("button", { name: "Add leave type" }).click();
+    await field("Name").fill("Training Leave");
+    await field("Code").fill(code.toLowerCase());
+    await field("Annual quota (days)").fill("4");
+    await page.getByRole("dialog").getByRole("button", { name: "Add" }).click();
+    const row = page.getByRole("row", { name: new RegExp(code) });
+    await expect(row).toContainText("4");
+    await row.getByRole("button", { name: "Edit Training Leave" }).click();
+    await expect(field("Annual quota (days)")).toHaveValue("4");
+    await field("Annual quota (days)").fill("6");
+    await page.getByRole("dialog").getByRole("button", { name: "Save" }).click();
+    await expect(row).toContainText("6");
+    await row.getByRole("button", { name: "Delete Training Leave" }).click();
+    await expect(page.getByRole("row", { name: new RegExp(code) })).toHaveCount(0);
+  });
+
   test("PWA assets are served", async ({ request }) => {
     const manifest = await request.get("/manifest.json");
     expect(manifest.ok()).toBeTruthy();
-    expect((await manifest.json()).name).toContain("NupurHRMS");
+    expect((await manifest.json()).name).toContain("Nypun HRMS");
     const sw = await request.get("/sw.js");
     expect(sw.ok()).toBeTruthy();
   });

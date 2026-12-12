@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { handle, requireAuth, jsonError } from "@/lib/api";
+import { handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { isValidGstin } from "@/lib/billing";
 import { writeAudit } from "@/lib/audit";
 
@@ -43,7 +43,7 @@ const clientSchema = z.object({
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR"]);
   const parsed = clientSchema.safeParse(await req.json().catch(() => null));
-  if (!parsed.success) return jsonError(parsed.error.issues[0]?.message || "Invalid client data");
+  if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid client data"));
   const data = parsed.data;
   if (!isValidGstin(data.gstin)) return jsonError("GSTIN must be 15 characters (2-digit state code + PAN-based number)");
 

@@ -41,7 +41,7 @@ export const GET = handle<Ctx>(async (_req, ctx) => {
     const chunks: Buffer[] = [];
     doc.on("data", (chunk: Buffer) => chunks.push(chunk));
     doc.on("end", () => resolve(Buffer.concat(chunks)));
-    drawInvoice(doc, invoice, billing, company?.name || "NupurHRMS", isIntra);
+    drawInvoice(doc, invoice, billing, company?.name || "Nypun HRMS", isIntra);
     doc.end();
   });
 

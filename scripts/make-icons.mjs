@@ -1,5 +1,5 @@
 /**
- * NupurHRMS icon generator — pure Node, zero dependencies.
+ * Nypun HRMS icon generator — pure Node, zero dependencies.
  *
  * Draws the brand icon (indigo gradient rounded square, pixel-built "N",
  * amber accent dot) and encodes PNG files from scratch using zlib.

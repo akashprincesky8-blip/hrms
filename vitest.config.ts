@@ -15,9 +15,11 @@ export default defineConfig({
       // handlers and pages are covered by the Playwright E2E suite instead.
       include: ["src/lib/**/*.ts"],
       exclude: ["src/lib/db.ts", "src/lib/ratelimit-server.ts", "src/lib/billing-server.ts", "src/lib/tally-client.ts"],
-      // Floors slightly below the measured baseline (62% stmts / 86% branch /
-      // 81% funcs) so regressions fail CI without being brittle day-to-day.
-      thresholds: { statements: 55, branches: 80, functions: 70, lines: 55 },
+      // Floors slightly below the measured baseline so regressions fail CI
+      // without being brittle. Vitest 4's AST-aware v8 remapping counts
+      // branches differently from Vitest 2 (same code measured 86% branch
+      // before, 69% now; statements went 62% -> 71%), hence the new numbers.
+      thresholds: { statements: 65, branches: 64, functions: 65, lines: 68 },
     },
   },
 });

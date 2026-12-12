@@ -17,6 +17,10 @@ export interface BillingConfig {
   roundOffLedger?: string;
   tallyEndpoint?: string;
   tallyVersion?: string;
+  /** Company name to target when several companies are open in Tally. */
+  tallyCompany?: string;
+  /** TallyPrime Educational mode: vouchers only on the 1st, 2nd and 31st. */
+  tallyEducationMode?: boolean;
   defaultGstRate?: number;
   termsText?: string;
 }

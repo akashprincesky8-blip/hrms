@@ -31,6 +31,8 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   if (!isApprover && (!isOwner || status !== "CANCELLED")) {
     return jsonError("You can only cancel your own pending request", 403);
   }
+  // Conflict of interest: managers and HR cannot decide their own leave.
+  if (isOwner && status !== "CANCELLED" && session.role !== "ADMIN") return jsonError("Your own request has to be reviewed by someone else", 403);
   if (!reversing && isApprover && status === "CANCELLED" && !isOwner) return jsonError("Approvers should reject, not cancel, a request");
 
   const settings = await getCompanySettings(session.companyId);

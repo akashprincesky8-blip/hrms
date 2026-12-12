@@ -1,10 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { UserPlus, Pencil, Search, Eye, UserMinus, Download } from "lucide-react";
+import { UserPlus, Pencil, Search, Eye, UserMinus, Download, KeyRound, Copy } from "lucide-react";
 import { api, post, patch, del, downloadCsv } from "@/lib/client";
 import { Card, Badge, Spinner, Modal, Field, EmptyState, statusTone } from "@/components/ui";
-import { fmtDate, fmtMoney } from "@/lib/utils";
+import { fmtDate, fmtMoney, todayISO } from "@/lib/utils";
 
 interface Employee {
   id: string;
@@ -67,6 +67,8 @@ export default function EmployeesPage() {
   const [detail, setDetail] = useState<EmployeeDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [newLogin, setNewLogin] = useState<{ email: string; password: string } | null>(null);
+  const [copied, setCopied] = useState(false);
   const [form, setForm] = useState(EMPTY);
   const [editStatus, setEditStatus] = useState("ACTIVE");
   const [msg, setMsg] = useState<string | null>(null);
@@ -112,7 +114,8 @@ export default function EmployeesPage() {
   }, [load]);
 
   function openAdd() {
-    setForm(EMPTY);
+    // Joining date is required by the API; today is the common case.
+    setForm({ ...EMPTY, dateOfJoining: todayISO() });
     setMsg(null);
     setAddOpen(true);
   }
@@ -146,8 +149,11 @@ export default function EmployeesPage() {
     setMsg(null);
     try {
       const result = await post<{ temporaryPassword?: string }>("/api/employees", { ...form, baseSalary: Number(form.baseSalary) });
-      if (result.temporaryPassword) window.alert(`Temporary password (shown once): ${result.temporaryPassword}\nThe employee must change it at first sign-in.`);
       setAddOpen(false);
+      if (result.temporaryPassword) {
+        setCopied(false);
+        setNewLogin({ email: form.email.toLowerCase(), password: result.temporaryPassword });
+      }
       await load();
     } catch (e) {
       setMsg(e instanceof Error ? e.message : "Failed");
@@ -184,7 +190,7 @@ export default function EmployeesPage() {
   }
 
   function exportCsv() {
-    downloadCsv(`employees-${new Date().toISOString().slice(0, 10)}.csv`, employees.map((e) => ({
+    downloadCsv(`employees-${todayISO()}.csv`, employees.map((e) => ({
       Code: e.employeeCode,
       "First name": e.firstName,
       "Last name": e.lastName,
@@ -239,7 +245,7 @@ export default function EmployeesPage() {
             {["PERMANENT", "CONTRACT", "INTERN", "TRAINEE"].map((t) => <option key={t} value={t}>{t}</option>)}
           </select>
         </Field>
-        <Field label="Monthly gross (basic)"><input type="number" className="input" value={form.baseSalary} onChange={(e) => setForm({ ...form, baseSalary: Number(e.target.value) })} /></Field>
+        <Field label="Monthly gross (basic)"><input type="number" min={0} inputMode="numeric" placeholder="e.g. 25000" className="input" value={form.baseSalary || ""} onChange={(e) => setForm({ ...form, baseSalary: Number(e.target.value) })} /></Field>
       </div>
       {msg && <p className="text-xs text-red-600">{msg}</p>}
     </div>
@@ -327,12 +333,37 @@ export default function EmployeesPage() {
         {fields}
         <label className="mt-3 flex items-center gap-2 text-sm text-slate-600">
           <input type="checkbox" checked={form.createLogin} onChange={(e) => setForm({ ...form, createLogin: e.target.checked })} />
-          Create login (password: NupurHR@123)
+          Create a login — a one-time temporary password is shown after saving
         </label>
         <div className="mt-3 flex justify-end gap-2">
           <button className="btn-secondary" onClick={() => setAddOpen(false)}>Cancel</button>
-          <button className="btn-primary" onClick={saveAdd} disabled={!form.firstName || !form.lastName || !form.email || !form.employeeCode}>Save</button>
+          <button className="btn-primary" onClick={saveAdd} disabled={!form.firstName || !form.lastName || !form.email || !form.employeeCode || !form.dateOfJoining}>Save</button>
         </div>
+      </Modal>
+
+      <Modal open={!!newLogin} onClose={() => setNewLogin(null)} title="Login created">
+        {newLogin && (
+          <div className="space-y-3 text-sm">
+            <p className="text-slate-600">Share these sign-in details with the employee. The password is shown <b>only once</b> and must be changed at first sign-in.</p>
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+              <p className="text-xs text-slate-500">Email</p>
+              <p className="font-medium text-slate-800">{newLogin.email}</p>
+              <p className="mt-2 text-xs text-slate-500">Temporary password</p>
+              <p className="flex items-center gap-2 font-mono text-base font-semibold text-slate-900"><KeyRound size={15} className="text-brand-600" /> {newLogin.password}</p>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                className="btn-secondary"
+                onClick={async () => {
+                  try { await navigator.clipboard.writeText(newLogin.password); setCopied(true); } catch { setCopied(false); }
+                }}
+              >
+                <Copy size={14} /> {copied ? "Copied" : "Copy password"}
+              </button>
+              <button className="btn-primary" onClick={() => setNewLogin(null)}>Done</button>
+            </div>
+          </div>
+        )}
       </Modal>
 
       <Modal open={!!editEmp} onClose={() => setEditEmp(null)} title={`Edit — ${editEmp?.firstName} ${editEmp?.lastName}`} wide>

@@ -6,7 +6,7 @@ import { api } from "@/lib/client";
 import { cn } from "@/lib/utils";
 
 /**
- * Nupur AI — floating chat assistant grounded in live HRMS data.
+ * Nypun AI — floating chat assistant grounded in live HRMS data.
  * Mounted in the app shell so it is available on every page.
  */
 
@@ -63,7 +63,7 @@ export function AiAssistant({ role }: { role: string }) {
       });
       setMessages([...history, { role: "assistant", content: data.reply }]);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Nupur AI could not reply");
+      setError(e instanceof Error ? e.message : "Nypun AI could not reply");
     }
     setBusy(false);
   }
@@ -73,7 +73,7 @@ export function AiAssistant({ role }: { role: string }) {
       {/* Launcher */}
       <button
         onClick={() => setOpen((v) => !v)}
-        aria-label={open ? "Close Nupur AI assistant" : "Open Nupur AI assistant"}
+        aria-label={open ? "Close Nypun AI assistant" : "Open Nypun AI assistant"}
         className={cn(
           "fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-full px-4 py-3 font-semibold text-white shadow-lg transition hover:scale-105",
           "bg-gradient-to-r from-brand-600 to-brand-700",
@@ -81,7 +81,7 @@ export function AiAssistant({ role }: { role: string }) {
         )}
       >
         {open ? <X size={18} /> : <Sparkles size={18} />}
-        <span className="hidden text-sm sm:inline">{open ? "Close" : "Nupur AI"}</span>
+        <span className="hidden text-sm sm:inline">{open ? "Close" : "Nypun AI"}</span>
       </button>
 
       {/* Panel */}
@@ -95,7 +95,7 @@ export function AiAssistant({ role }: { role: string }) {
               <Bot size={17} />
             </span>
             <div className="flex-1">
-              <p className="text-sm font-bold">Nupur AI</p>
+              <p className="text-sm font-bold">Nypun AI</p>
               <p className="text-[10px] text-brand-100">Answers from your live HR data</p>
             </div>
             <button onClick={() => setOpen(false)} aria-label="Close assistant" className="rounded p-1 hover:bg-white/15">
@@ -166,7 +166,7 @@ export function AiAssistant({ role }: { role: string }) {
               placeholder="Ask about attendance, leave, payroll…"
               className="input !py-2 text-xs"
               maxLength={1200}
-              aria-label="Message for Nupur AI"
+              aria-label="Message for Nypun AI"
             />
             <button
               type="submit"

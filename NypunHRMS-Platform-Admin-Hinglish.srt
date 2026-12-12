@@ -1,0 +1,23 @@
+1
+00:00:00,500 --> 00:00:07,400
+Nypun HRMS ka Platform Admin console — saari customer companies ek jagah se manage hoti hain.
+
+2
+00:00:09,141 --> 00:00:16,261
+Har organization ka admin, plan, status aur payment date ek list mein. Passwords kabhi display nahi hote.
+
+3
+00:00:17,588 --> 00:00:21,438
+Plans mein monthly aur annual price ke saath naya plan banaiye.
+
+4
+00:00:24,572 --> 00:00:31,072
+Nayi company banaiye, plan aur trial chuniye. Company admin ka temporary password sirf ek baar dikhta hai.
+
+5
+00:00:38,302 --> 00:00:44,022
+Payment milne par 'Mark paid' se date record kijiye — ye sirf record hai, koi charge nahi hota.
+
+6
+00:00:46,472 --> 00:00:51,602
+Aur har badlaav — kis admin ne kiya — Activity log mein darj rehta hai. Dhanyavaad!

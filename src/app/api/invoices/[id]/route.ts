@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
+import { ApiError, handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { dateOnlySchema } from "@/lib/validation";
 import { parseDateOnly } from "@/lib/utils";
 
@@ -36,7 +36,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   if (!invoice) return jsonError("Invoice not found", 404);
   if (invoice.tallySyncClaimId) return jsonError("Reconcile the pending Tally sync before editing this invoice", 409);
   const parsed = patchSchema.safeParse(await req.json().catch(() => null));
-  if (!parsed.success) return jsonError(parsed.error.issues[0]?.message || "Invalid invoice update");
+  if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid invoice update"));
   const input = parsed.data;
   const data: Record<string, unknown> = {};
 

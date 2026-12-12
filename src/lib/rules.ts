@@ -1,5 +1,5 @@
 /**
- * NupurHRMS rule engines — the heart of the product.
+ * Nypun HRMS rule engines — the heart of the product.
  *
  * OvertimeEngine  — manufacturing-grade overtime computation:
  *   auto-detect OT from punch data, holiday/week-off/night handling,

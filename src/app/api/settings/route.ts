@@ -81,6 +81,8 @@ const billingSchema = z.object({
   invoicePrefix: z.string().max(10).optional(),
   tallyEndpoint: z.string().max(200).optional(),
   tallyVersion: z.enum(["erp9", "prime2.0", "prime2.1"]).optional(),
+  tallyCompany: z.string().max(120).optional(),
+  tallyEducationMode: z.boolean().optional(),
   salesLedger: z.string().max(80).optional(),
   cgstLedger: z.string().max(80).optional(),
   sgstLedger: z.string().max(80).optional(),

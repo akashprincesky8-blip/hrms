@@ -36,13 +36,13 @@ export default function LoginForm() {
 
   function fillDemo(role: string) {
     if (role === "admin") {
-      setEmail("admin@nupurhrms.dev");
+      setEmail("admin@nypunhrms.dev");
       setPassword("Admin@123");
     } else if (role === "hr") {
-      setEmail("hr@nupurhrms.dev");
+      setEmail("hr@nypunhrms.dev");
       setPassword("Hr@123");
     } else {
-      setEmail("worker1@nupurhrms.dev");
+      setEmail("worker1@nypunhrms.dev");
       setPassword("Worker@123");
     }
   }
@@ -54,7 +54,7 @@ export default function LoginForm() {
           <div className="mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-2xl bg-white/10 text-2xl font-bold backdrop-blur">
             N
           </div>
-          <h1 className="text-2xl font-bold tracking-tight">NupurHRMS</h1>
+          <h1 className="text-2xl font-bold tracking-tight">Nypun HRMS</h1>
           <p className="mt-1 text-sm text-brand-100">
             HR platform for every industry — office, retail and the factory floor
           </p>

@@ -17,18 +17,21 @@ vi.mock("@/lib/auth", () => ({
 vi.mock("@/lib/logger", () => ({ logError: vi.fn(), logInfo: vi.fn() }));
 
 import { POST as createClient } from "../src/app/api/clients/route";
-import { POST as applyLeave } from "../src/app/api/leave/route";
+import { GET as getLeave, POST as applyLeave } from "../src/app/api/leave/route";
 import { POST as login } from "../src/app/api/auth/login/route";
 import { GET as getShifts, POST as createShift } from "../src/app/api/shifts/route";
 import { POST as createOrg } from "../src/app/api/departments/route";
 import { GET as getAttendance } from "../src/app/api/attendance/route";
-import { GET as getRegularizations, PATCH as reviewRegularization } from "../src/app/api/attendance/regularize/route";
+import { GET as getRegularizations, PATCH as reviewRegularization, POST as requestRegularization } from "../src/app/api/attendance/regularize/route";
 import { addCalendarDays, dateOnlyInTimeZone } from "../src/lib/utils";
 import { POST as checkIn } from "../src/app/api/attendance/check-in/route";
 import { POST as checkOut } from "../src/app/api/attendance/check-out/route";
 import { POST as runPayroll } from "../src/app/api/payroll/run/route";
+import { GET as listLocations, POST as createLocation, PATCH as updateLocation, DELETE as deleteLocation } from "../src/app/api/locations/route";
+import { GET as listLeaveTypes, POST as createLeaveType, PATCH as updateLeaveType, DELETE as deleteLeaveType } from "../src/app/api/leave/types/route";
 
 const post = (path: string, data: unknown) => new Request(`http://localhost${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(data) });
+const send = (method: string, path: string, data?: unknown) => new Request(`http://localhost${path}`, { method, headers: { "content-type": "application/json" }, body: data === undefined ? undefined : JSON.stringify(data) });
 const call = (handler: (req: Request, context: unknown) => Promise<Response>, req: Request) => handler(req, undefined);
 
 describe("database-backed route workflows", () => {
@@ -42,7 +45,7 @@ describe("database-backed route workflows", () => {
     const port = (server.address() as { port: number }).port;
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     dir = await mkdtemp(join(tmpdir(), "hrms-route-test-"));
-    pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: false, autoRehydrateSymlinks: true, onLog: () => {}, onError: () => {} });
+    pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: true /* we delete the temp dir ourselves, with retries */, autoRehydrateSymlinks: true, onLog: () => {}, onError: () => {} });
     await pg.initialise(); await pg.start();
     client = pg.getPgClient(); await client.connect();
     const root = join(process.cwd(), "prisma/migrations");
@@ -54,13 +57,14 @@ describe("database-backed route workflows", () => {
     const require = createRequire(import.meta.url);
     const generated = require(join(process.cwd(), "node_modules/.prisma/route-test-client")) as { PrismaClient: new (options: unknown) => PrismaClient };
     shared.db = new generated.PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:test@localhost:${port}/postgres` }) });
-  }, 30_000);
+  }, 120_000);
 
   beforeEach(() => { shared.role = "ADMIN"; });
   afterAll(async () => {
     await shared.db?.$disconnect(); await client?.end(); await pg?.stop();
-    if (dir) await rm(dir, { recursive: true, force: true });
-  }, 30_000);
+    // Windows can hold the data directory briefly after postgres exits.
+    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }).catch(() => {});
+  }, 120_000);
 
   it("creates designations without department codes but still requires codes for departments", async () => {
     const designation = await call(createOrg, post("/api/departments", { kind: "DESIGNATION", name: "Supervisor", level: 2 }));
@@ -225,10 +229,95 @@ describe("database-backed route workflows", () => {
     } finally { await client.query(`DELETE FROM "EmployeeSalary" WHERE id='salary'; DELETE FROM "SalaryStructure" WHERE id='structure'`); }
   });
 
+  it("manages locations with paired coordinates, tenant scoping and an in-use delete guard", async () => {
+    expect((await call(createLocation, post("/api/locations", { name: "Half", geoLat: 18.5 }))).status).toBe(400);
+    expect((await call(createLocation, post("/api/locations", { name: "Tiny", geoLat: 18.5, geoLng: 73.8, geoFenceRadiusM: 5 }))).status).toBe(400);
+    const created = await call(createLocation, post("/api/locations", { name: "Pune Plant", address: "MIDC", geoLat: 18.6298, geoLng: 73.7997 }));
+    expect(created.status).toBe(201);
+    const { location } = await created.json();
+    expect(location.geoFenceRadiusM).toBe(200);
+    expect((await call(createLocation, post("/api/locations", { name: "Pune Plant" }))).status).toBe(409);
+
+    const cleared = await call(updateLocation, send("PATCH", `/api/locations?id=${location.id}`, { geoLat: null, geoLng: null, geoFenceRadiusM: 300 }));
+    expect((await cleared.json()).location).toMatchObject({ geoLat: null, geoLng: null, geoFenceRadiusM: 300 });
+
+    shared.role = "EMPLOYEE";
+    const hidden = (await (await call(listLocations, new Request("http://localhost/api/locations"))).json()).locations.find((l: { id: string }) => l.id === location.id);
+    expect(hidden).not.toHaveProperty("geoLat");
+    expect((await call(deleteLocation, send("DELETE", `/api/locations?id=${location.id}`))).status).toBe(403);
+    shared.role = "ADMIN";
+
+    await client.query(`INSERT INTO "Company" (id,name,code,"updatedAt") VALUES ('other','Other','O',now()); INSERT INTO "Location" (id,"companyId",name) VALUES ('foreign-loc','other','Theirs')`);
+    try {
+      expect((await call(updateLocation, send("PATCH", "/api/locations?id=foreign-loc", { name: "Mine" }))).status).toBe(404);
+      expect((await call(deleteLocation, send("DELETE", "/api/locations?id=foreign-loc"))).status).toBe(404);
+    } finally { await client.query(`DELETE FROM "Location" WHERE id='foreign-loc'; DELETE FROM "Company" WHERE id='other'`); }
+
+    await shared.db.employee.update({ where: { id: "e" }, data: { locationId: location.id } });
+    try {
+      expect((await call(deleteLocation, send("DELETE", `/api/locations?id=${location.id}`))).status).toBe(409);
+    } finally { await shared.db.employee.update({ where: { id: "e" }, data: { locationId: null } }); }
+    expect((await call(deleteLocation, send("DELETE", `/api/locations?id=${location.id}`))).status).toBe(200);
+    expect(await shared.db.auditLog.count({ where: { entity: "Location", entityId: location.id } })).toBe(3);
+  });
+
+  it("manages leave types and refuses to delete one that balances depend on", async () => {
+    expect((await call(createLeaveType, post("/api/leave/types", { name: "Bad", code: "a b" }))).status).toBe(400);
+    expect((await call(createLeaveType, post("/api/leave/types", { name: "Dup", code: "al" }))).status).toBe(409);
+    const created = await call(createLeaveType, post("/api/leave/types", { name: "Comp Off", code: "co", annualQuota: 0, maxCarryForward: 5 }));
+    expect(created.status).toBe(201);
+    const { leaveType } = await created.json();
+    expect(leaveType).toMatchObject({ code: "CO", isPaid: true, isCarryForward: false, maxCarryForward: 0 });
+
+    const updated = await call(updateLeaveType, send("PATCH", `/api/leave/types?id=${leaveType.id}`, { isCarryForward: true, maxCarryForward: 4, isPaid: false }));
+    expect((await updated.json()).leaveType).toMatchObject({ isCarryForward: true, maxCarryForward: 4, isPaid: false });
+    expect((await call(updateLeaveType, send("PATCH", `/api/leave/types?id=${leaveType.id}`, { code: "AL" }))).status).toBe(409);
+
+    shared.role = "MANAGER";
+    expect((await call(createLeaveType, post("/api/leave/types", { name: "Nope", code: "NO" }))).status).toBe(403);
+    shared.role = "ADMIN";
+
+    const rows = (await (await call(listLeaveTypes, new Request("http://localhost/api/leave/types"))).json()).leaveTypes;
+    expect(rows.find((t: { code: string }) => t.code === "AL").balanceCount).toBeGreaterThan(0);
+    expect((await call(deleteLeaveType, send("DELETE", "/api/leave/types?id=lt"))).status).toBe(409);
+    expect(await shared.db.leaveBalance.count({ where: { leaveTypeId: "lt" } })).toBeGreaterThan(0);
+    expect((await call(deleteLeaveType, send("DELETE", `/api/leave/types?id=${leaveType.id}`))).status).toBe(200);
+  });
+
+  it("refuses regularization for future punches or days before joining", async () => {
+    const tomorrow = addCalendarDays(dateOnlyInTimeZone(new Date(), "Asia/Kolkata"), 1).toISOString().slice(0, 10);
+    const future = await call(requestRegularization, post("/api/attendance/regularize", { date: tomorrow, checkIn: "09:00", checkOut: "18:00", reason: "Future" }));
+    expect(future.status).toBe(400);
+    expect((await future.json()).error).toMatch(/future/i);
+    const early = await call(requestRegularization, post("/api/attendance/regularize", { date: "2019-06-03", checkIn: "09:00", checkOut: "18:00", reason: "Before joining" }));
+    expect(early.status).toBe(400);
+    expect((await early.json()).error).toMatch(/joining/i);
+  });
+
+  it("lists a projected opening balance for leave types not used yet this year", async () => {
+    const type = await shared.db.leaveType.create({ data: { companyId: "c", name: "Marriage Leave", code: "ML", annualQuota: 3 } });
+    try {
+      const body = await (await call(getLeave, new Request("http://localhost/api/leave"))).json();
+      const ml = body.balances.find((b: { leaveTypeId: string }) => b.leaveTypeId === type.id);
+      expect(ml).toMatchObject({ projected: true, entitled: "3", used: "0", pending: "0" });
+      expect(await shared.db.leaveBalance.count({ where: { leaveTypeId: type.id } })).toBe(0);
+    } finally { await shared.db.leaveType.delete({ where: { id: type.id } }); }
+  });
+
+  it("does not let a manager review their own regularization", async () => {
+    const own = await shared.db.regularizationRequest.create({ data: { employeeId: "e", date: new Date("2024-03-04"), checkInAt: new Date("2024-03-04T03:30:00Z"), checkOutAt: new Date("2024-03-04T12:30:00Z"), reason: "Own request" } });
+    try {
+      shared.role = "MANAGER";
+      const response = await call(reviewRegularization, send("PATCH", "/api/attendance/regularize", { id: own.id, status: "APPROVED" }));
+      expect(response.status).toBe(403);
+      expect((await shared.db.regularizationRequest.findUniqueOrThrow({ where: { id: own.id } })).status).toBe("PENDING");
+    } finally { await shared.db.regularizationRequest.delete({ where: { id: own.id } }); }
+  });
+
   it("limits a burst of concurrent wrong-password attempts", async () => {
     const requests = Array.from({ length: 15 }, () => call(login, post("/api/auth/login", { email: "missing@example.test", password: "wrong" })));
     const responses = await Promise.all(requests);
     expect(responses.filter((r) => r.status === 401).length).toBeLessThanOrEqual(10);
     expect(responses.some((r) => r.status === 429 || r.status === 409)).toBe(true);
-  }, 30_000);
+  }, 120_000);
 });

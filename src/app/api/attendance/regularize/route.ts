@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
+import { ApiError, handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { computePunchPair, getCompanySettings, isDateInLockedPayroll, PAYROLL_LOCKED_MESSAGE, resolveShift } from "@/lib/attendance";
 import { dateOnlySchema } from "@/lib/validation";
 import { addCalendarDays, monthStart, parseDateOnly, zonedDateTimeToUtc } from "@/lib/utils";
@@ -30,7 +30,7 @@ export const POST = handle(async (req: Request) => {
   const session = await requireAuth();
   if (!session.employeeId) return jsonError("No employee profile linked to this account", 400);
   const parsed = createSchema.safeParse(await req.json().catch(() => null));
-  if (!parsed.success) return jsonError("Invalid regularization request");
+  if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid regularization request"));
   const input = parsed.data;
   const settings = await getCompanySettings(session.companyId);
   if (!settings.lateRules.allowRegularization) {
@@ -45,6 +45,9 @@ export const POST = handle(async (req: Request) => {
     checkOutAt = zonedDateTimeToUtc(nextDate, input.checkOut, settings.timezone)!;
   }
   if ((checkOutAt.getTime() - checkInAt.getTime()) > 24 * 60 * 60 * 1000) return jsonError("A shift cannot exceed 24 hours");
+  if (checkOutAt.getTime() > Date.now()) return jsonError("Regularization is only for punches that already happened; the check-out time is in the future");
+  const employee = await db.employee.findUnique({ where: { id: session.employeeId }, select: { dateOfJoining: true } });
+  if (employee && date < employee.dateOfJoining) return jsonError("The date is before your date of joining");
 
   const request = await db.regularizationRequest.upsert({
     where: { employeeId_date: { employeeId: session.employeeId, date } },
@@ -67,6 +70,7 @@ export const PATCH = handle(async (req: Request) => {
   });
   if (!request) return jsonError("Request not found", 404);
   if (request.status !== "PENDING") return jsonError("This request was already reviewed", 409);
+  if (request.employeeId === session.employeeId && session.role !== "ADMIN") return jsonError("Your own request has to be reviewed by someone else", 403);
   if (await isDateInLockedPayroll(session.companyId, request.date)) return jsonError(PAYROLL_LOCKED_MESSAGE, 409);
 
   const settings = await getCompanySettings(session.companyId);

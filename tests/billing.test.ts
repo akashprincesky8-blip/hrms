@@ -14,14 +14,21 @@ import {
   stateCodeFromGstin,
 } from "../src/lib/billing";
 import {
+  accountLedgerDefinitions,
+  accountLedgerXml,
   envelope,
   isTallyVersion,
   ledgerXml,
+  parseCollectionNames,
   tallyDate,
+  tallyEducationDate,
+  tallyImportCounts,
+  tallyLineErrors,
   tallyReplyHasErrors,
   voucherXml,
   xmlEscape,
 } from "../src/lib/tally-xml";
+import { missingNames } from "../src/lib/tally-server";
 import { assertAllowedTallyEndpoint, isPrivateLanAddress } from "../src/lib/tally-client";
 
 describe("GST totals", () => {
@@ -182,11 +189,26 @@ describe("Tally XML", () => {
     expect(xml).toContain("<VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>");
     expect(xml).toContain("<VOUCHERNUMBER>INV-2026-27-0001</VOUCHERNUMBER>");
     expect(xml).toContain("<PARTYLEDGERNAME>ACME-IND</PARTYLEDGERNAME>");
-    // Party debit equals the gross total
-    expect(xml).toMatch(/<LEDGERNAME>ACME-IND<\/LEDGERNAME>\s*<ISDEBIT>Yes<\/ISDEBIT>\s*<AMOUNT>1180\.00<\/AMOUNT>/);
+    expect(xml).toContain("<REFERENCE>INV-2026-27-0001</REFERENCE>");
+    expect(xml).toContain('<VOUCHER VCHTYPE="Sales" ACTION="Create" OBJVIEW="Accounting Voucher View">');
+    // Accounting voucher: no stock items required in the Tally company
+    expect(xml).not.toContain("ALLINVENTORYENTRIES");
+    expect(xml).not.toContain("ISDEBIT");
+    // Party debit equals the gross total (Tally debits are negative + deemed positive)
+    expect(xml).toMatch(/<LEDGERNAME>ACME-IND<\/LEDGERNAME>\s*<ISDEEMEDPOSITIVE>Yes<\/ISDEEMEDPOSITIVE>\s*<ISPARTYLEDGER>Yes<\/ISPARTYLEDGER>\s*<AMOUNT>-1180\.00<\/AMOUNT>/);
     // Sales credit equals the taxable value
-    expect(xml).toMatch(/<LEDGERNAME>Sales<\/LEDGERNAME>\s*<ISDEBIT>No<\/ISDEBIT>\s*<AMOUNT>1000\.00<\/AMOUNT>/);
-    expect(xml).toMatch(/<LEDGERNAME>CGST<\/LEDGERNAME>\s*<ISDEBIT>No<\/ISDEBIT>\s*<AMOUNT>90\.00<\/AMOUNT>/);
+    expect(xml).toMatch(/<LEDGERNAME>Sales<\/LEDGERNAME>\s*<ISDEEMEDPOSITIVE>No<\/ISDEEMEDPOSITIVE>\s*<AMOUNT>1000\.00<\/AMOUNT>/);
+    expect(xml).toMatch(/<LEDGERNAME>CGST<\/LEDGERNAME>\s*<ISDEEMEDPOSITIVE>No<\/ISDEEMEDPOSITIVE>\s*<AMOUNT>90\.00<\/AMOUNT>/);
+    expect(xml).toContain("Manpower (1 x 1000.00)");
+  });
+
+  it("balances: signed ledger amounts sum to zero", () => {
+    const xml = voucherXml(
+      { number: "B", date: "2026-12-01", subtotal: 1000, discount: 50, cgst: 85.5, sgst: 85.5, igst: 0, roundOff: 0.4, total: 1121.4, client: { code: "C" }, lines: [] },
+      ledgers,
+    );
+    const sum = [...xml.matchAll(/<AMOUNT>(-?\d+\.\d{2})<\/AMOUNT>/g)].reduce((a, m) => a + Number(m[1]), 0);
+    expect(Math.abs(Math.round(sum * 100))).toBe(0);
   });
 
   it("expresses negative round-off as a debit with a positive amount", () => {
@@ -197,7 +219,31 @@ describe("Tally XML", () => {
       },
       ledgers,
     );
-    expect(xml).toMatch(/<LEDGERNAME>Round Off<\/LEDGERNAME>\s*<ISDEBIT>Yes<\/ISDEBIT>\s*<AMOUNT>0\.40<\/AMOUNT>/);
+    expect(xml).toMatch(/<LEDGERNAME>Round Off<\/LEDGERNAME>\s*<ISDEEMEDPOSITIVE>Yes<\/ISDEEMEDPOSITIVE>\s*<AMOUNT>-0\.40<\/AMOUNT>/);
+  });
+
+  it("targets a named company when several are open", () => {
+    expect(envelope([], { company: "Acme & Co" })).toContain("<SVCURRENTCOMPANY>Acme &amp; Co</SVCURRENTCOMPANY>");
+    expect(envelope([])).not.toContain("SVCURRENTCOMPANY");
+  });
+
+  it("creates Sales and GST duty ledgers under the standard groups", () => {
+    const defs = accountLedgerDefinitions(ledgers);
+    expect(defs.map((d) => d.name)).toEqual(["Sales", "CGST", "SGST", "IGST", "Round Off"]);
+    const cgst = accountLedgerXml(defs[1]);
+    expect(cgst).toContain("<PARENT>Duties &amp; Taxes</PARENT>");
+    expect(cgst).toContain("<GSTDUTYHEAD>Central Tax</GSTDUTYHEAD>");
+    expect(accountLedgerXml(defs[0])).toContain("<PARENT>Sales Accounts</PARENT>");
+  });
+
+  it("parses ledger and company collections and import counts", () => {
+    const reply = '<COLLECTION><LEDGER NAME="Cash" RESERVEDNAME=""></LEDGER><LEDGER NAME="Profit &amp; Loss A/c"></LEDGER></COLLECTION>';
+    expect(parseCollectionNames(reply, "LEDGER")).toEqual(["Cash", "Profit & Loss A/c"]);
+    expect(missingNames(["cash", "Sales"], ["Cash"])).toEqual(["Sales"]);
+    const result = "<RESPONSE><LINEERROR>Ledger &apos;Sales&apos; does not exist!</LINEERROR><CREATED>0</CREATED><ALTERED>0</ALTERED><ERRORS>0</ERRORS><EXCEPTIONS>1</EXCEPTIONS></RESPONSE>";
+    expect(tallyImportCounts(result)).toMatchObject({ created: 0, altered: 0, exceptions: 1 });
+    expect(tallyLineErrors(result)).toEqual(["Ledger 'Sales' does not exist!"]);
+    expect(tallyReplyHasErrors("<CREATED>0</CREATED><EXCEPTIONS>1</EXCEPTIONS>")).toBe(true);
   });
 
   it("detects import errors inside an HTTP-200 Tally reply", () => {
@@ -244,5 +290,38 @@ describe("Tally endpoint SSRF guards", () => {
     expect(() => assertAllowedTallyEndpoint("http://user:pass@localhost:9000")).toThrow();
     expect(() => assertAllowedTallyEndpoint("ftp://localhost:9000")).toThrow();
     expect(() => assertAllowedTallyEndpoint("not a url")).toThrow();
+  });
+});
+
+describe("Tally Educational mode dates", () => {
+  // TallyPrime EDU accepts vouchers only on the 1st, 2nd and 31st (verified
+  // against a live EDU install: 3rd and 30-Nov are rejected).
+  const iso = (d: Date) => d.toISOString().slice(0, 10);
+
+  it("keeps dates Tally already accepts", () => {
+    for (const d of ["2026-12-01", "2026-12-02", "2026-12-31", "2026-11-01"]) {
+      expect(tallyEducationDate(d)).toEqual({ date: new Date(`${d}T00:00:00Z`), shifted: false });
+    }
+  });
+
+  it("moves other dates to the nearest allowed date in the same month", () => {
+    expect(iso(tallyEducationDate("2026-12-03").date)).toBe("2026-12-02");
+    expect(iso(tallyEducationDate("2026-12-16").date)).toBe("2026-12-02");
+    expect(iso(tallyEducationDate("2026-12-17").date)).toBe("2026-12-31");
+    expect(iso(tallyEducationDate("2026-12-30").date)).toBe("2026-12-31");
+    // 30-day months and February have no 31st: everything after the 2nd → 2nd
+    expect(iso(tallyEducationDate("2026-11-30").date)).toBe("2026-11-02");
+    expect(iso(tallyEducationDate("2027-02-28").date)).toBe("2027-02-02");
+    expect(tallyEducationDate("2026-12-17").shifted).toBe(true);
+  });
+
+  it("posts the voucher on the mapped date and records the real date in the narration", () => {
+    const xml = voucherXml(
+      { number: "INV-9", date: "2026-12-15", subtotal: 100, discount: 0, cgst: 9, sgst: 9, igst: 0, roundOff: 0, total: 118, client: { code: "C" }, lines: [] },
+      { salesLedger: "Sales", cgstLedger: "CGST", sgstLedger: "SGST", igstLedger: "IGST", roundOffLedger: "Round Off" },
+      { educationMode: true },
+    );
+    expect(xml).toContain("<DATE>20261202</DATE>");
+    expect(xml).toContain("invoice date 15-12-2026 (posted on 02-12-2026 for Tally Educational mode)");
   });
 });

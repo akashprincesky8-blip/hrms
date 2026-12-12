@@ -18,7 +18,7 @@ describe("payroll period database guards", () => {
     const port = (server.address() as { port: number }).port;
     await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
     dir = await mkdtemp(join(tmpdir(), "hrms-test-"));
-    pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: false, autoRehydrateSymlinks: true, onLog: () => {}, onError: () => {} });
+    pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: true /* we delete the temp dir ourselves, with retries */, autoRehydrateSymlinks: true, onLog: () => {}, onError: () => {} });
     await pg.initialise();
     await pg.start();
     client = pg.getPgClient();
@@ -29,12 +29,13 @@ describe("payroll period database guards", () => {
     }
     await client.query(`INSERT INTO "Company" (id,name,code,"updatedAt") VALUES ('c','Company','C',now());
       INSERT INTO "Employee" (id,"companyId","employeeCode","firstName","lastName",email,"dateOfJoining","updatedAt") VALUES ('e','c','E','First','Last','e@example.test',now(),now())`);
-  }, 30_000);
+  }, 120_000); // initdb + migrations take longer on Windows runners
 
   afterAll(async () => {
     await client?.end();
     await pg?.stop();
-    if (dir) await rm(dir, { recursive: true, force: true });
+    // Windows can hold the data directory briefly after postgres exits.
+    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }).catch(() => {});
   });
 
   it("blocks period mutations while processing and permits payroll materialization only within its transaction", async () => {
@@ -48,7 +49,7 @@ describe("payroll period database guards", () => {
     await expect(client.query(`UPDATE "AttendanceRecord" SET notes='changed' WHERE id='a'`)).rejects.toThrow("HRMS_PAYROLL_PERIOD_LOCKED");
   });
 
-  it("waits for an in-flight attendance write before claiming payroll", async () => {
+  it("waits for an in-flight attendance write before claiming payroll", { timeout: 30_000 }, async () => {
     const writer = pg.getPgClient();
     await writer.connect();
     try {

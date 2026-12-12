@@ -31,7 +31,7 @@ export const GET = handle(async (req: Request) => {
     },
     include: {
       employee: { select: { firstName: true, lastName: true, employeeCode: true, department: { select: { name: true } } } },
-      payrollRun: { select: { month: true, status: true } },
+      payrollRun: { select: { month: true, status: true, processedAt: true } },
     },
     orderBy: { netPay: "desc" },
     take: 1000,

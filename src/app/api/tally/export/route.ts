@@ -3,12 +3,13 @@ import { handle, requireAuth, jsonError } from "@/lib/api";
 import { getBillingConfig } from "@/lib/billing-server";
 import { parseDateOnly } from "@/lib/utils";
 import {
+  accountLedgerXml,
   envelope,
   ledgerXml,
-  voucherXml,
   isTallyVersion,
   type TallyVersion,
 } from "@/lib/tally-xml";
+import { accountLedgerDefinitions, invoiceVouchers, ledgerNamesFrom } from "@/lib/tally-server";
 
 // Export caps — oversized requests fail loudly instead of truncating silently.
 const MAX_ROWS = 500;
@@ -19,7 +20,8 @@ const MAX_XML_BYTES = 5 * 1024 * 1024;
 /**
  * GET /api/tally/export?type=masters|vouchers&version=prime2.1[&from&to]
  *
- * masters  → one LEDGER per active client (Sundry Debtors/Creditors)
+ * masters  → one LEDGER per active client (Sundry Debtors/Creditors) plus the
+ *            Sales / CGST / SGST / IGST / Round Off ledgers vouchers post to
  * vouchers → one Sales VOUCHER per issued invoice in the date range
  *
  * The response is a complete Import Data envelope: it can be saved and
@@ -50,9 +52,10 @@ export const GET = handle(async (req: Request) => {
     if (clients.length > MAX_ROWS) {
       return jsonError(`Tally master export is limited to ${MAX_ROWS} rows`, 413);
     }
-    const messages = clients.map((c) => ledgerXml(c, { version }));
-    xml = envelope(messages, { reportName: "All Masters", version });
-    count = clients.length;
+    const accounts = accountLedgerDefinitions(ledgerNamesFrom(billing));
+    const messages = [...clients.map((c) => ledgerXml(c, { version })), ...accounts.map(accountLedgerXml)];
+    xml = envelope(messages, { reportName: "All Masters", version, company: billing.tallyCompany });
+    count = messages.length;
   } else if (type === "vouchers") {
     const from = url.searchParams.get("from");
     const to = url.searchParams.get("to");
@@ -85,33 +88,8 @@ export const GET = handle(async (req: Request) => {
     if (invoices.some((inv) => inv.lines.length > MAX_INVOICE_LINES)) {
       return jsonError(`Tally voucher export allows at most ${MAX_INVOICE_LINES} lines per invoice`, 413);
     }
-    const messages = invoices.map((inv) =>
-      voucherXml(
-        {
-          number: inv.number,
-          date: inv.date,
-          notes: inv.notes,
-          subtotal: inv.subtotal,
-          discount: inv.discount,
-          cgst: inv.cgst,
-          sgst: inv.sgst,
-          igst: inv.igst,
-          roundOff: inv.roundOff,
-          total: inv.total,
-          client: inv.client,
-          lines: inv.lines.map((l) => ({ description: l.description, qty: l.qty, rate: l.rate, amount: l.amount })),
-        },
-        {
-          salesLedger: billing.salesLedger!,
-          cgstLedger: billing.cgstLedger!,
-          sgstLedger: billing.sgstLedger!,
-          igstLedger: billing.igstLedger!,
-          roundOffLedger: billing.roundOffLedger!,
-        },
-        { version },
-      ),
-    );
-    xml = envelope(messages, { reportName: "Vouchers", version });
+    const messages = invoiceVouchers(invoices, billing, version);
+    xml = envelope(messages, { reportName: "Vouchers", version, company: billing.tallyCompany });
     count = invoices.length;
   } else {
     return jsonError("Invalid type. Use: masters, vouchers");
@@ -137,7 +115,7 @@ export const GET = handle(async (req: Request) => {
   return new Response(xml, {
     headers: {
       "Content-Type": "application/xml; charset=utf-8",
-      "Content-Disposition": `attachment; filename="nupur-tally-${type}-${new Date().toISOString().slice(0, 10)}.xml"`,
+      "Content-Disposition": `attachment; filename="nypun-tally-${type}-${new Date().toISOString().slice(0, 10)}.xml"`,
       "Cache-Control": "no-store",
     },
   });

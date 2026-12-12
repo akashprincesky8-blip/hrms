@@ -29,7 +29,11 @@ export default function ChangePasswordPage() {
   }
 
   return (
-    <div className="mx-auto max-w-lg">
+    <div className="mx-auto max-w-lg space-y-4">
+      <div>
+        <h1 className="text-xl font-bold text-slate-800">Change password</h1>
+        <p className="text-sm text-slate-500">Signing in with a temporary password? Set your own before continuing.</p>
+      </div>
       <Card title="Change your password" subtitle="Use at least 12 characters with upper/lowercase letters and a number.">
         <form className="space-y-4" onSubmit={submit}>
           <Field label="Current password"><input className="input" type="password" autoComplete="current-password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} required /></Field>

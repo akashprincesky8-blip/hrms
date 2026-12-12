@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { handle, requireAuth, jsonError } from "@/lib/api";
+import { handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { visibleAnnouncementsWhere, writeAudit } from "@/lib/audit";
 
 /** Company announcements — shown on every employee's dashboard. */
@@ -25,7 +25,7 @@ const createSchema = z.object({
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR"]);
   const parsed = createSchema.safeParse(await req.json().catch(() => null));
-  if (!parsed.success) return jsonError(parsed.error.issues[0]?.message || "Invalid announcement");
+  if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid announcement"));
 
   const d = parsed.data;
   if (d.audience === "DEPARTMENT" && !d.departmentId) {

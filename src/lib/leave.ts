@@ -64,3 +64,13 @@ export function computeOpeningBalance(
     carriedForward: openingCarriedForward(leaveType, prior),
   };
 }
+
+/**
+ * Leave types every new organization starts with, so the Leave module works
+ * on day one. HR can edit or add types in Settings -> Leave types.
+ */
+export const DEFAULT_LEAVE_TYPES = [
+  { name: "Casual Leave", code: "CL", annualQuota: 12, isCarryForward: false, maxCarryForward: 0, requiresDocument: false },
+  { name: "Earned Leave", code: "EL", annualQuota: 15, isCarryForward: true, maxCarryForward: 15, requiresDocument: false },
+  { name: "Sick Leave", code: "SL", annualQuota: 7, isCarryForward: false, maxCarryForward: 0, requiresDocument: true },
+] as const;
