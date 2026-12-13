@@ -41,8 +41,13 @@ interface Regularization {
   checkOutAt: string;
   reason: string;
   status: string;
+  own?: boolean;
+  canReview?: boolean;
   employee?: { firstName: string; lastName: string; employeeCode: string };
 }
+
+/** Week-off and holiday work has no shift start to be late for. */
+const offDay = (status: string) => status === "WEEK_OFF" || status === "HOLIDAY";
 
 export default function AttendanceRegister({self=false}:{self?:boolean}) {
   const [records, setRecords] = useState<Record[]>([]);
@@ -179,7 +184,7 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
           <h1 className="text-xl font-bold text-slate-800">Attendance</h1>
           <p className="text-sm text-slate-500">Geo punch-in, late detection and regularization</p>
         </div>
-        {!self&&<a href="/clock" className="btn-secondary">Open attendance app</a>}
+        {!self&&<a href="/clock?mode=self" className="btn-secondary">Open attendance app</a>}
         <input type="month" value={month} onChange={(e) => setMonth(e.target.value)} className="input w-44" />
       </div>
 
@@ -196,7 +201,7 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
                   Checked in at <b>{fmtTime(punchRec?.checkInAt, tz)}</b>
                   {openRec && !openRec.date.startsWith(today) && <> · Previous day ({fmtDate(openRec.date)})</>}
                   {punchRec && punchRec.adjustedMinutes > 0 && <Badge tone="slate">{punchRec.adjustedMinutes}m excused</Badge>}
-                  {punchRec && !punchRec.adjustedMinutes && punchRec.lateMinutes > 0 && (punchRec.status === "PRESENT"
+                  {punchRec && !punchRec.adjustedMinutes && punchRec.lateMinutes > 0 && !offDay(punchRec.status) && (punchRec.status === "PRESENT"
                     ? <Badge tone="slate">+{punchRec.lateMinutes}m (within grace)</Badge>
                     : <Badge tone="red">Late {punchRec.lateMinutes}m</Badge>)}
                   {checkedOut && <> · Checked out at <b>{fmtTime(punchRec?.checkOutAt, tz)}</b> · Worked <b>{fmtMinutes(punchRec?.workedMinutes ?? 0)}</b></>}
@@ -227,7 +232,7 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
         </p>
       </Card>
 
-      <Card title={isApprover ? "Pending regularization requests" : "Your regularization requests"}>
+      <Card title={isApprover ? "Regularization requests" : "Your regularization requests"} subtitle={isApprover ? "Pending requests from your team, and your own requests (reviewed by someone else)" : undefined}>
         {requests.length === 0 ? (
           <EmptyState title={isApprover ? "No pending regularization requests" : "No regularization requests"} />
         ) : (
@@ -235,12 +240,14 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
             {requests.map((request) => (
               <div key={request.id} className="flex flex-wrap items-center gap-3 py-3">
                 <div className="min-w-0 flex-1">
-                  {isApprover && <p className="text-sm font-medium">{request.employee?.firstName} {request.employee?.lastName} <span className="text-xs text-slate-400">{request.employee?.employeeCode}</span></p>}
+                  {isApprover && (request.own
+                    ? <p className="text-sm font-medium">Your request{request.status === "PENDING" && <span className="ml-1 text-xs font-normal text-slate-500">· waiting for review by HR</span>}</p>
+                    : <p className="text-sm font-medium">{request.employee?.firstName} {request.employee?.lastName} <span className="text-xs text-slate-400">{request.employee?.employeeCode}</span></p>)}
                   <p className="text-xs text-slate-600">{fmtDate(request.date)} · {fmtTime(request.checkInAt, tz)} – {fmtTime(request.checkOutAt, tz)}</p>
                   <p className="mt-1 text-xs text-slate-500">{request.reason}</p>
                 </div>
                 <Badge tone={statusTone(request.status)}>{request.status}</Badge>
-                {isApprover && request.status === "PENDING" && (
+                {request.canReview && (
                   <div className="flex gap-2">
                     <button className="btn-primary !px-3 !py-1.5" disabled={reviewing !== null} onClick={() => reviewRegularization(request.id, "APPROVED")}><Check size={14} /> Approve</button>
                     <button className="btn-secondary !px-3 !py-1.5" disabled={reviewing !== null} onClick={() => reviewRegularization(request.id, "REJECTED")}><X size={14} /> Reject</button>
@@ -301,8 +308,8 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
                     <td className="td">
                       {fmtTime(r.checkInAt, tz)}
                       {r.adjustedMinutes > 0 && <span className="block text-xs text-emerald-700">{r.adjustedMinutes}m excused · {r.remainingLate}m remaining</span>}
-                      {r.own && r.remainingLate > 0 && r.checkOutAt && !lateRequests.some(l=>l.date===r.date && l.status==="PENDING") && <button className="block text-xs text-brand-700 underline" onClick={()=>setAdjust({id:r.id,max:r.remainingLate,review:false})}>Request adjustment</button>}
-                      {r.lateMinutes > 0 && !r.adjustedMinutes && (
+                      {r.own && r.remainingLate > 0 && r.checkOutAt && !offDay(r.status) && !lateRequests.some(l=>l.date===r.date && l.status==="PENDING") && <button className="block text-xs text-brand-700 underline" onClick={()=>setAdjust({id:r.id,max:r.remainingLate,review:false})}>Request adjustment</button>}
+                      {r.lateMinutes > 0 && !r.adjustedMinutes && !offDay(r.status) && (
                         <span className={`ml-1 text-xs ${r.status === "PRESENT" ? "text-slate-400" : "text-red-500"}`} title={r.status === "PRESENT" ? "Within the grace period" : "Late arrival"}>+{r.lateMinutes}m</span>
                       )}
                     </td>

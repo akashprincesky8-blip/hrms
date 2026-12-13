@@ -1,3 +1,4 @@
+import { ALLOWED_GST_RATES } from "@/lib/billing";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
@@ -28,7 +29,7 @@ export const GET = handle(async () => {
       settings,
       biometrics: resolveBiometricPolicy(companySettings?.biometricJson),
       billing: {},
-      viewer: { role: session.role },
+      viewer: { role: session.role, email: session.email },
     });
   }
   return Response.json({
@@ -36,7 +37,7 @@ export const GET = handle(async () => {
     settings,
     biometrics: resolveBiometricPolicy(company?.settings?.biometricJson),
     billing: company?.settings?.billingJson ?? {},
-    viewer: { role: session.role },
+    viewer: { role: session.role, email: session.email },
   });
 });
 
@@ -103,7 +104,7 @@ const billingSchema = z.object({
   sgstLedger: z.string().max(80).optional(),
   igstLedger: z.string().max(80).optional(),
   roundOffLedger: z.string().max(80).optional(),
-  defaultGstRate: z.union([z.literal(0), z.literal(5), z.literal(12), z.literal(18), z.literal(28)]).optional(),
+  defaultGstRate: z.number().refine((rate) => ALLOWED_GST_RATES.includes(rate), "Use a notified GST rate").optional(),
   termsText: z.string().max(1000).optional(),
 });
 

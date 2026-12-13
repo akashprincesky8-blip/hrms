@@ -43,6 +43,13 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   }
 
   if (await isDateInLockedPayroll(session.companyId, log.date)) return jsonError(PAYROLL_LOCKED_MESSAGE, 409);
+  // A request made in advance and approved before the shift is finished is a
+  // pre-approval: it allows up to the approved minutes, but nothing has been
+  // worked yet. Actual minutes stay 0 until checkout fills them in, so caps
+  // and payroll never count time that was not (yet) worked.
+  const preApproval = status === "APPROVED" && log.actualMinutes === 0 && log.plannedMinutes != null && !(await db.attendanceRecord.count({
+    where: { companyId: session.companyId, employeeId: log.employeeId, date: log.date, checkOutAt: { not: null } },
+  }));
 
   // Claim + cap check inside one Serializable transaction so two approvers
   // cannot both pass the weekly/monthly cap with stale aggregates.
@@ -55,7 +62,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
 
     let approvedMinutes = log.actualMinutes;
     if (status === "APPROVED") {
-      approvedMinutes = roundTo(actualMinutes ?? (log.actualMinutes || log.plannedMinutes || 0), settings.otRules.roundingMinutes);
+      approvedMinutes = roundTo(preApproval ? (actualMinutes ?? log.plannedMinutes ?? 0) : actualMinutes ?? (log.actualMinutes || log.plannedMinutes || 0), settings.otRules.roundingMinutes);
       if (approvedMinutes < settings.otRules.minMinutesPerBlock) throw new Error("OT_MINIMUM");
       const payable: OvertimeStatus[] = ["APPROVED", "PAID"];
       const [weekUsed, monthUsed] = await Promise.all([
@@ -81,13 +88,14 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
       where: { id },
       data: {
         status, approvedById: session.employeeId, approvedAt: new Date(),
-        actualMinutes: status === "APPROVED" ? approvedMinutes : log.actualMinutes,
+        actualMinutes: status === "APPROVED" && !preApproval ? approvedMinutes : log.actualMinutes,
+        ...(preApproval ? { plannedMinutes: approvedMinutes } : {}),
         multiplier, otType, reason: note ?? log.reason,
       },
       include: { employee: { select: { firstName: true, lastName: true } } },
     });
     await writeAudit({ companyId: session.companyId, userId: session.sub, action: `OVERTIME_${status}`,
-      entity: "OvertimeLog", entityId: id, meta: { actualMinutes: updatedLog.actualMinutes } }, tx);
+      entity: "OvertimeLog", entityId: id, meta: { actualMinutes: updatedLog.actualMinutes, ...(preApproval ? { preApprovedMinutes: approvedMinutes } : {}) } }, tx);
     return { conflict: false as const, log: updatedLog };
   }, { isolationLevel: "Serializable" }).catch((error: unknown) => {
     if (error instanceof Error && error.message === "OT_MINIMUM") {

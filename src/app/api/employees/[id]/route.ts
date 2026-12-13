@@ -1,7 +1,7 @@
 import { teamScope } from "@/lib/workforce";
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
+import { ApiError, handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { dateOnlySchema } from "@/lib/validation";
 import { monthStart, currentMonth, dateOnlyInTimeZone, parseDateOnly } from "@/lib/utils";
 import { getCompanySettings } from "@/lib/attendance";
@@ -62,7 +62,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   const session = await requireAuth(["ADMIN", "HR"]);
   const { id } = await ctx.params;
   const parsed = updateSchema.safeParse(await req.json().catch(() => null));
-  if (!parsed.success) return jsonError("Invalid data");
+  if (!parsed.success) return jsonError(issueMessage(parsed.error, "Check the employee details"));
 
   const d = parsed.data;
   const existing = await db.employee.findUnique({
@@ -76,8 +76,21 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   if (session.role !== "ADMIN") {
     if (existing.user?.role === "ADMIN") return jsonError("Only an administrator can change an administrator's employee record", 403);
     const own = existing.userId === session.sub || existing.id === session.employeeId;
+    // The edit form resends every field, so only a real change counts.
+    const current: Record<string, string | null> = {
+      baseSalary: String(Number(existing.baseSalary)),
+      bankName: existing.bankName ?? "", bankAccount: existing.bankAccount ?? "", bankIfsc: existing.bankIfsc ?? "",
+      status: existing.status,
+      dateOfLeaving: existing.dateOfLeaving ? existing.dateOfLeaving.toISOString().slice(0, 10) : null,
+    };
     const sensitive = ["baseSalary", "bankName", "bankAccount", "bankIfsc", "status", "dateOfLeaving"] as const;
-    if (own && sensitive.some((field) => d[field] !== undefined)) {
+    const changed = (field: (typeof sensitive)[number]) => {
+      const value = d[field];
+      if (value === undefined) return false;
+      const next = value === null ? null : field === "baseSalary" ? String(Number(value)) : String(value);
+      return next !== current[field];
+    };
+    if (own && sensitive.some(changed)) {
       return jsonError("Your own salary, bank details and employment status must be changed by an administrator", 403);
     }
   }
@@ -163,6 +176,11 @@ export const DELETE = handle<Ctx>(async (_req, ctx) => {
   });
   if (!employee) return jsonError("Employee not found", 404);
   if (employee.status === "EXITED") return jsonError("This employee has already exited");
+  if (employee.userId === session.sub || employee.id === session.employeeId) return jsonError("You cannot exit your own record; ask another administrator", 403);
+  if (employee.user?.role === "ADMIN" && employee.user.isActive) {
+    const admins = await db.user.count({ where: { companyId: session.companyId, role: "ADMIN", isActive: true } });
+    if (admins <= 1) return jsonError("At least one active administrator is required");
+  }
 
   /**
    * Soft exit — never hard-delete: attendance, leave, payroll and OT history

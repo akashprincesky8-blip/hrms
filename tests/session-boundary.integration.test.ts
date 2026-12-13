@@ -46,7 +46,8 @@ afterAll(async () => {
 });
 beforeEach(async () => {
   state.jar.clear();
-  await state.db.user.update({where:{id:"u"},data:{isActive:true,tokenVersion:0,mustChangePassword:false}});
+  // Terminal sessions live only while the PIN they were opened with does.
+  await state.db.user.update({where:{id:"u"},data:{isActive:true,tokenVersion:0,mustChangePassword:false,pinHash:"x",pinSetAt:new Date(Date.now()-3600_000)}});
   await state.db.company.update({where:{id:"c"},data:{isSuspended:false}});
 });
 const token = (loginMethod: "password" | "code" = "password") => signSession({sub:"u",email:"admin@example.test",role:"ADMIN",companyId:"c",name:"Admin",tokenVersion:0,loginMethod});
@@ -62,6 +63,16 @@ describe("real session authorization boundary", () => {
     state.jar.set(TERMINAL_COOKIE, await token("code"));
     await expect(requireAuth()).rejects.toMatchObject({status:401});
     await expect(requireAuth(undefined,{allowCodeSession:true})).resolves.toMatchObject({sub:"u",loginMethod:"code"});
+  });
+  it("ends terminal sessions when the PIN changes but keeps the web login", async () => {
+    state.jar.set(TERMINAL_COOKIE, await token("code"));
+    state.jar.set(SESSION_COOKIE, await token());
+    await expect(requireAuth(undefined,{allowCodeSession:true})).resolves.toMatchObject({loginMethod:"code"});
+    await state.db.user.update({where:{id:"u"},data:{pinSetAt:new Date(Date.now()+5000)}});
+    expect(await getFreshSession(TERMINAL_COOKIE)).toBeNull();
+    await expect(requireAuth()).resolves.toMatchObject({sub:"u"});
+    await state.db.user.update({where:{id:"u"},data:{pinHash:null,pinSetAt:null}});
+    expect(await getFreshSession(TERMINAL_COOKIE)).toBeNull();
   });
   it("rejects password tokens moved to the terminal cookie", async () => {
     state.jar.set(TERMINAL_COOKIE, await token());

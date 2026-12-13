@@ -58,6 +58,7 @@ Back up the database before baselining. New installations should only run `migra
 | `COMPANY_GSTIN`, `COMPANY_STATE_CODE`, `COMPANY_ADDRESS`, `COMPANY_BANK` | no | Billing identity fallbacks (`COMPANY_BANK` is the bank line printed on invoice PDFs) |
 | `DOCUMENT_KEY_HEX` | for documents/attachments | 64 hex characters (32 bytes) from a cryptographic generator. Encrypts employee documents and internal task attachments; back it up separately from PostgreSQL. Losing it makes those files unrecoverable |
 | `COMPLIANCE_REVIEWERS` | for Indian pay policies | Comma-separated Admin user IDs allowed to approve compensation schedules. Without it no schedule can be approved |
+| `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` | for push notifications | From `npx web-push generate-vapid-keys`; subject is a `mailto:` or `https:` contact. Keep the private key secret; changing the pair silently invalidates every existing device subscription (users re-enable from the sidebar). Without them push stays off and only the in-app bell is used. Push needs HTTPS |
 | `GRATUITY_ALLOW_240_DAYS` | no (`false`) | Opt-in jurisdiction-dependent service eligibility; requires compliance review (see below) |
 | `CRON_SECRET` | for task reminders | 32+ random characters sent as `Authorization: Bearer …` to `POST /api/tasks/reminders` by your scheduler |
 | `WEBAUTHN_RP_ID` | no | Registrable domain for passkeys (e.g. `hr.example.com`). Unset = request host, which works for localhost and LAN hostnames |
@@ -121,3 +122,10 @@ Session JWTs now require distinct `hrms:session` and `hrms:terminal` audiences.
 Deploying this change intentionally signs out existing sessions issued without
 an audience; users must sign in again. Terminal tokens expire after 12 hours,
 matching their cookie lifetime, and are rejected in the normal session cookie.
+
+## Installable app (PWA)
+
+- Served over HTTPS, the app is installable (Chrome/Edge "Install", Android "Add to Home screen", iOS Safari Share → Add to Home Screen). `public/manifest.json` and `public/sw.js` are served with no-cache headers; bump `VERSION` in `sw.js` when its logic changes and users get an **Update now** banner (no forced reload).
+- The service worker never caches `/api/*` responses or pages: only hashed `/_next/static` assets, icons and the offline page. Signing out deletes the device's push subscription, the offline outbox/drafts (IndexedDB) and app caches.
+- Offline, only self-service submissions (leave applications, expense/advance requests, petty-cash vouchers) wait in a per-user outbox and are sent with an `Idempotency-Key` when the connection returns, so a retry cannot create duplicates. Approvals, payroll, payments and invoices need a live connection.
+- Run `npx prisma migrate deploy` so the `PushSubscription` and `IdempotencyKey` tables exist.

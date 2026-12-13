@@ -248,3 +248,20 @@ export function isValidGstin(gstin?: string | null): boolean {
   if (!gstin) return true; // optional
   return /^[0-9]{2}[A-Z0-9]{13}$/.test(gstin.trim().toUpperCase());
 }
+
+/**
+ * Why a client's GSTIN can't be accepted, or null. Checks the structure
+ * (state code 01–38 + PAN + entity digit + "Z" + check character) and that
+ * the GSTIN's state agrees with the State field, which would otherwise
+ * silently decide IGST vs CGST+SGST the wrong way.
+ */
+export function gstinProblem(gstin?: string | null, state?: string | null): string | null {
+  if (!gstin?.trim()) return null;
+  const value = gstin.trim().toUpperCase();
+  if (!/^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(value)) return "GSTIN must be 15 characters: 2-digit state code, PAN, entity number, Z and a check character";
+  const code = stateCodeFromGstin(value);
+  if (!code) return "GSTIN starts with an unknown state code";
+  const named = stateCodeFromName(state);
+  if (state?.trim() && named && named !== code) return `GSTIN is registered in state ${code} but the State field says ${state.trim()} (${named})`;
+  return null;
+}

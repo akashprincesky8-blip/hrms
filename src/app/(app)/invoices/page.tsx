@@ -35,6 +35,8 @@ interface ClientRow {
   city: string | null;
   phone: string | null;
   email: string | null;
+  addressLine1?: string | null;
+  pincode?: string | null;
   isActive: boolean;
 }
 
@@ -65,6 +67,8 @@ interface LineDraft {
 const emptyLine: LineDraft = { description: "", hsnCode: "998514", qty: 1, rate: 0, gstRate: 18 };
 
 type Tab = "invoices" | "clients" | "tally";
+
+const EMPTY_CLIENT = { code: "", name: "", type: "CUSTOMER", gstin: "", state: "", city: "", phone: "", email: "", addressLine1: "", pincode: "" };
 
 function toneFor(s: string): "green" | "blue" | "red" | "amber" | "slate" {
   if (s === "PAID") return "green";
@@ -99,7 +103,11 @@ export default function InvoicesPage() {
 
   // client modal
   const [showClient, setShowClient] = useState(false);
-  const [clientForm, setClientForm] = useState({ code: "", name: "", type: "CUSTOMER", gstin: "", state: "", city: "", phone: "", email: "", addressLine1: "", pincode: "" });
+  const [clientForm, setClientForm] = useState(EMPTY_CLIENT);
+  const [editClientId, setEditClientId] = useState<string | null>(null);
+  // Errors from a dialog are shown inside it; the page alert sits behind the overlay.
+  const [modalError, setModalError] = useState<string | null>(null);
+  const [billingDefaults, setBillingDefaults] = useState<{ companyGstin?: string; companyStateCode?: string; defaultGstRate?: number }>({});
   const [savingClient, setSavingClient] = useState(false);
 
   // tally sync
@@ -117,20 +125,29 @@ export default function InvoicesPage() {
       // Managers may read invoices and clients but not the Tally status, so
       // a refused status call must not blank the whole page. `register` walks
       // every page so invoices beyond the first 200 stay reachable.
-      const [inv, cl, tl] = await Promise.all([
+      // The Tally status check contacts the Tally server, so it runs only
+      // when the Tally tab is opened (see loadTally), not on every page load.
+      const [inv, cl, st] = await Promise.all([
         register<{ invoices: InvoiceRow[] }, "invoices">("/api/invoices", "invoices"),
         api<{ clients: ClientRow[] }>("/api/clients"),
-        api<TallyStatus>("/api/tally/status").catch(() => null),
+        api<{ billing?: { companyGstin?: string; companyStateCode?: string; defaultGstRate?: number } }>("/api/settings").catch(() => null),
       ]);
       setInvoices(inv.invoices);
       setClients(cl.clients);
-      setTally(tl);
+      setBillingDefaults(st?.billing ?? {});
       setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load billing data");
     }
     setLoading(false);
   }, []);
+
+  const loadTally = useCallback(async () => {
+    setTally(await api<TallyStatus>("/api/tally/status").catch(() => null));
+  }, []);
+  useEffect(() => {
+    if (tab === "tally" && isAdmin) void loadTally();
+  }, [tab, isAdmin, loadTally]);
 
   useEffect(() => {
     load();
@@ -145,7 +162,9 @@ export default function InvoicesPage() {
   const subtotal = lines.reduce((a, l) => a + l.qty * l.rate, 0);
   const taxable = Math.max(subtotal - discount, 0);
   const totalGst = lines.reduce((a, l) => a + (l.qty * l.rate * l.gstRate) / 100, 0) * (subtotal > 0 ? taxable / subtotal : 1);
-  const companyStateCode = tally?.config.companyGstin ? tally.config.companyGstin.slice(0, 2) : null;
+  const companyGstin = tally?.config.companyGstin || billingDefaults.companyGstin;
+  const companyStateCode = billingDefaults.companyStateCode || (companyGstin ? companyGstin.slice(0, 2) : null);
+  const defaultGst = billingDefaults.defaultGstRate ?? 18;
   const selectedClient = clients.find((c) => c.id === clientId);
   const clientStateCode = selectedClient ? placeOfSupply(selectedClient) : null;
   const interState = Boolean(companyStateCode && clientStateCode && companyStateCode !== clientStateCode);
@@ -153,16 +172,20 @@ export default function InvoicesPage() {
 
   async function createInvoice() {
     if (!clientId) {
-      setError("Select a client first");
+      setModalError("Select a client first");
       return;
     }
     const valid = lines.filter((l) => l.description.trim() && l.rate > 0);
     if (valid.length === 0) {
-      setError("Add at least one line with a description and rate");
+      setModalError("Add at least one line with a description and rate");
+      return;
+    }
+    if (discount > subtotal) {
+      setModalError("Discount cannot be more than the subtotal");
       return;
     }
     setCreating(true);
-    setError(null);
+    setModalError(null);
     try {
       const res = await post<{ invoice: InvoiceRow }>("/api/invoices", {
         clientId,
@@ -174,52 +197,90 @@ export default function InvoicesPage() {
       });
       setSuccess(`Invoice ${res.invoice.number} created (draft) — ${fmtMoney(res.invoice.total)}`);
       setShowCreate(false);
-      setLines([{ ...emptyLine }]);
+      setLines([{ ...emptyLine, gstRate: defaultGst }]);
       setDiscount(0);
       setNotes("");
       await load();
       setTab("invoices");
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not create invoice");
+      setModalError(e instanceof Error ? e.message : "Could not create invoice");
     }
     setCreating(false);
   }
 
+  function openClient(c?: ClientRow) {
+    setModalError(null);
+    setEditClientId(c?.id ?? null);
+    setClientForm(c ? {
+      code: c.code, name: c.name, type: c.type, gstin: c.gstin ?? "", state: c.state ?? "", city: c.city ?? "",
+      phone: c.phone ?? "", email: c.email ?? "", addressLine1: c.addressLine1 ?? "", pincode: c.pincode ?? "",
+    } : EMPTY_CLIENT);
+    setShowClient(true);
+  }
+
+  function openInvoice() {
+    setModalError(null);
+    setClientId("");
+    setLines([{ ...emptyLine, gstRate: defaultGst }]);
+    setDiscount(0);
+    setNotes("");
+    setShowCreate(true);
+  }
+
   async function saveClient() {
     if (!clientForm.code.trim() || !clientForm.name.trim()) {
-      setError("Client code and name are required");
+      setModalError("Client code and name are required");
       return;
     }
     setSavingClient(true);
-    setError(null);
+    setModalError(null);
+    const body = {
+      name: clientForm.name.trim(),
+      type: clientForm.type,
+      gstin: clientForm.gstin?.trim().toUpperCase() || null,
+      state: clientForm.state || null,
+      city: clientForm.city || null,
+      phone: clientForm.phone || null,
+      email: clientForm.email || null,
+      addressLine1: clientForm.addressLine1 || null,
+      pincode: clientForm.pincode || null,
+    };
     try {
-      await post("/api/clients", {
-        code: clientForm.code.trim().toUpperCase(),
-        name: clientForm.name.trim(),
-        type: clientForm.type,
-        gstin: clientForm.gstin?.trim().toUpperCase() || null,
-        state: clientForm.state || null,
-        city: clientForm.city || null,
-        phone: clientForm.phone || null,
-        email: clientForm.email || null,
-        addressLine1: clientForm.addressLine1 || null,
-        pincode: clientForm.pincode || null,
-      });
-      setSuccess(`Client ${clientForm.code.toUpperCase()} saved — export masters to create the ledger in Tally`);
+      if (editClientId) await patch(`/api/clients/${editClientId}`, body);
+      else await post("/api/clients", { ...body, code: clientForm.code.trim().toUpperCase() });
+      setSuccess(`Client ${clientForm.code.toUpperCase()} saved — export masters to create or update the ledger in Tally`);
       setShowClient(false);
-      setClientForm({ code: "", name: "", type: "CUSTOMER", gstin: "", state: "", city: "", phone: "", email: "", addressLine1: "", pincode: "" });
+      setClientForm(EMPTY_CLIENT);
+      setEditClientId(null);
       await load();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not save client");
+      setModalError(e instanceof Error ? e.message : "Could not save client");
     }
     setSavingClient(false);
   }
+
 
   async function updateInvoiceStatus(id: string, status: string) {
     setError(null);
     try {
       await patch(`/api/invoices/${id}`, { status });
       setSuccess(`Invoice marked ${status.replace("_", " ").toLowerCase()}`);
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Update failed");
+    }
+  }
+
+  async function recordPart(inv: InvoiceRow) {
+    const due = Number(inv.total) - Number(inv.amountPaid);
+    const raw = window.prompt(`Amount received now for ${inv.number} (₹, balance ${due.toFixed(2)}):`);
+    if (raw === null) return;
+    const amount = Number(raw);
+    if (!(amount > 0) || amount > due + 0.001) { setError(`Enter an amount between ₹0.01 and ₹${due.toFixed(2)}`); return; }
+    setError(null);
+    try {
+      await patch(`/api/invoices/${inv.id}`, { amountPaid: Math.round((Number(inv.amountPaid) + amount) * 100) / 100 });
+      setSuccess(`₹${amount.toFixed(2)} recorded against ${inv.number}`);
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Update failed");
@@ -271,7 +332,7 @@ export default function InvoicesPage() {
           (res.educationMode ? " Educational mode: dates were posted on the 1st/2nd/31st; the real invoice date is in each narration." : "") +
           " Verify the import inside Tally.",
       );
-      await load();
+      await Promise.all([load(), loadTally()]);
     } catch (e) {
       const message = e instanceof Error ? e.message : "Sync failed";
       await checkTally(); // refresh missing-ledger hints (clears messages)
@@ -303,7 +364,7 @@ export default function InvoicesPage() {
     try {
       await post("/api/tally/reconcile", { claimId: claim.tallySyncClaimId, invoiceIds: [claim.id], outcome });
       setSuccess(`${claim.number} reconciled as ${outcome === "IMPORTED" ? "imported" : "not imported"}.`);
-      await load();
+      await Promise.all([load(), loadTally()]);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Reconciliation failed");
     }
@@ -329,10 +390,10 @@ export default function InvoicesPage() {
         </div>
         {isAdmin && (
           <div className="flex gap-2">
-            <button onClick={() => setShowCreate(true)} className="flex items-center gap-1.5 rounded-lg bg-brand-600 px-3 py-2 text-sm font-medium text-white hover:bg-brand-700">
+            <button onClick={openInvoice} className="flex items-center gap-1.5 rounded-lg bg-brand-600 px-3 py-2 text-sm font-medium text-white hover:bg-brand-700">
               <Plus size={15} /> New invoice
             </button>
-            <button onClick={() => setShowClient(true)} className="flex items-center gap-1.5 rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50">
+            <button onClick={() => openClient()} className="flex items-center gap-1.5 rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50">
               <Users size={15} /> Add client
             </button>
           </div>
@@ -357,7 +418,7 @@ export default function InvoicesPage() {
             ["clients", "Clients"],
             ["tally", "Tally sync"],
           ] as const
-        ).map(([key, label]) => (
+        ).filter(([key]) => key !== "tally" || isAdmin).map(([key, label]) => (
           <button
             key={key}
             role="tab"
@@ -422,6 +483,9 @@ export default function InvoicesPage() {
                             {isAdmin && ["ISSUED", "PARTIALLY_PAID"].includes(inv.status) && (
                               <button onClick={() => markPaid(inv.id)} className="rounded border border-green-200 bg-green-50 px-2 py-1 text-xs text-green-700 hover:bg-green-100">Mark paid</button>
                             )}
+                            {isAdmin && ["ISSUED", "PARTIALLY_PAID"].includes(inv.status) && (
+                              <button onClick={() => recordPart(inv)} className="rounded border border-slate-200 px-2 py-1 text-xs text-slate-600 hover:bg-slate-50">Part payment</button>
+                            )}
                             {isAdmin && inv.status === "ISSUED" && (
                               <button onClick={() => updateInvoiceStatus(inv.id, "CANCELLED")} className="rounded border border-red-200 bg-red-50 px-2 py-1 text-xs text-red-700 hover:bg-red-100">Cancel</button>
                             )}
@@ -429,7 +493,14 @@ export default function InvoicesPage() {
                               <button
                                 onClick={async () => {
                                   if (confirm(`Delete draft ${inv.number}?`)) {
-                                    await del(`/api/invoices/${inv.id}`).catch((e) => setError(e instanceof Error ? e.message : "Delete failed"));
+                                    setError(null);
+                                    setSuccess(null);
+                                    try {
+                                      await del(`/api/invoices/${inv.id}`);
+                                      setSuccess(`Draft ${inv.number} deleted`);
+                                    } catch (e) {
+                                      setError(e instanceof Error ? e.message : "Delete failed");
+                                    }
                                     await load();
                                   }
                                 }}
@@ -482,6 +553,11 @@ export default function InvoicesPage() {
                       <td className="py-2 pr-3 text-slate-500">{c.state || "—"}</td>
                       <td className="py-2">
                         {isAdmin && (
+                          <button onClick={() => openClient(c)} className="mr-1.5 rounded border border-slate-200 px-2 py-1 text-xs text-slate-600 hover:bg-slate-50">
+                            Edit
+                          </button>
+                        )}
+                        {isAdmin && (
                           <button onClick={() => removeClient(c)} className="rounded border border-red-200 bg-red-50 px-2 py-1 text-xs text-red-700 hover:bg-red-100">
                             Delete
                           </button>
@@ -496,6 +572,7 @@ export default function InvoicesPage() {
         </Card>
       )}
 
+      {tab === "tally" && isAdmin && !tally && <Card title="Tally sync"><Spinner /></Card>}
       {tab === "tally" && tally && (
         <div className="space-y-3">
           <div className="grid gap-3 md:grid-cols-2">
@@ -619,6 +696,7 @@ export default function InvoicesPage() {
       {/* Create invoice modal */}
       <Modal open={showCreate} onClose={() => setShowCreate(false)} title="New invoice" wide>
         <div className="space-y-3">
+          {modalError && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{modalError}</p>}
           <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
             <Field label="Client">
               <select value={clientId} onChange={(e) => setClientId(e.target.value)} className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm">
@@ -707,7 +785,7 @@ export default function InvoicesPage() {
                 </div>
               </div>
             ))}
-            <button onClick={() => setLines([...lines, { ...emptyLine }])} className="text-xs font-medium text-brand-600 hover:text-brand-700">
+            <button onClick={() => setLines([...lines, { ...emptyLine, gstRate: defaultGst }])} className="text-xs font-medium text-brand-600 hover:text-brand-700">
               + Add line
             </button>
           </div>
@@ -743,11 +821,12 @@ export default function InvoicesPage() {
       </Modal>
 
       {/* Add client modal */}
-      <Modal open={showClient} onClose={() => setShowClient(false)} title="Add client (Tally ledger master)" wide>
+      <Modal open={showClient} onClose={() => setShowClient(false)} title={editClientId ? "Edit client (Tally ledger master)" : "Add client (Tally ledger master)"} wide>
         <div className="space-y-3">
+          {modalError && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{modalError}</p>}
           <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
             <Field label="Ledger code" hint="Short, no spaces — becomes the Tally ledger name">
-              <input value={clientForm.code} onChange={(e) => setClientForm({ ...clientForm, code: e.target.value })} placeholder="ACME-IND" className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm" />
+              <input value={clientForm.code} readOnly={!!editClientId} onChange={(e) => setClientForm({ ...clientForm, code: e.target.value })} placeholder="ACME-IND" className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm" />
             </Field>
             <Field label="Name">
               <input value={clientForm.name} onChange={(e) => setClientForm({ ...clientForm, name: e.target.value })} placeholder="Acme Industries Pvt Ltd" className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm" />

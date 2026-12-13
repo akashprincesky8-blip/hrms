@@ -82,7 +82,7 @@ export const POST = handle(async (req: Request) => {
   await db.$transaction(async (tx) => {
     await tx.user.update({
       where: { id: employee.user!.id },
-      data: { pinHash, pinSetAt: new Date(), tokenVersion: { increment: 1 } },
+      data: { pinHash, pinSetAt: new Date() },
     });
     await writeAudit({
       companyId: session.companyId,
@@ -112,8 +112,8 @@ export const DELETE = handle(async (req: Request) => {
   await db.$transaction(async (tx) => {
     await tx.user.update({
       where: { id: employee.user!.id },
-      // Bumping tokenVersion also ends any session already open on the terminal.
-      data: { pinHash: null, pinSetAt: null, tokenVersion: { increment: 1 } },
+      // Clearing the PIN also ends any session already open on the terminal.
+      data: { pinHash: null, pinSetAt: null },
     });
     await writeAudit({
       companyId: session.companyId,

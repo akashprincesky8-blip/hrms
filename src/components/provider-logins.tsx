@@ -38,8 +38,13 @@ export default function ProviderLogins({ canManage }: { canManage: boolean }) {
     }
   }, []);
 
+  // Reload when the tab regains focus, so a provider just added above shows up.
   useEffect(() => {
     void load();
+    const refresh = () => { if (document.visibilityState === "visible") void load(); };
+    window.addEventListener("focus", refresh);
+    window.addEventListener("hrms:contractors-changed", refresh);
+    return () => { window.removeEventListener("focus", refresh); window.removeEventListener("hrms:contractors-changed", refresh); };
   }, [load]);
 
   async function run(key: string, fn: () => Promise<void>) {

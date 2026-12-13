@@ -48,6 +48,9 @@ interface Policy {
   compOffEnabled: boolean;
   compOffRate: number;
   compOffExpiryDays: number;
+  /** A "CO" leave type exists to receive the credit. */
+  compOffLeaveType?: boolean;
+  dayMinutes?: number;
 }
 
 export default function HourExtensionPanel({ self = false }: { self?: boolean }) {
@@ -70,7 +73,9 @@ export default function HourExtensionPanel({ self = false }: { self?: boolean })
     try {
       const [data, today] = await Promise.all([
         api<{ rows: Row[]; isApprover: boolean; policy: Policy }>(`/api/attendance/hour-extension?month=${month}`),
-        self ? api<Eligibility>("/api/attendance/hour-extension", { method: "PATCH" }) : Promise.resolve(null),
+        // Everyone with an employee profile can ask for their own extra time,
+        // also from the main Attendance page (not only the punch app).
+        api<Eligibility>("/api/attendance/hour-extension", { method: "PATCH" }).catch(() => null),
       ]);
       setRows(data.rows);
       setIsApprover(data.isApprover);
@@ -81,7 +86,7 @@ export default function HourExtensionPanel({ self = false }: { self?: boolean })
       setError(e instanceof Error ? e.message : "Could not load extra-time requests");
     }
     setLoading(false);
-  }, [month, self]);
+  }, [month]);
 
   useEffect(() => {
     void load();
@@ -138,14 +143,14 @@ export default function HourExtensionPanel({ self = false }: { self?: boolean })
         {msg && <p className="rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{msg}</p>}
         {error && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
 
-        {self && eligible && (
+        {eligible && (self || eligible.eligible || eligible.existing) && (
           <div className={`rounded-lg p-3 text-sm ${eligible.eligible ? "bg-amber-50 text-amber-900" : "bg-slate-50 text-slate-600"}`}>
             <div className="flex flex-wrap items-center gap-2">
               <AlarmClock size={16} />
               {eligible.eligible ? (
                 <>
                   <span>
-                    You worked <b>{fmtMinutes(eligible.extraMinutes)}</b> beyond your shift closing today.
+                    You worked <b>{fmtMinutes(eligible.extraMinutes)}</b> beyond your shift closing on {fmtDate(eligible.date)}.
                   </span>
                   <button className="btn-primary ml-auto" onClick={() => { setRequestOpen(true); setReason(""); }}>
                     Request this extra time
@@ -153,7 +158,7 @@ export default function HourExtensionPanel({ self = false }: { self?: boolean })
                 </>
               ) : eligible.existing ? (
                 <span>
-                  Today&apos;s extra-time request is <Badge tone={statusTone(eligible.existing.status)}>{eligible.existing.status}</Badge>{" "}
+                  Your extra-time request for {fmtDate(eligible.date)} is <Badge tone={statusTone(eligible.existing.status)}>{eligible.existing.status}</Badge>{" "}
                   {eligible.existing.status === "APPROVED" && <>· {fmtMinutes(eligible.existing.approvedMinutes)} approved</>}
                 </span>
               ) : (
@@ -297,7 +302,12 @@ export default function HourExtensionPanel({ self = false }: { self?: boolean })
                   />
                 </Field>
                 {policy?.compOffEnabled && (
-                  <Field label="Of which compensatory off (minutes)" hint={`The rest is paid at the applicable overtime rate; comp-off expires in ${policy.compOffExpiryDays} days`}>
+                  <Field
+                    label="Of which compensatory off (minutes)"
+                    hint={policy.compOffLeaveType === false
+                      ? "No Comp Off leave type (code CO) is set up in Settings → Leave types, so comp-off cannot be credited — approve the time as paid overtime."
+                      : `Credited to the employee's Comp Off (CO) leave balance in tenths of a day${policy.dayMinutes ? ` (1 day = ${policy.dayMinutes} min × rate ${policy.compOffRate})` : ""}; the rest is paid at the applicable overtime rate.`}
+                  >
                     <input
                       type="number"
                       className="input"

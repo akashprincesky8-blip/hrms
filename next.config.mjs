@@ -1,6 +1,8 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   output: "standalone",
+  // Lets a second production build (e.g. for Lighthouse) live beside a running dev server.
+  ...(process.env.NEXT_DIST_DIR ? { distDir: process.env.NEXT_DIST_DIR } : {}),
   reactStrictMode: true,
   // Keep runtime-resolving packages outside the bundler: the AI SDK reads its
   // config file at runtime; pdfkit/fontkit load AFM font metrics from disk.
@@ -33,7 +35,8 @@ const nextConfig = {
           { key: "X-Frame-Options", value: "DENY" },
           { key: "X-Content-Type-Options", value: "nosniff" },
           { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
-          { key: "Permissions-Policy", value: "camera=(), microphone=(), payment=(), geolocation=(self)" },
+          // Camera stays same-origin: face enrolment and the kiosk need it.
+          { key: "Permissions-Policy", value: "camera=(self), microphone=(), payment=(), geolocation=(self)" },
         ],
       },
       {

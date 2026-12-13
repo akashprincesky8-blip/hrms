@@ -55,11 +55,13 @@ export const POST = handle(async (req: Request) => {
 
   const passwordOk = await bcrypt.compare(
     body.data.password,
-    user?.isActive && !user.company?.isSuspended ? user.passwordHash : DUMMY_PASSWORD_HASH,
+    user?.isActive ? user.passwordHash : DUMMY_PASSWORD_HASH,
   );
-  if (!user?.isActive || user.company?.isSuspended || !passwordOk) {
+  if (!user?.isActive || !passwordOk) {
     return jsonError("Invalid email or password", 401);
   }
+  // Only someone who knows the password learns the organization is suspended.
+  if (user.company?.isSuspended) return jsonError("Your organization's access is suspended. Contact your administrator or Nypun support.", 403);
 
   await Promise.all([releaseRateLimit(ipKey, ipLimit.windowStart), releaseRateLimit(emailKey, emailLimit.windowStart)]);
   await db.$transaction(async (tx) => {

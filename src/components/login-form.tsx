@@ -118,7 +118,7 @@ export default function LoginForm() {
             </div>
           )}
 
-          <p className="flex items-center justify-center gap-1.5 text-center text-[11px] text-slate-400">
+          <p className="flex items-center justify-center gap-1.5 text-center text-[11px] text-slate-500">
             <Smartphone size={12} /> Installable PWA — works offline, add to home screen
           </p>
         </form>

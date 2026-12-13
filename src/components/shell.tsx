@@ -16,18 +16,24 @@ import {
   FileBarChart,
   Settings,
   LogOut,
+  KeyRound,
   Menu,
   X,
-  Download,
+  MoreHorizontal,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { PwaRegister } from "./pwa-register";
+import { PwaRegister, InstallButton, NetworkStatus, SyncStatus, PushToggle, clearDeviceData } from "./pwa-register";
 import { toast } from "./ui";
 import dynamic from "next/dynamic";
 
 // Floating AI widget: load after first paint so it stays off the critical
 // bundle every page pays for.
-const AiAssistant = dynamic(() => import("./ai-assistant").then((m) => m.AiAssistant), { ssr: false });
+// If its chunk can't load (offline before first use), render nothing instead
+// of letting a ChunkLoadError take down the whole page.
+const AiAssistant = dynamic(
+  () => import("./ai-assistant").then((m) => m.AiAssistant).catch(() => function AiUnavailable() { return null; }),
+  { ssr: false },
+);
 
 export interface SessionUser {
   name: string;
@@ -49,6 +55,7 @@ const NAV = [
   { href: "/shifts", label: "Shifts", icon: CalendarRange, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   { href: "/leave", label: "Leave", icon: CalendarDays, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   { href: "/payroll", label: "Payroll", icon: Banknote, roles: ["ADMIN", "HR"] },
+  { href: "/payroll", label: "My payslips", icon: Banknote, roles: ["MANAGER", "EMPLOYEE"] },
   { href: "/invoices", label: "Invoices & Tally", icon: Receipt, roles: ["ADMIN", "HR", "MANAGER"] },
   { href: "/employees", label: "Employees", icon: Users, roles: ["ADMIN", "HR", "MANAGER"] },
   // Only shown when the platform administrator enabled the labour module for
@@ -62,39 +69,73 @@ const NAV = [
   { href: "/settings", label: "Settings", icon: Settings, roles: ["ADMIN", "HR"] },
 ];
 
-type BeforeInstallPromptEvent = Event & { prompt: () => Promise<void> };
+/** Mobile bottom bar: the most used screens per role, plus "More" for the full menu. */
+const BOTTOM: Record<string, string[]> = {
+  EMPLOYEE: ["/dashboard", "/attendance", "/leave", "/payroll"],
+  MANAGER: ["/dashboard", "/attendance", "/leave", "/overtime"],
+  HR: ["/dashboard", "/attendance", "/leave", "/employees"],
+  ADMIN: ["/dashboard", "/attendance", "/employees", "/payroll"],
+};
 
 export function AppShell({ user, children }: { user: SessionUser; children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const [open, setOpen] = useState(false);
-  const [installEvt, setInstallEvt] = useState<BeforeInstallPromptEvent | null>(null);
+  const items = NAV.filter((n) => n.roles.includes(user.role) && (!("module" in n && n.module) || user.modules?.contractors));
+  const isProvider = user.role === "CONTRACTOR";
+  const bottom = (BOTTOM[user.role] ?? []).map((href) => items.find((n) => n.href === href)).filter((n): n is (typeof items)[number] => !!n);
 
+  // Desktop shortcuts: Alt+1…9 opens the n-th menu item.
   useEffect(() => {
-    const handler = (e: Event) => {
-      e.preventDefault();
-      setInstallEvt(e as BeforeInstallPromptEvent);
+    const onKey = (e: KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey || !/^[1-9]$/.test(e.key)) return;
+      const target = items[Number(e.key) - 1];
+      if (target) { e.preventDefault(); router.push(target.href); }
     };
-    window.addEventListener("beforeinstallprompt", handler);
-    return () => window.removeEventListener("beforeinstallprompt", handler);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [items, router]);
+
+  // Number fields: a cleared controlled field snaps back to "0", so typing
+  // produced "022". Select the value on focus and drop leading zeros as typed.
+  useEffect(() => {
+    const isNumber = (t: EventTarget | null): t is HTMLInputElement => t instanceof HTMLInputElement && t.type === "number";
+    const onFocus = (e: FocusEvent) => { if (isNumber(e.target)) e.target.select(); };
+    const onInput = (e: Event) => {
+      if (!isNumber(e.target)) return;
+      const v = e.target.value;
+      if (/^-?0\d/.test(v)) e.target.value = v.replace(/^(-?)0+(?=\d)/, "$1");
+    };
+    window.addEventListener("focusin", onFocus, true);
+    window.addEventListener("input", onInput, true); // capture: runs before React reads the value
+    return () => { window.removeEventListener("focusin", onFocus, true); window.removeEventListener("input", onInput, true); };
   }, []);
 
+  // App icon badge = unread notifications (where the platform supports it).
+  useEffect(() => {
+    const nav = navigator as Navigator & { setAppBadge?: (n?: number) => Promise<void>; clearAppBadge?: () => Promise<void> };
+    if (!nav.setAppBadge || isProvider) return;
+    fetch("/api/notifications?unread=true").then((r) => (r.ok ? r.json() : null)).then((d: { unreadCount?: number } | null) => {
+      if (!d) return;
+      if (d.unreadCount) nav.setAppBadge?.(d.unreadCount).catch(() => {});
+      else nav.clearAppBadge?.().catch(() => {});
+    }).catch(() => {});
+  }, [pathname, isProvider]);
+
   async function logout() {
-    // A failed sign-out must be visible: navigating anyway would just bounce
-    // straight back to the dashboard on the still-valid cookie.
+    // Forget this device's push subscription and offline data while the
+    // session still exists, then end the session.
+    await clearDeviceData();
     const response = await fetch("/api/auth/logout", { method: "POST" }).catch(() => null);
     if (!response?.ok) {
+      // A failed sign-out must be visible: navigating anyway would just bounce
+      // straight back to the dashboard on the still-valid cookie.
       toast.error("Sign-out failed. Check your connection and try again.");
       return;
     }
-    navigator.serviceWorker?.controller?.postMessage({ type: "PURGE_PRIVATE_DATA" });
-    if ("caches" in window) await caches.keys().then((keys) => Promise.all(keys.map((key) => caches.delete(key))));
     router.replace("/login");
     router.refresh();
   }
-
-  const items = NAV.filter((n) => n.roles.includes(user.role) && (!("module" in n && n.module) || user.modules?.contractors));
-  const isProvider = user.role === "CONTRACTOR";
 
   const sidebar = (
     <div className="flex h-full flex-col">
@@ -108,11 +149,14 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
       <nav className="flex-1 space-y-1 overflow-y-auto px-2">
         {items.map((n) => {
           const active = pathname.startsWith(n.href);
+          const index = items.indexOf(n);
           return (
             <Link
               key={n.href}
               href={n.href}
               onClick={() => setOpen(false)}
+              aria-current={active ? "page" : undefined}
+              title={index < 9 ? `${n.label} (Alt+${index + 1})` : n.label}
               className={cn(
                 "flex items-center gap-3 rounded-lg px-3 py-2 text-sm transition",
                 active ? "bg-white/15 font-semibold text-white" : "text-brand-100 hover:bg-white/10"
@@ -125,19 +169,22 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
         })}
       </nav>
       <div className="border-t border-white/10 p-3">
-        {!isProvider && installEvt && (
-          <button
-            onClick={() => installEvt.prompt()}
-            className="mb-2 flex w-full items-center gap-2 rounded-lg bg-accent/20 px-3 py-2 text-xs font-medium text-amber-200 hover:bg-accent/30"
-          >
-            <Download size={14} /> Install app (PWA)
-          </button>
+        {!isProvider && (
+          <InstallButton className="mb-2 flex w-full items-center gap-2 rounded-lg bg-accent/20 px-3 py-2 text-xs font-medium text-amber-200 hover:bg-accent/30" />
         )}
+        <div className="mb-2 px-1"><SyncStatus owner={user.email} dark /></div>
         <p className="px-3 text-xs font-medium text-white">{user.name}</p>
         <p className="px-3 text-[10px] text-brand-200">{user.role}</p>
+        <Link
+          href="/change-password"
+          className="mt-2 flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-brand-100 hover:bg-white/10"
+        >
+          <KeyRound size={15} /> Change password
+        </Link>
+        {!isProvider && <PushToggle className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-brand-100 hover:bg-white/10 disabled:opacity-60" />}
         <button
           onClick={logout}
-          className="mt-2 flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-brand-100 hover:bg-white/10"
+          className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-brand-100 hover:bg-white/10"
         >
           <LogOut size={15} /> Sign out
         </button>
@@ -146,20 +193,20 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
   );
 
   return (
-    <div className="flex min-h-screen">
+    <div className="flex min-h-[100dvh]">
       <PwaRegister />
-      {/* Desktop sidebar */}
-      <aside className="hidden w-60 flex-col bg-gradient-to-b from-brand-800 to-brand-900 md:flex">
+      {/* Desktop sidebar: stays in view while the page scrolls */}
+      <aside className="sticky top-0 hidden h-[100dvh] w-60 shrink-0 flex-col bg-gradient-to-b from-brand-800 to-brand-900 md:flex">
         {sidebar}
       </aside>
 
-      {/* Mobile sidebar */}
+      {/* Mobile menu (drawer) */}
       {open && (
-        <div className="fixed inset-0 z-40 md:hidden">
+        <div className="fixed inset-0 z-50 md:hidden" role="dialog" aria-modal="true" aria-label="Menu">
           <div className="absolute inset-0 bg-slate-900/60" onClick={() => setOpen(false)} />
-          <aside className="absolute left-0 top-0 h-full w-64 bg-gradient-to-b from-brand-800 to-brand-900">
-            <button type="button" aria-label="Close menu" className="absolute right-3 top-4 text-white/70" onClick={() => setOpen(false)}>
-              <X size={18} />
+          <aside className="absolute left-0 top-0 h-full w-72 max-w-[85vw] bg-gradient-to-b from-brand-800 to-brand-900 pb-[env(safe-area-inset-bottom)] pt-[env(safe-area-inset-top)]">
+            <button type="button" aria-label="Close menu" className="absolute right-2 top-[calc(env(safe-area-inset-top)+0.5rem)] grid h-11 w-11 place-items-center text-white/80" onClick={() => setOpen(false)}>
+              <X size={20} />
             </button>
             {sidebar}
           </aside>
@@ -169,18 +216,41 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
       {/* min-w-0 lets wide tables scroll inside their cards instead of
           stretching the whole layout past the viewport on mobile. */}
       <div className="min-w-0 flex-1">
-        <header className="sticky top-0 z-30 flex items-center justify-between border-b border-slate-200 bg-white/90 px-4 py-3 backdrop-blur md:hidden">
-          <button type="button" aria-label="Open menu" aria-expanded={open} onClick={() => setOpen(true)} className="rounded p-1 hover:bg-slate-100">
+        <NetworkStatus />
+        <header className="sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-slate-200 bg-white/90 px-2 pb-1 pt-[calc(env(safe-area-inset-top)+0.25rem)] backdrop-blur md:hidden">
+          <button type="button" aria-label="Open menu" aria-expanded={open} onClick={() => setOpen(true)} className="grid h-11 w-11 place-items-center rounded-lg hover:bg-slate-100">
             <Menu size={20} />
           </button>
-          <p className="text-sm font-bold text-brand-800">Nypun HRMS</p>
-          <button type="button" aria-label="Sign out" onClick={logout} className="rounded p-1 hover:bg-slate-100">
-            <LogOut size={18} />
-          </button>
+          <p className="truncate text-sm font-bold text-brand-800">Nypun HRMS</p>
+          <div className="flex items-center gap-1">
+            <SyncStatus owner={user.email} />
+            <button type="button" aria-label="Sign out" onClick={logout} className="grid h-11 w-11 place-items-center rounded-lg hover:bg-slate-100">
+              <LogOut size={18} />
+            </button>
+          </div>
         </header>
-        <main className="mx-auto max-w-6xl p-4 md:p-6">{children}</main>
+        <main className={cn("mx-auto max-w-6xl p-4 md:p-6", bottom.length > 0 && "pb-[calc(env(safe-area-inset-bottom)+5.5rem)] md:pb-6")}>{children}</main>
         <AiAssistant role={user.role} />
       </div>
+
+      {/* Mobile bottom navigation */}
+      {bottom.length > 0 && (
+        <nav aria-label="Quick navigation" className="fixed inset-x-0 bottom-0 z-40 grid border-t border-slate-200 bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur md:hidden" style={{ gridTemplateColumns: `repeat(${bottom.length + 1}, minmax(0, 1fr))` }}>
+          {bottom.map((n) => {
+            const active = pathname.startsWith(n.href);
+            return (
+              <Link key={n.href} href={n.href} aria-current={active ? "page" : undefined} className={cn("flex min-h-[56px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium", active ? "text-brand-700" : "text-slate-500")}>
+                <n.icon size={20} />
+                <span className="max-w-full truncate px-1">{n.label}</span>
+              </Link>
+            );
+          })}
+          <button type="button" onClick={() => setOpen(true)} className="flex min-h-[56px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium text-slate-500">
+            <MoreHorizontal size={20} />
+            More
+          </button>
+        </nav>
+      )}
     </div>
   );
 }

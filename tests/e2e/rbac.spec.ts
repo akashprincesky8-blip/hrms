@@ -20,8 +20,8 @@ test.describe("RBAC (employee role)", () => {
 
   test("employee sees no Invoices nav item and Settings is hidden", async ({ page }) => {
     await page.goto("/dashboard");
-    await expect(page.locator("aside").getByText("Invoices")).toHaveCount(0);
-    await expect(page.locator("aside").getByText("Settings")).toHaveCount(0);
+    await expect(page.locator("aside").getByRole("link", { name: /Invoices/ })).toHaveCount(0);
+    await expect(page.locator("aside").getByRole("link", { name: /^Settings/ })).toHaveCount(0);
   });
 
   test("employee opening a restricted page by URL lands on the dashboard", async ({ page }) => {

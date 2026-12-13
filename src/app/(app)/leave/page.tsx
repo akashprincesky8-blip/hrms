@@ -2,9 +2,13 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { CalendarDays, Plus, Check, X } from "lucide-react";
-import { api, post, patch } from "@/lib/client";
+import { api, patch } from "@/lib/client";
 import { Card, Badge, Spinner, Modal, Field, EmptyState, statusTone } from "@/components/ui";
 import { fmtDate, todayISO } from "@/lib/utils";
+import { submitOrQueue, saveDraft, loadDraft, clearDraft, QUEUE_EVENT } from "@/lib/offline";
+
+const DRAFT = "leave-apply";
+const blankForm = () => ({ leaveTypeId: "", startDate: todayISO(), endDate: todayISO(), isHalfDay: false, reason: "" });
 
 interface LeaveType { id: string; name: string; code: string; annualQuota: string; isPaid: boolean; requiresDocument: boolean }
 interface Balance { id: string; year: number; entitled: string; used: string; pending: string; carriedForward: string; leaveType: LeaveType }
@@ -33,8 +37,10 @@ export default function LeavePage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
-  const [form, setForm] = useState({ leaveTypeId: "", startDate: todayISO(), endDate: todayISO(), isHalfDay: false, reason: "" });
+  const [form, setForm] = useState(blankForm);
   const [msg, setMsg] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -56,17 +62,41 @@ export default function LeavePage() {
 
   useEffect(() => {
     load();
+    // Offline applications that reach the server show up in the list.
+    const onQueue = () => { if (navigator.onLine) void load(); };
+    window.addEventListener(QUEUE_EVENT, onQueue);
+    return () => window.removeEventListener(QUEUE_EVENT, onQueue);
   }, [load]);
 
-  async function apply() {
+  // Keep an unfinished application on this device (cleared on sign-out).
+  useEffect(() => {
+    if (!open) return;
+    const t = setTimeout(() => void saveDraft(DRAFT, { ...form, isHalfDay: String(form.isHalfDay) }).catch(() => {}), 400);
+    return () => clearTimeout(t);
+  }, [form, open]);
+
+  async function openApply() {
     setMsg(null);
+    const d = await loadDraft(DRAFT).catch(() => null);
+    if (d) setForm({ leaveTypeId: d.leaveTypeId ?? "", startDate: d.startDate || todayISO(), endDate: d.endDate || todayISO(), isHalfDay: d.isHalfDay === "true", reason: d.reason ?? "" });
+    setOpen(true);
+  }
+
+  async function apply() {
+    if (busy) return;
+    setMsg(null);
+    setBusy(true);
     try {
-      await post("/api/leave", form);
+      const result = await submitOrQueue("/api/leave", form, "Leave application");
       setOpen(false);
-      setForm({ leaveTypeId: "", startDate: todayISO(), endDate: todayISO(), isHalfDay: false, reason: "" });
-      await load();
+      setForm(blankForm());
+      await clearDraft(DRAFT).catch(() => {});
+      setNotice(result.queued ? "You're offline: the leave application is saved on this device and will be sent when you reconnect. It is not submitted yet." : null);
+      if (!result.queued) await load();
     } catch (e) {
       setMsg(e instanceof Error ? e.message : "Failed");
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -99,10 +129,11 @@ export default function LeavePage() {
           <h1 className="text-xl font-bold text-slate-800">Leave</h1>
           <p className="text-sm text-slate-500">Balances, applications and approvals</p>
         </div>
-        <button className="btn-primary" onClick={() => setOpen(true)}><Plus size={15} /> Apply leave</button>
+        <button className="btn-primary" onClick={openApply}><Plus size={15} /> Apply leave</button>
       </div>
 
       {error && <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600">{error}</p>}
+      {notice && <p role="status" className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800">{notice}</p>}
 
       {/* Balances */}
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -168,12 +199,15 @@ export default function LeavePage() {
               <tbody className="divide-y divide-slate-50">
                 {requests.map((r) => (
                   <tr key={r.id} className="hover:bg-slate-50/60">
-                    {isApprover && <td className="td font-medium">{r.employee?.firstName} {r.employee?.lastName}</td>}
+                    {isApprover && <td className="td font-medium">{r.employeeId === viewerEmployeeId ? "You" : <>{r.employee?.firstName} {r.employee?.lastName}</>}</td>}
                     <td className="td"><Badge tone="brand">{r.leaveType.code}</Badge></td>
                     <td className="td">{fmtDate(r.startDate)}</td>
                     <td className="td">{fmtDate(r.endDate)}</td>
                     <td className="td">{r.days}</td>
-                    <td className="td"><Badge tone={statusTone(r.status)}>{r.status}</Badge></td>
+                    <td className="td">
+                      <Badge tone={statusTone(r.status)}>{r.status}</Badge>
+                      {isApprover && r.status === "PENDING" && r.employeeId === viewerEmployeeId && <span className="ml-1 text-[11px] text-slate-500">waiting for review</span>}
+                    </td>
                     <td className="td max-w-[180px] truncate text-xs text-slate-500">{r.reason}</td>
                     <td className="td">
                       {((r.status === "PENDING" && r.employeeId === viewerEmployeeId) || (r.status === "APPROVED" && canReverseApproved)) && (
@@ -197,6 +231,11 @@ export default function LeavePage() {
               {types.map((t) => <option key={t.id} value={t.id}>{t.name} ({t.code})</option>)}
             </select>
           </Field>
+          {types.find((t) => t.id === form.leaveTypeId)?.requiresDocument && (
+            <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
+              This leave type needs a supporting document (e.g. a medical certificate). Submit the document to HR; it is verified before approval.
+            </p>
+          )}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <Field label="From"><input type="date" className="input" value={form.startDate} onChange={(e) => setForm({ ...form, startDate: e.target.value, endDate: e.target.value > form.endDate ? e.target.value : form.endDate })} /></Field>
             <Field label="To"><input type="date" className="input" value={form.endDate} onChange={(e) => setForm({ ...form, endDate: e.target.value })} /></Field>
@@ -208,7 +247,7 @@ export default function LeavePage() {
           {msg && <p className="text-xs text-red-600">{msg}</p>}
           <div className="flex justify-end gap-2">
             <button className="btn-secondary" onClick={() => setOpen(false)}>Cancel</button>
-            <button className="btn-primary" onClick={apply} disabled={!form.leaveTypeId || form.reason.length < 3}>Submit</button>
+            <button className="btn-primary" onClick={apply} disabled={busy || !form.leaveTypeId || form.reason.length < 3}>{busy ? "Sending…" : "Submit"}</button>
           </div>
         </div>
       </Modal>

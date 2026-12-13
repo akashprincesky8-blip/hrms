@@ -96,7 +96,7 @@ export const POST = handle(async (req: Request) => {
       await tx.user.update({
         where: { id: employee.userId! },
         // Bumps the token version: any forgotten-PIN session elsewhere ends now.
-        data: { pinHash, pinSetAt: new Date(), tokenVersion: { increment: 1 } },
+        data: { pinHash, pinSetAt: new Date() },
       });
       await writeAudit({
         companyId: employee.companyId,

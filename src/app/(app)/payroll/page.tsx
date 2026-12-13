@@ -211,7 +211,7 @@ export default function PayrollPage() {
                   <th className="th">Paid days</th>
                   <th className="th">Gross</th>
                   <th className="th">OT pay</th>
-                  <th className="th">Late/LOP</th>
+                  <th className="th">Late deduction</th>
                   <th className="th">Deductions</th>
                   <th className="th">Net pay</th>
                   <th className="th"></th>
@@ -268,7 +268,7 @@ export default function PayrollPage() {
                   </tr>
                 </tbody>
               </table>
-              <p className="text-[11px] text-slate-400">Generated {fmtInstantDate(selected.payrollRun?.processedAt ?? new Date())} · statutory deductions as per company payroll rules</p>
+              <p className="text-[11px] text-slate-500">Generated {fmtInstantDate(selected.payrollRun?.processedAt ?? new Date())} · statutory deductions as per company payroll rules</p>
             </div>
             <div className="flex justify-end print:hidden">
               <button className="btn-secondary" onClick={printPayslip}><Printer size={14} /> Print / Save PDF</button>

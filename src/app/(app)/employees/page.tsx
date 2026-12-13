@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { UserPlus, Pencil, Search, Eye, UserMinus, Download, KeyRound, Copy } from "lucide-react";
 import { api, post, patch, del, downloadCsv } from "@/lib/client";
 import { Card, Badge, Spinner, Modal, Field, EmptyState, statusTone } from "@/components/ui";
@@ -48,6 +48,12 @@ const EMPTY = {
   departmentId: "", designationId: "", locationId: "", defaultShiftId: "",
   employmentType: "PERMANENT", baseSalary: 0, createLogin: true,
 };
+// Edited only from the Edit dialog (the list does not carry them).
+const EMPTY_EXTRA = {
+  managerId: "", gender: "", dateOfBirth: "",
+  bankName: "", bankAccount: "", bankIfsc: "", panNumber: "", uanNumber: "", pfNumber: "", esiNumber: "",
+};
+type Extra = typeof EMPTY_EXTRA;
 
 const STATUSES = ["ACTIVE", "ON_LEAVE", "SUSPENDED", "EXITED"];
 
@@ -64,10 +70,15 @@ export default function EmployeesPage() {
   const [error, setError] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [editEmp, setEditEmp] = useState<Employee | null>(null);
+  const [managerOptions, setManagerOptions] = useState<Employee[]>([]);
   const [detail, setDetail] = useState<EmployeeDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const detailRequest = useRef(0);
   const [canEdit,setCanEdit] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [viewerEmail, setViewerEmail] = useState("");
+  const [extra, setExtra] = useState<Extra>(EMPTY_EXTRA);
+  const [original, setOriginal] = useState<Record<string, unknown>>({});
   const [newLogin, setNewLogin] = useState<{ email: string; password: string } | null>(null);
   const [copied, setCopied] = useState(false);
   const [form, setForm] = useState(EMPTY);
@@ -99,10 +110,11 @@ export default function EmployeesPage() {
       setDesignations(meta.designations);
       const shiftData = await api<{ shiftTypes: ShiftType[] }>("/api/shifts");
       setShifts(shiftData.shiftTypes);
-      const settings = await api<{ company: { locations: Location[] }; viewer: { role: string } }>("/api/settings");
+      const settings = await api<{ company: { locations: Location[] }; viewer: { role: string; email?: string } }>("/api/settings");
       setLocations(settings.company?.locations ?? []);
       setCanEdit(["ADMIN","HR"].includes(settings.viewer.role));
       setIsAdmin(settings.viewer?.role === "ADMIN");
+      setViewerEmail((settings.viewer?.email ?? "").toLowerCase());
       setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load");
@@ -122,29 +134,64 @@ export default function EmployeesPage() {
     setAddOpen(true);
   }
 
-  function openEdit(e: Employee) {
-    setForm({
+  // Everything the Edit dialog can send, as it was when the dialog opened.
+  function editPayload(f: typeof EMPTY, x: Extra, status: string) {
+    return {
+      firstName: f.firstName, lastName: f.lastName, phone: f.phone,
+      departmentId: f.departmentId || null, designationId: f.designationId || null,
+      locationId: f.locationId || null, defaultShiftId: f.defaultShiftId || null,
+      employmentType: f.employmentType, baseSalary: Number(f.baseSalary), status,
+      managerId: x.managerId || null, gender: x.gender || undefined, dateOfBirth: x.dateOfBirth || undefined,
+      bankName: x.bankName, bankAccount: x.bankAccount, bankIfsc: x.bankIfsc,
+      panNumber: x.panNumber, uanNumber: x.uanNumber, pfNumber: x.pfNumber, esiNumber: x.esiNumber,
+    } as Record<string, unknown>;
+  }
+
+  async function openEdit(e: Employee) {
+    const base = {
       firstName: e.firstName, lastName: e.lastName, email: e.email, phone: e.phone ?? "",
       employeeCode: e.employeeCode, dateOfJoining: e.dateOfJoining?.slice(0, 10) ?? "",
       departmentId: e.department?.id ?? "", designationId: e.designation?.id ?? "",
       locationId: e.location?.id ?? "", defaultShiftId: e.defaultShift?.id ?? "",
       employmentType: e.employmentType, baseSalary: Number(e.baseSalary), createLogin: false,
-    });
+    };
+    setForm(base);
     setEditStatus(e.status);
     setMsg(null);
+    let x: Extra = EMPTY_EXTRA;
+    try {
+      // Managers come from the whole company, not the filtered/paged table.
+      const [{ employee: d }, all] = await Promise.all([
+        api<{ employee: EmployeeDetail & { managerId?: string | null } }>(`/api/employees/${e.id}`),
+        api<{ employees: Employee[] }>("/api/employees?page=1&pageSize=200"),
+      ]);
+      setManagerOptions(all.employees.filter((m) => m.id !== e.id && m.status !== "EXITED"));
+      x = {
+        managerId: d.managerId ?? "", gender: d.gender ?? "", dateOfBirth: d.dateOfBirth?.slice(0, 10) ?? "",
+        bankName: d.bankName ?? "", bankAccount: d.bankAccount ?? "", bankIfsc: d.bankIfsc ?? "",
+        panNumber: d.panNumber ?? "", uanNumber: d.uanNumber ?? "", pfNumber: d.pfNumber ?? "", esiNumber: d.esiNumber ?? "",
+      };
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load profile");
+      return;
+    }
+    setExtra(x);
+    setOriginal(editPayload(base, x, e.status));
     setEditEmp(e);
   }
 
   async function openDetail(e: Employee) {
+    const request = ++detailRequest.current;
     setDetail(null);
     setDetailLoading(true);
     try {
       const data = await api<{ employee: EmployeeDetail }>(`/api/employees/${e.id}`);
-      setDetail(data.employee);
+      // Closed (or reopened for someone else) while loading: drop this result.
+      if (request === detailRequest.current) setDetail(data.employee);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load profile");
+      if (request === detailRequest.current) setError(err instanceof Error ? err.message : "Failed to load profile");
     }
-    setDetailLoading(false);
+    if (request === detailRequest.current) setDetailLoading(false);
   }
 
   async function saveAdd() {
@@ -166,17 +213,28 @@ export default function EmployeesPage() {
     if (!editEmp) return;
     setMsg(null);
     try {
-      await patch(`/api/employees/${editEmp.id}`, {
-        firstName: form.firstName, lastName: form.lastName, phone: form.phone,
-        departmentId: form.departmentId || null, designationId: form.designationId || null,
-        locationId: form.locationId || null, defaultShiftId: form.defaultShiftId || null,
-        employmentType: form.employmentType, baseSalary: Number(form.baseSalary),
-        status: editStatus,
-      });
+      // Send only what changed, so HR can edit their own contact details
+      // without touching (and being refused for) salary or status.
+      const next = editPayload(form, extra, editStatus);
+      const changes = Object.fromEntries(Object.entries(next).filter(([k, v]) => v !== original[k]));
+      if (Object.keys(changes).length) await patch(`/api/employees/${editEmp.id}`, changes);
       setEditEmp(null);
       await load();
     } catch (e) {
       setMsg(e instanceof Error ? e.message : "Failed");
+    }
+  }
+
+  async function createLogin(e: Employee) {
+    if (!window.confirm(`Create a login for ${e.firstName} ${e.lastName} (${e.email})? A one-time password is shown next.`)) return;
+    setError(null);
+    try {
+      const r = await post<{ email: string; temporaryPassword: string }>(`/api/employees/${e.id}/login`, {});
+      setCopied(false);
+      setNewLogin({ email: r.email, password: r.temporaryPassword });
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create login");
     }
   }
 
@@ -214,10 +272,10 @@ export default function EmployeesPage() {
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <Field label="First name"><input className="input" value={form.firstName} onChange={(e) => setForm({ ...form, firstName: e.target.value })} /></Field>
         <Field label="Last name"><input className="input" value={form.lastName} onChange={(e) => setForm({ ...form, lastName: e.target.value })} /></Field>
-        <Field label="Email"><input type="email" className="input" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} /></Field>
+        <Field label="Email" hint={editEmp ? "Fixed once created (it is the login)" : undefined}><input type="email" className="input" readOnly={!!editEmp} value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} /></Field>
         <Field label="Phone"><input className="input" value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} /></Field>
-        <Field label="Employee code"><input className="input" value={form.employeeCode} onChange={(e) => setForm({ ...form, employeeCode: e.target.value })} /></Field>
-        <Field label="Date of joining"><input type="date" className="input" value={form.dateOfJoining} onChange={(e) => setForm({ ...form, dateOfJoining: e.target.value })} /></Field>
+        <Field label="Employee code" hint={editEmp ? "Fixed once created" : undefined}><input className="input" readOnly={!!editEmp} value={form.employeeCode} onChange={(e) => setForm({ ...form, employeeCode: e.target.value })} /></Field>
+        <Field label="Date of joining" hint={editEmp ? "Fixed once created" : undefined}><input type="date" className="input" readOnly={!!editEmp} value={form.dateOfJoining} onChange={(e) => setForm({ ...form, dateOfJoining: e.target.value })} /></Field>
         <Field label="Department">
           <select className="input" value={form.departmentId} onChange={(e) => setForm({ ...form, departmentId: e.target.value })}>
             <option value="">—</option>
@@ -249,6 +307,29 @@ export default function EmployeesPage() {
         </Field>
         <Field label="Monthly basic (from this month)"><input type="number" min={0} inputMode="numeric" placeholder="e.g. 25000" className="input" value={form.baseSalary || ""} onChange={(e) => setForm({ ...form, baseSalary: Number(e.target.value) })} /></Field>
       </div>
+      {editEmp && (
+        <div className="rounded-lg border border-slate-100 bg-slate-50 p-3">
+          <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">Reporting, personal, bank & statutory</p>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label="Reports to (manager)">
+              <select className="input" value={extra.managerId} onChange={(e) => setExtra({ ...extra, managerId: e.target.value })}>
+                <option value="">—</option>
+                {managerOptions.map((m) => <option key={m.id} value={m.id}>{m.firstName} {m.lastName} · {m.employeeCode}</option>)}
+              </select>
+            </Field>
+            <Field label="Gender">
+              <select className="input" value={extra.gender} onChange={(e) => setExtra({ ...extra, gender: e.target.value })}>
+                <option value="">—</option>
+                {["MALE", "FEMALE", "OTHER"].map((g) => <option key={g} value={g}>{g}</option>)}
+              </select>
+            </Field>
+            <Field label="Date of birth"><input type="date" className="input" value={extra.dateOfBirth} onChange={(e) => setExtra({ ...extra, dateOfBirth: e.target.value })} /></Field>
+            {([["bankName", "Bank name"], ["bankAccount", "Bank account"], ["bankIfsc", "IFSC"], ["panNumber", "PAN"], ["uanNumber", "UAN"], ["pfNumber", "PF number"], ["esiNumber", "ESI number"]] as const).map(([k, label]) => (
+              <Field key={k} label={label}><input className="input" value={extra[k]} onChange={(e) => setExtra({ ...extra, [k]: e.target.value })} /></Field>
+            ))}
+          </div>
+        </div>
+      )}
       {msg && <p className="text-xs text-red-600">{msg}</p>}
     </div>
   );
@@ -307,7 +388,7 @@ export default function EmployeesPage() {
                   <tr key={e.id} className="hover:bg-slate-50/60">
                     <td className="td">
                       <p className="font-medium">{e.firstName} {e.lastName}</p>
-                      <p className="text-[11px] text-slate-400">{e.employeeCode} · {e.email}</p>
+                      <p className="text-[11px] text-slate-500">{e.employeeCode} · {e.email}</p>
                     </td>
                     <td className="td">{e.department?.name ?? "—"}</td>
                     <td className="td">{e.designation?.title ?? "—"}</td>
@@ -318,7 +399,8 @@ export default function EmployeesPage() {
                       <div className="flex justify-end gap-1.5">
                         <button className="btn-secondary !px-2.5 !py-1.5" onClick={() => openDetail(e)} aria-label={`View ${e.firstName}'s profile`}><Eye size={13} /> View</button>
                         {canEdit && <button className="btn-secondary !px-2.5 !py-1.5" onClick={() => openEdit(e)} aria-label={`Edit ${e.firstName}`}><Pencil size={13} /> Edit</button>}
-                        {isAdmin && e.status !== "EXITED" && (
+                        {canEdit && !e.user && e.status !== "EXITED" && <button className="btn-secondary !px-2.5 !py-1.5" onClick={() => createLogin(e)} aria-label={`Create login for ${e.firstName}`}><KeyRound size={13} /> Create login</button>}
+                        {isAdmin && e.status !== "EXITED" && e.email.toLowerCase() !== viewerEmail && (
                           <button className="btn-danger !px-2.5 !py-1.5" onClick={() => exitEmployee(e)} aria-label={`Exit ${e.firstName}`}><UserMinus size={13} /> Exit</button>
                         )}
                       </div>
@@ -381,7 +463,7 @@ export default function EmployeesPage() {
         </div>
       </Modal>
 
-      <Modal open={detailLoading || !!detail} onClose={() => setDetail(null)} title={`Profile — ${detail ? `${detail.firstName} ${detail.lastName}` : "..."}`} wide>
+      <Modal open={detailLoading || !!detail} onClose={() => { detailRequest.current++; setDetail(null); setDetailLoading(false); }} title={`Profile — ${detail ? `${detail.firstName} ${detail.lastName}` : "..."}`} wide>
         {detailLoading || !detail ? (
           <Spinner />
         ) : (

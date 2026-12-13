@@ -18,7 +18,7 @@ export default function AppError({ error, reset }: { error: Error & { digest?: s
         The page hit an unexpected error. Your data is safe — try again, and if it keeps
         happening, sign out and back in.
       </p>
-      {error.digest && <p className="mt-2 text-[11px] text-slate-400">ref: {error.digest}</p>}
+      {error.digest && <p className="mt-2 text-[11px] text-slate-500">ref: {error.digest}</p>}
       <button onClick={reset} className="btn-primary mt-6">
         <RotateCcw size={15} /> Try again
       </button>
