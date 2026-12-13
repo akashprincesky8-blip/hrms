@@ -39,7 +39,7 @@ import { GET as kioskInfo, POST as kioskPunch } from "../src/app/api/punch/route
 import { GET as kioskRoster } from "../src/app/api/punch/roster/route";
 import { GET as kioskStatus } from "../src/app/api/punch/status/route";
 import { GET as hourExtensionList, PATCH as hourExtensionEligibility, POST as hourExtension } from "../src/app/api/attendance/hour-extension/route";
-import { dateOnlyInTimeZone } from "../src/lib/utils";
+import { dateOnlyInTimeZone, zonedDateTimeToUtc } from "../src/lib/utils";
 
 const DEVICE_KEY = "pdev_gate1_testkey_for_integration";
 const hash = (v: string) => createHash("sha256").update(v).digest("hex");
@@ -216,7 +216,8 @@ describe("office kiosk and hour extension", () => {
 
   it("reports extra minutes after checkout and lets only a different approver decide", async () => {
     const today = dateOnlyInTimeZone(new Date(), "Asia/Kolkata");
-    const shiftEnd = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate(), 18, 0));
+    // 18:00 closing in the company timezone (Asia/Kolkata) = 12:30 UTC.
+    const shiftEnd = zonedDateTimeToUtc(today.toISOString().slice(0, 10), "18:00", "Asia/Kolkata")!;
     const checkOutAt = new Date(shiftEnd.getTime() + 95 * 60_000);
     await shared.db.attendanceRecord.create({
       data: {

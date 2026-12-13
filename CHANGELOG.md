@@ -4,7 +4,88 @@ All notable changes to Nypun HRMS are documented here. Format based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 semver-ish with `0.x` while the product is in MVP.
 
-## [Unreleased] — Nypun HRMS rename, Tally Educational mode, flow fixes
+## [Unreleased] — Statutory payroll, access control and developer-experience fixes
+
+### Fixed — payroll and compliance
+
+- **TDS** uses the FY 2025-26 new-regime slabs up to 30%, the Section 87A
+  rebate up to ₹12 lakh with marginal relief, and 4% cess (surcharge is not
+  modelled). Companies still on the old built-in schedule move to the new
+  one automatically; a schedule a company customised is kept. At ₹1 lakh a
+  month TDS is now ₹0 (was ₹4,375).
+- **PF wages = basic + DA** (salary component coded `DA`), for employee PF
+  and the employer cost.
+- **ESI coverage is judged without overtime**: an employee near the ₹21,000
+  ceiling no longer loses ESI in a month with OT (OT still attracts the
+  contribution).
+- **Gratuity counts the last working day as served** (joining 2020-01-01,
+  leaving 2024-12-31 is exactly five years).
+- **Leave carry-forward survives years with no leave taken**: missing
+  prior-year balances are rebuilt (never before the employee was added to
+  Nypun HRMS) instead of carrying zero.
+- **Late marks** deduct one half-day for every N marks (9 marks with N = 3
+  is three half-days, was one).
+- **Overtime defaults to 2× (Factories Act s.59)** for new companies; the
+  night premium now also applies to week-off and holiday night work.
+  Companies that saved their own multiplier keep it.
+- **Paid overtime never exceeds the time actually worked** beyond the
+  schedule that day (all worked time on a week-off or holiday), whatever an
+  approver entered.
+- **GST**: the place of supply falls back to the client's state when there
+  is no GSTIN (B2C inter-state invoices get IGST); rates offered are 0, 5,
+  18 and 40% with 12/28% kept as old slabs; CGST and SGST are always equal.
+- **Tally**: payroll journals and payments respect Educational mode;
+  ledger masters use Tally's own tags (`LEDSTATENAME`, `PARTYGSTIN`,
+  `INCOMETAXNUMBER`, `ADDRESS.LIST`, `GSTREGISTRATIONTYPE`); characters XML
+  1.0 forbids are stripped so one pasted control character cannot fail an
+  import.
+- **Hour-extension requests** use the company timezone for the shift end
+  (an 18:00 IST closing was read as 23:30).
+
+### Fixed — security
+
+- HR can no longer change an administrator's employee record, nor their own
+  salary, bank details or employment status; exiting the last active admin
+  is refused; changing between non-exit statuses no longer re-enables a
+  login an admin disabled.
+- Terminal PIN throttling counts failures only, and per-address buckets run
+  only behind a trusted proxy (`TRUST_PROXY_HEADERS=true`), so one busy or
+  hostile client can no longer lock every company's terminal.
+- Kiosk device budget is per registered device, checked after the key, so
+  guessing a key prefix cannot exhaust a real device's budget.
+- A code + PIN terminal session only ever sees its own attendance, even for
+  an HR or Admin account.
+- Forgot-PIN slips: same answer for known and unknown codes, no names
+  revealed, per-company slips when codes collide, HR previews whose slip it
+  is before confirming, and a slip can be used once even under concurrency.
+- Managers review hour-extension requests only for their own team.
+- Buddy-punch secrets expire after two minutes.
+- Self face enrolment is for a first enrolment only; replacing a face needs
+  an HR/Admin reset.
+- Production refuses the `.env.example` placeholder and other published or
+  placeholder-looking `SESSION_SECRET` values.
+- The cron secret is compared in constant time.
+- Employee codes are stored upper-case (a migration normalises existing
+  ones), so lower-case codes work at the terminal and PIN screens.
+
+### Changed — developer experience
+
+- `npm run demo` copies the face-recognition assets; `--skip-build` reuses
+  an existing production build; the banner shows the real port.
+- Playwright runs on its own port (3100, `E2E_PORT`) and never reuses a
+  server in CI, which now tests the production build it just made.
+- CI runs the test suite once (with coverage), checks migrations against
+  `schema.prisma`, and builds the Docker image. A migration aligns foreign
+  keys and index names so that check passes.
+- `.dockerignore` excludes videos, docs, tests and `.auth/`; `.z-ai-config`
+  is git- and docker-ignored; AI credentials can come from `ZAI_BASE_URL` +
+  `ZAI_API_KEY`.
+- README Docker quickstart uses a hex Postgres password; docs list the
+  platform and Tally routes, `COMPANY_BANK`, `TALLY_COMPANY`,
+  `TALLY_EDUCATION_MODE`; README module list and model count are current.
+- `@types/node` matches the Node 20 runtime.
+
+## [Unreleased, earlier] — Nypun HRMS rename, Tally Educational mode, flow fixes
 
 ### Changed
 

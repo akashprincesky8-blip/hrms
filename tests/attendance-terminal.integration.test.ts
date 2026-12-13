@@ -273,8 +273,17 @@ describe("shared attendance terminal", () => {
   });
 
   it("never discloses whether a code exists when issuing a slip", async () => {
-    const known = await (await call(sheet, req("POST", "/api/attendance/sheet", { code: "ZZZ999" }))).json();
-    expect(known.token).toBeNull();
-    expect(known.message).toMatch(/ask hr/i);
+    await call(pinSet, req("POST", "/api/users/pins", { employeeCode: "NYP0042", pin }));
+    const unknown = await (await call(sheet, req("POST", "/api/attendance/sheet", { code: "ZZZ999" }))).json();
+    const known = await (await call(sheet, req("POST", "/api/attendance/sheet", { code: "NYP0042" }))).json();
+    // Same shape either way, and no employee name is revealed.
+    expect(Object.keys(unknown).sort()).toEqual(Object.keys(known).sort());
+    expect(unknown.token).toMatch(/^[A-Z2-9]{8}$/);
+    expect(known.employee).toBeUndefined();
+    // HR sees whose slip it is before confirming; a decoy slip is unknown to HR.
+    const preview = await (await call(sheet, req("POST", "/api/attendance/sheet", { action: "preview", token: known.token }))).json();
+    expect(preview.employee.code).toBe("NYP0042");
+    const decoy = await call(sheet, req("POST", "/api/attendance/sheet", { action: "confirm", token: unknown.token }));
+    expect(decoy.status).toBe(409);
   });
 });

@@ -7,7 +7,8 @@
  * than committed, so the repository does not carry ~14 MB of weights and the
  * assets always match the installed version.
  *
- * Runs before `dev`, `build` and the tests; safe to re-run.
+ * Runs before `dev` and `build` (npm pre-scripts) and from `npm run demo`;
+ * safe to re-run.
  */
 import { cp, mkdir, rm, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";

@@ -6,7 +6,7 @@ const d = (iso: string) => new Date(`${iso}T00:00:00.000Z`);
 describe("statutory gratuity", () => {
   it("counts calendar-correct service", () => {
     const period = servicePeriod(d("2015-04-01"), d("2023-07-15"));
-    expect(period).toMatchObject({ years: 8, months: 3, days: 14 });
+    expect(period).toMatchObject({ years: 8, months: 3, days: 15 });
     expect(period.eligible).toBe(true);
   });
 
@@ -17,16 +17,21 @@ describe("statutory gratuity", () => {
 
   it("requires opt-in for the 240-day interpretation", () => {
     expect(servicePeriod(d("2018-01-01"), d("2022-09-05")).eligible).toBe(false);
-    expect(servicePeriod(d("2020-01-01"), d("2024-08-27"), true).eligible).toBe(false);
-    expect(servicePeriod(d("2020-01-01"), d("2024-08-28"), true).eligible).toBe(true);
+    expect(servicePeriod(d("2020-01-01"), d("2024-08-26"), true).eligible).toBe(false);
+    expect(servicePeriod(d("2020-01-01"), d("2024-08-27"), true).eligible).toBe(true);
   });
 
   it("rounds only fractions exceeding six months and handles leap anniversaries", () => {
-    expect(servicePeriod(d("2015-01-01"), d("2020-07-01")).completedYears).toBe(5);
-    expect(servicePeriod(d("2015-01-01"), d("2020-07-02")).completedYears).toBe(6);
+    expect(servicePeriod(d("2015-01-01"), d("2020-06-30")).completedYears).toBe(5);
+    expect(servicePeriod(d("2015-01-01"), d("2020-07-01")).completedYears).toBe(6);
     expect(servicePeriod(d("2015-01-01"), d("2020-08-01")).completedYears).toBe(6);
-    expect(servicePeriod(d("2020-02-29"), d("2025-02-28")).eligible).toBe(false);
-    expect(servicePeriod(d("2020-02-29"), d("2025-03-01")).eligible).toBe(true);
+    expect(servicePeriod(d("2020-02-29"), d("2025-02-27")).eligible).toBe(false);
+    expect(servicePeriod(d("2020-02-29"), d("2025-02-28")).eligible).toBe(true);
+  });
+
+  it("counts the last working day as served", () => {
+    expect(servicePeriod(d("2020-01-01"), d("2024-12-31"))).toMatchObject({ years: 5, months: 0, days: 0, eligible: true });
+    expect(servicePeriod(d("2020-01-01"), d("2024-12-30")).eligible).toBe(false);
   });
 
   it("computes 15/26 of monthly wages per completed year", () => {

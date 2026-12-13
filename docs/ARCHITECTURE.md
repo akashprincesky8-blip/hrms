@@ -77,7 +77,7 @@ device-key authentication and the HMAC proofs (identity token, buddy secret);
 
 ## 4. Data model (Prisma)
 
-35+ models grouped by domain (see `prisma/schema.prisma`):
+71 models grouped by domain (see `prisma/schema.prisma`):
 
 - **Tenancy & identity**: `Company`, `CompanySettings`, `User`, `Employee` (one optional `User` per employee)
 - **Organization**: `Department` (self-referencing tree), `Designation`, `Location` (geo-fence radius per site)

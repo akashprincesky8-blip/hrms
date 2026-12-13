@@ -16,3 +16,13 @@ test-results
 !.env.example
 *.log
 .DS_Store
+# Not needed in the image: tutorial videos, docs, tests, local auth state.
+*.mp4
+*.srt
+NypunHRMS-Tutorial
+docs
+tests
+.auth
+.qodo
+.vscode
+.z-ai-config

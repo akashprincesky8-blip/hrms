@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { InvoiceStatus } from "@prisma/client";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
-import { computeTotals, nextInvoiceNumber, isValidGstin, stateCodeFromGstin } from "@/lib/billing";
+import { ALLOWED_GST_RATES, clientStateCode, computeTotals, nextInvoiceNumber, isValidGstin, stateCodeFromGstin } from "@/lib/billing";
 import { getBillingConfig } from "@/lib/billing-server";
 import { dateOnlySchema, paginationMeta, parsePagination } from "@/lib/validation";
 import { parseDateOnly } from "@/lib/utils";
@@ -49,7 +49,7 @@ export const GET = handle(async (req: Request) => {
 const lineSchema = z.object({
   description: z.string().min(1).max(200), hsnCode: z.string().max(20).optional().nullable(),
   qty: z.number().positive().max(100000), rate: z.number().nonnegative(),
-  gstRate: z.union([z.literal(0), z.literal(5), z.literal(12), z.literal(18), z.literal(28)]),
+  gstRate: z.number().refine((rate) => ALLOWED_GST_RATES.includes(rate), "Use a notified GST rate"),
 });
 const createSchema = z.object({
   clientId: z.string().min(1), date: dateOnlySchema, dueDate: dateOnlySchema.optional().nullable(),
@@ -72,7 +72,7 @@ export const POST = handle(async (req: Request) => {
   })), {
     discount: input.discount,
     companyStateCode: billing.companyStateCode ?? stateCodeFromGstin(billing.companyGstin),
-    clientStateCode: stateCodeFromGstin(client.gstin),
+    clientStateCode: clientStateCode(client),
   });
   const date = parseDateOnly(input.date)!;
   const dueDate = input.dueDate ? parseDateOnly(input.dueDate) : null;

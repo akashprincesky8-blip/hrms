@@ -45,6 +45,10 @@ export interface PayrollRules {
   /** New-regime style annual slabs for TDS estimate: [ {upto, rate} ] */
   tdsSlabs: { upto: number; rate: number }[];
   standardDeduction: number;
+  /** Section 87A: no tax when taxable income is at or below this (new regime FY 2025-26: 12,00,000) */
+  tdsRebateLimit: number;
+  /** Health & education cess on income tax, percent (4) */
+  tdsCessRate: number;
 }
 
 export interface OvertimeRules {
@@ -87,7 +91,8 @@ export const DEFAULT_OT_RULES: OvertimeRules = {
   enabled: true,
   minMinutesPerBlock: 30,
   roundingMinutes: 15,
-  weekdayMultiplier: 1.5,
+  // Factories Act 1948 s.59: overtime at twice the ordinary rate of wages.
+  weekdayMultiplier: 2,
   weekOffMultiplier: 2,
   holidayMultiplier: 2,
   nightShiftExtra: 0.1,
@@ -122,14 +127,72 @@ export const DEFAULT_PAYROLL_RULES: PayrollRules = {
     { from: 12000, to: 15000, monthly: 150 },
     { from: 15000, to: 999999, monthly: 200 },
   ],
+  // New tax regime, FY 2025-26 onwards (Finance Act 2025).
   tdsSlabs: [
     { upto: 400000, rate: 0 },
     { upto: 800000, rate: 5 },
     { upto: 1200000, rate: 10 },
-    { upto: Number.MAX_SAFE_INTEGER, rate: 15 },
+    { upto: 1600000, rate: 15 },
+    { upto: 2000000, rate: 20 },
+    { upto: 2400000, rate: 25 },
+    { upto: Number.MAX_SAFE_INTEGER, rate: 30 },
   ],
   standardDeduction: 75000,
+  tdsRebateLimit: 1200000,
+  tdsCessRate: 4,
 };
+
+/** Slabs shipped before the FY 2025-26 schedule (stopped at 15%, no rebate/cess). */
+const LEGACY_TDS_SLABS = [
+  { upto: 400000, rate: 0 },
+  { upto: 800000, rate: 5 },
+  { upto: 1200000, rate: 10 },
+  { upto: Number.MAX_SAFE_INTEGER, rate: 15 },
+];
+
+/**
+ * Stored company rules saved with the old built-in TDS schedule are moved to
+ * the current one; a schedule a company deliberately customised is kept.
+ */
+export function upgradePayrollRules(rules: PayrollRules): PayrollRules {
+  const slabs = rules.tdsSlabs ?? [];
+  const legacy =
+    slabs.length === LEGACY_TDS_SLABS.length &&
+    slabs.every((s, i) => s.upto === LEGACY_TDS_SLABS[i].upto && s.rate === LEGACY_TDS_SLABS[i].rate);
+  return {
+    ...rules,
+    tdsSlabs: legacy ? DEFAULT_PAYROLL_RULES.tdsSlabs : slabs,
+    tdsRebateLimit: rules.tdsRebateLimit ?? DEFAULT_PAYROLL_RULES.tdsRebateLimit,
+    tdsCessRate: rules.tdsCessRate ?? DEFAULT_PAYROLL_RULES.tdsCessRate,
+  };
+}
+
+/**
+ * Annual income tax under slab rates with the Section 87A rebate (including
+ * marginal relief just above the rebate limit) and health & education cess.
+ * Surcharge (income above 50 lakh) is not modelled.
+ */
+export function annualIncomeTax(
+  taxableIncome: number,
+  rules: Pick<PayrollRules, "tdsSlabs" | "tdsRebateLimit" | "tdsCessRate">,
+): number {
+  const income = Math.max(0, taxableIncome);
+  let tax = 0;
+  let last = 0;
+  for (const slab of rules.tdsSlabs) {
+    const span = Math.max(0, Math.min(income, slab.upto) - last);
+    tax += (span * slab.rate) / 100;
+    last = slab.upto;
+    if (income <= slab.upto) break;
+  }
+  const limit = rules.tdsRebateLimit ?? 0;
+  if (limit > 0) {
+    if (income <= limit) tax = 0;
+    // Marginal relief: tax may not exceed the income above the rebate limit.
+    else tax = Math.min(tax, income - limit);
+  }
+  return round2(tax * (1 + (rules.tdsCessRate ?? 0) / 100));
+}
 
 // ---------- Time helpers ----------
 
@@ -226,8 +289,10 @@ export function computeOvertime(input: OtInput): OtComputation {
     multiplier = r.weekOffMultiplier;
   } else if (input.isNightShift) {
     otType = "NIGHT";
-    multiplier = r.weekdayMultiplier + r.nightShiftExtra;
+    multiplier = r.weekdayMultiplier;
   }
+  // The night premium applies on top of whichever day rate is in force.
+  if (input.isNightShift) multiplier += r.nightShiftExtra;
 
   // Apply caps (daily → weekly → monthly)
   const dailyCap = r.dailyCapHours * 60;
@@ -305,6 +370,8 @@ export interface LateMonthlyResult {
   lateMarks: number;
   totalLateMinutes: number;
   halfDayTriggered: boolean;
+  /** Half-days deducted: one for every `lateMarksBeforeHalfDay` marks (9 marks / 3 = 3). */
+  halfDays: number;
   escalation: boolean;
   deductionAmount: number;
 }
@@ -316,17 +383,19 @@ export function aggregateLateMonth(
 ): LateMonthlyResult {
   const marks = effectiveLateMinutesList.filter((m) => m > 0).length;
   const total = effectiveLateMinutesList.reduce((a, b) => a + b, 0);
-  const halfDayTriggered = rules.lateMarksBeforeHalfDay > 0 && marks >= rules.lateMarksBeforeHalfDay;
+  const halfDays = rules.lateMarksBeforeHalfDay > 0 ? Math.floor(marks / rules.lateMarksBeforeHalfDay) : 0;
+  const halfDayTriggered = halfDays > 0;
 
   let deduction = 0;
   if (rules.deductionType === "PER_MINUTE") deduction = total * rules.perMinuteAmount;
   else if (rules.deductionType === "LATE_MARK") deduction = marks * rules.lateMarkAmount;
-  else if (rules.deductionType === "HALF_DAY") deduction = halfDayTriggered ? halfDayDailyRate / 2 : 0;
+  else if (rules.deductionType === "HALF_DAY") deduction = (halfDays * halfDayDailyRate) / 2;
 
   return {
     lateMarks: marks,
     totalLateMinutes: total,
     halfDayTriggered,
+    halfDays,
     escalation: marks >= rules.escalationAfterCount,
     deductionAmount: Math.round(deduction),
   };
@@ -371,6 +440,14 @@ export interface PayrollResult {
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
+}
+
+/** Monthly PF wage base: basic plus any earning coded DA (dearness allowance). */
+export function pfWages(basic: number, components: SalaryComponent[]): number {
+  const da = components
+    .filter((c) => c.type === "EARNING" && c.code.toUpperCase() === "DA")
+    .reduce((sum, c) => sum + (c.calcType === "FIXED" ? c.value : (basic * c.value) / 100), 0);
+  return basic + da;
 }
 
 /** Whether a calendar date belongs to the payroll working-day denominator. */
@@ -433,11 +510,15 @@ export function computePayroll(input: PayrollInput): PayrollResult {
   const earnedFraction = totalDays > 0 ? Math.max(0, totalDays - input.lopDays) / totalDays : 1;
   const statutoryGross = Math.max(0, grossEarnings - lopAmount);
   if (r.countryPreset === "IN") {
-    const pfWage = Math.min(input.basic * earnedFraction, r.pfWageCeiling);
+    // PF wages = basic + dearness allowance (EPF Act s.2(b)); DA is the
+    // salary component with code "DA".
+    const pfWage = Math.min(pfWages(input.basic, input.components) * earnedFraction, r.pfWageCeiling);
     const pf = round2((pfWage * r.pfEmployeeRate) / 100);
     if (pf > 0) deductions.push({ code: "PF", name: "Provident Fund (Employee)", type: "DEDUCTION", amount: pf });
 
-    if (statutoryGross <= r.esiGrossCeiling) {
+    // ESI coverage is decided on wages without overtime; once covered, the
+    // contribution is on all wages paid including OT.
+    if (statutoryGross - otPay <= r.esiGrossCeiling) {
       const esi = round2((statutoryGross * r.esiEmployeeRate) / 100);
       if (esi > 0) deductions.push({ code: "ESI", name: "ESI (Employee)", type: "DEDUCTION", amount: esi });
     }
@@ -448,16 +529,8 @@ export function computePayroll(input: PayrollInput): PayrollResult {
       deductions.push({ code: "PT", name: "Professional Tax", type: "DEDUCTION", amount: ptSlab.monthly });
     }
 
-    // TDS estimate: annualize gross, apply slabs, take 1/12
-    const annualGross = statutoryGross * 12 - r.standardDeduction;
-    let tdsAnnual = 0;
-    let last = 0;
-    for (const slab of r.tdsSlabs) {
-      const span = Math.max(0, Math.min(annualGross, slab.upto) - last);
-      tdsAnnual += (span * slab.rate) / 100;
-      last = slab.upto;
-      if (annualGross <= slab.upto) break;
-    }
+    // TDS estimate: annualise this month's taxable pay, apply slabs, rebate and cess, take 1/12.
+    const tdsAnnual = annualIncomeTax(statutoryGross * 12 - r.standardDeduction, upgradePayrollRules(r));
     const tds = round2(tdsAnnual / 12);
     if (tds > 0) deductions.push({ code: "TDS", name: "Income Tax (TDS)", type: "DEDUCTION", amount: tds });
   }

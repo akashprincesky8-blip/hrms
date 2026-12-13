@@ -20,8 +20,19 @@ export const AI_UNAVAILABLE = "Nypun AI is temporarily unavailable. Please try a
 
 type ZaiClient = Awaited<ReturnType<typeof loadClient>>;
 
+/**
+ * Credentials come from ZAI_BASE_URL + ZAI_API_KEY when both are set (Docker
+ * and other hosts configured through the environment); otherwise the SDK reads
+ * a `.z-ai-config` file from the working directory, home directory or /etc.
+ */
 async function loadClient() {
   const mod = await import("z-ai-web-dev-sdk");
+  const baseUrl = process.env.ZAI_BASE_URL;
+  const apiKey = process.env.ZAI_API_KEY;
+  if (baseUrl && apiKey) {
+    // The SDK's constructor is typed private but takes exactly this config.
+    return Reflect.construct(mod.default, [{ baseUrl, apiKey }]) as Awaited<ReturnType<typeof mod.default.create>>;
+  }
   return mod.default.create();
 }
 

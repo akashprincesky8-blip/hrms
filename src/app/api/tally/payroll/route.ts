@@ -30,6 +30,7 @@ export const GET = handle(async (req) => {
     id: run.id,
     company: billing.tallyCompany,
     version: billing.tallyVersion,
+    educationMode: billing.tallyEducationMode === true,
     slips: run.payslips.map((p) => {
       const snapshot = p.componentsJson as { inputs?: { employeeCode?: string } };
       return {

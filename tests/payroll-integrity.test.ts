@@ -87,6 +87,12 @@ describe("salary journals", () => {
     expect(result.journals).toContain('REMOTEID="HRMS-run-slip1"');
     expect(payrollJournal(input)).toEqual(result);
   });
+  it("moves salary vouchers onto an Educational-mode day in the same month", () => {
+    // February 2024 ends on the 29th, which TallyPrime EDU refuses: use the 2nd.
+    expect(payrollJournal({ ...input, educationMode: true }).journals).toContain("<DATE>20240202</DATE>");
+    const pay = payrollPayments({ ...input, educationMode: true, bank: "Bank", date: new Date("2024-03-05"), reference: "R" });
+    expect(pay.xml).toContain("<DATE>20240302</DATE>");
+  });
   it("rejects unbalanced slips", () => {
     expect(() => payrollJournal({ ...input, slips: [{ ...slip, net: 850.01 }] })).toThrow(/Unbalanced/);
   });

@@ -45,8 +45,36 @@ export const DEFAULT_TALLY_FALLBACKS = {
   tallyVersion: DEFAULT_BILLING.tallyVersion,
 } as const;
 
-/** GST rate slabs actually allowed on invoices (India GST). */
-export const GST_RATES = [0, 5, 12, 18, 28] as const;
+/** GST rate slabs in force from 22 Sep 2025 (GST rate rationalisation). */
+export const GST_RATES = [0, 5, 18, 40] as const;
+/** Rates still accepted for goods notified at the old slabs and for older invoices. */
+export const LEGACY_GST_RATES = [12, 28] as const;
+export const ALLOWED_GST_RATES: readonly number[] = [...GST_RATES, ...LEGACY_GST_RATES].sort((a, b) => a - b);
+
+/** GST state codes by state / union territory name (GSTN list). */
+const GST_STATE_CODES: Record<string, string> = {
+  "jammu and kashmir": "01", "himachal pradesh": "02", "punjab": "03", "chandigarh": "04", "uttarakhand": "05",
+  "haryana": "06", "delhi": "07", "rajasthan": "08", "uttar pradesh": "09", "bihar": "10", "sikkim": "11",
+  "arunachal pradesh": "12", "nagaland": "13", "manipur": "14", "mizoram": "15", "tripura": "16", "meghalaya": "17",
+  "assam": "18", "west bengal": "19", "jharkhand": "20", "odisha": "21", "orissa": "21", "chhattisgarh": "22",
+  "madhya pradesh": "23", "gujarat": "24", "dadra and nagar haveli and daman and diu": "26", "daman and diu": "26",
+  "dadra and nagar haveli": "26", "maharashtra": "27", "karnataka": "29", "goa": "30", "lakshadweep": "31",
+  "kerala": "32", "tamil nadu": "33", "puducherry": "34", "pondicherry": "34", "andaman and nicobar islands": "35",
+  "telangana": "36", "andhra pradesh": "37", "ladakh": "38",
+};
+
+/** GST state code from a state name ("Maharashtra", "Tamil Nadu") or a two-digit code ("27"). */
+export function stateCodeFromName(state?: string | null): string | null {
+  if (!state) return null;
+  const value = state.trim().toLowerCase().replace(/&/g, "and").replace(/\s+/g, " ");
+  if (/^\d{2}$/.test(value)) return Number(value) >= 1 && Number(value) <= 38 ? value : null;
+  return GST_STATE_CODES[value] ?? null;
+}
+
+/** Place of supply for a client: the GSTIN when registered, else the recorded state. */
+export function clientStateCode(client: { gstin?: string | null; state?: string | null }): string | null {
+  return stateCodeFromGstin(client.gstin) ?? stateCodeFromName(client.state);
+}
 
 export function round2(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
@@ -90,7 +118,7 @@ export interface ComputedTotals {
 /**
  * Compute invoice totals the way Tally and GSTR expect them:
  * - the header discount is allocated across lines proportionally,
- * - intra-state splits GST into CGST+SGST (each half of the total tax),
+ * - intra-state splits GST into equal CGST and SGST (each at half the rate),
  * - inter-state books the full tax as IGST,
  * - the grand total is rounded to the nearest rupee with the difference
  *   stored as round-off so the voucher always balances to the paisa.
@@ -106,7 +134,7 @@ export function computeTotals(
   const lineAmounts = lines.map((l) => round2(l.qty * l.rate * factor));
 
   // Total GST = sum over lines of net amount * rate.
-  const totalTax = round2(lineAmounts.reduce((a, amt, i) => a + (amt * lines[i].gstRate) / 100, 0));
+  const exactTax = lineAmounts.reduce((a, amt, i) => a + (amt * lines[i].gstRate) / 100, 0);
 
   const companyState = opts.companyStateCode ?? null;
   const clientState = opts.clientStateCode ?? null;
@@ -117,14 +145,15 @@ export function computeTotals(
   let sgst = 0;
   let igst = 0;
   if (isInterState) {
-    igst = totalTax;
+    igst = round2(exactTax);
   } else {
-    const half = round2(totalTax / 2);
-    cgst = half;
-    // The rounding difference between the two halves stays in SGST so the
-    // sum still equals totalTax exactly (paisa-level reconciliation).
-    sgst = round2(totalTax - half);
+    // CGST and SGST are each levied at half the rate, so they are equal;
+    // the total tax is their sum (it can differ from a single rounding of
+    // the combined rate by one paisa).
+    cgst = round2(exactTax / 2);
+    sgst = cgst;
   }
+  const totalTax = round2(cgst + sgst + igst);
 
   const gross = round2(taxable + totalTax);
   let roundOff = 0;

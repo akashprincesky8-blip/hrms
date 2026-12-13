@@ -290,6 +290,8 @@ model User {
 
   notifications     Notification[]
   contractorAccount Contractor?    @relation("ContractorAccount")
+
+  @@index([companyId, pinHash])
 }
 
 // ---------- Organization ----------
@@ -547,7 +549,7 @@ model PunchVerification {
   punchIn    AttendanceRecord? @relation("PunchIn")
   punchOut   AttendanceRecord? @relation("PunchOut")
 
-  @@index([companyId, employeeId, expiresAt])
+  @@index([companyId, employeeId, expiresAt], map: "PunchVerification_company_employee_expires_idx")
 }
 
 /// 128-d face template owned by an employee. Never returned to other employees.
@@ -570,14 +572,14 @@ model FaceTemplate {
   revokedBy   String?
   attempts    FaceAttempt[]
 
-  @@index([companyId, employeeId, status])
+  @@index([companyId, employeeId, status], map: "FaceTemplate_company_employee_status_idx")
 }
 
 model FaceAttempt {
   id         String        @id @default(cuid())
   companyId  String
   employeeId String
-  templateId String
+  templateId String?
   template   FaceTemplate? @relation(fields: [templateId], references: [templateId], onDelete: SetNull)
   similarity Float
   distance   Float
@@ -586,7 +588,7 @@ model FaceAttempt {
   stationId  String?
   createdAt  DateTime      @default(now())
 
-  @@index([companyId, employeeId, createdAt])
+  @@index([companyId, employeeId, createdAt], map: "FaceAttempt_company_employee_created_idx")
 }
 
 /// WebAuthn / passkey credential bound to the user's device fingerprint/face unlock.
@@ -618,7 +620,7 @@ model WebAuthnChallenge {
   expiresAt DateTime
   createdAt DateTime @default(now())
 
-  @@index([userId, purpose, expiresAt])
+  @@index([userId, purpose, expiresAt], map: "WebAuthnChallenge_user_purpose_expires_idx")
 }
 
 /// Shared office device (kiosk / door tablet) authorised to capture punches.
@@ -820,7 +822,7 @@ model PayrollRun {
   createdAt        DateTime      @default(now())
   // Heartbeat for PROCESSING runs: the payroll route touches this while
   // working so a crashed run can be detected (and deleted) promptly.
-  updatedAt        DateTime      @updatedAt
+  updatedAt        DateTime      @default(now()) @updatedAt
 
   payslips Payslip[]
 
@@ -1029,6 +1031,8 @@ model Contractor {
   userId         String?            @unique
   user           User?              @relation("ContractorAccount", fields: [userId], references: [id], onDelete: SetNull)
   createdAt      DateTime           @default(now())
+
+  @@index([companyId, isActive])
 }
 
 model ContractorWorker {
@@ -1125,7 +1129,7 @@ model Document {
 model AuditLog {
   id        String   @id @default(cuid())
   companyId String?
-  company   Company? @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  company   Company? @relation(fields: [companyId], references: [id], onDelete: SetNull) // audit history outlives a deleted company
   userId    String?
   action    String
   entity    String
@@ -1542,8 +1546,8 @@ model HourExtensionRequest {
   attendanceId     String?
   overtimeLogId    String?           @unique
   createdAt        DateTime          @default(now())
-  updatedAt        DateTime          @updatedAt
+  updatedAt        DateTime          @default(now()) @updatedAt
 
   @@unique([employeeId, date])
-  @@index([companyId, status])
+  @@index([companyId, status], map: "HourExtensionRequest_company_status_idx")
 }

@@ -5,7 +5,8 @@ import { writeAudit } from "@/lib/audit";
 import { dateOnlySchema } from "@/lib/validation";
 import { getCompanySettings, isDateInLockedPayroll, isHoliday, PAYROLL_LOCKED_MESSAGE, resolveShift } from "@/lib/attendance";
 import { isPayrollWorkingDay } from "@/lib/rules";
-import { dateOnlyInTimeZone, minutesBetween, monthStart, parseDateOnly } from "@/lib/utils";
+import { dateOnlyInTimeZone, minutesBetween, monthStart, parseDateOnly, zonedDateTimeToUtc } from "@/lib/utils";
+import { teamScope } from "@/lib/workforce";
 
 /**
  * "I stayed late after closing time" requests.
@@ -37,8 +38,8 @@ export const GET = handle(async (req: Request) => {
   const end = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 1));
   const isApprover = ["ADMIN", "HR", "MANAGER"].includes(session.role);
   const employeeScope = isApprover
-    ? { companyId: session.companyId }
-    : { employeeId: session.employeeId ?? "" };
+    ? { companyId: session.companyId, employee: teamScope(session) }
+    : { companyId: session.companyId, employeeId: session.employeeId ?? "" };
   const rows = await db.hourExtensionRequest.findMany({
     where: { ...employeeScope, date: { gte: start, lt: end } },
     include: {
@@ -78,7 +79,7 @@ export const PATCH = handle(async () => {
   if (!record?.checkInAt || !record.checkOutAt) return Response.json({ eligible: false, reason: "Not checked out yet", date: today.toISOString().slice(0, 10) });
   const shift = record.shiftType ?? (await resolveShift(session.companyId, session.employeeId, record.date));
   if (!shift) return Response.json({ eligible: false, reason: "No shift configured" });
-  const sessionEnd = shiftEnd(record.date, shift.startTime, shift.endTime);
+  const sessionEnd = shiftEnd(record.date, shift.startTime, shift.endTime, settings.timezone);
   const extra = minutesBetween(sessionEnd, record.checkOutAt);
   const existing = await db.hourExtensionRequest.findUnique({ where: { employeeId_date: { employeeId: session.employeeId, date: today } } });
   const cap = settings.otRules.dailyCapHours * 60;
@@ -123,7 +124,7 @@ export const POST = handle(async (req: Request) => {
     if (!settings.otRules.enabled) return jsonError("Extra-hour requests are disabled for this company", 409);
     const shift = record.shiftType ?? await resolveShift(session.companyId, session.employeeId, date);
     if (!shift) return jsonError("No shift is configured for this date", 409);
-    const sessionEnd = shiftEnd(record.date, shift.startTime, shift.endTime);
+    const sessionEnd = shiftEnd(record.date, shift.startTime, shift.endTime, settings.timezone);
     // Signed difference: a checkout before shift end is nothing to approve.
     const extra = minutesBetween(sessionEnd, record.checkOutAt);
     if (record.workedMinutes <= 0 || extra <= 0) return jsonError("No extra time beyond the shift closing was recorded", 409);
@@ -159,7 +160,8 @@ export const POST = handle(async (req: Request) => {
 
   // Independent review by HR/Admin/Manager (never the requester).
   await requireAuth(["ADMIN", "HR", "MANAGER"]);
-  const row = await db.hourExtensionRequest.findFirst({ where: { id: d.id, companyId: session.companyId }, include: { attendance: true } });
+  // Managers review only their own team, as for leave and overtime.
+  const row = await db.hourExtensionRequest.findFirst({ where: { id: d.id, companyId: session.companyId, employee: teamScope(session) }, include: { attendance: true } });
   if (!row) return jsonError("Request not found", 404);
   if (row.status !== "PENDING") return jsonError("This request was already reviewed", 409);
   if (row.employeeId === session.employeeId) return jsonError("Your own request has to be reviewed by someone else", 403);
@@ -172,7 +174,9 @@ export const POST = handle(async (req: Request) => {
   let category = row.category;
   if (holiday) { multiplier = settings.otRules.holidayMultiplier; category = "HOLIDAY"; }
   else if (weekOff) { multiplier = settings.otRules.weekOffMultiplier; category = "WEEK_OFF"; }
-  else if (shift?.isNightShift) { multiplier = settings.otRules.weekdayMultiplier + settings.otRules.nightShiftExtra; category = "NIGHT"; }
+  else if (shift?.isNightShift) category = "NIGHT";
+  // Night premium on top of whichever day rate applies (as in computeOvertime).
+  if (shift?.isNightShift) multiplier += settings.otRules.nightShiftExtra;
 
   const requested = Math.max(0, Math.min(d.approvedMinutes ?? row.requestedMinutes, row.requestedMinutes));
   const compOff = d.approve ? Math.min(d.compOffMinutes ?? 0, requested) : 0;
@@ -229,13 +233,16 @@ export const POST = handle(async (req: Request) => {
   return Response.json({ ok: true, approvedMinutes: d.approve ? requested : 0, compOffMinutes: compOff });
 });
 
-/** Shift end instant for a shift start date (handles overnight shifts). */
-function shiftEnd(date: Date, start: string, end: string) {
+/**
+ * Shift end instant for a shift start date (handles overnight shifts), in the
+ * company's timezone: an 18:00 closing in Asia/Kolkata is 12:30 UTC.
+ */
+function shiftEnd(date: Date, start: string, end: string, timeZone: string) {
   const [sh, sm] = start.split(":").map(Number);
   const [eh, em] = end.split(":").map(Number);
-  const startMinutes = sh * 60 + sm;
-  const endMinutes = eh * 60 + em;
-  const base = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
-  const overnight = endMinutes <= startMinutes;
-  return new Date(base + (endMinutes + (overnight ? 24 * 60 : 0)) * 60000);
+  const overnight = eh * 60 + em <= sh * 60 + sm;
+  const day = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + (overnight ? 1 : 0)));
+  const instant = zonedDateTimeToUtc(day.toISOString().slice(0, 10), end, timeZone);
+  if (!instant) throw new ApiError(409, "The shift closing time is not valid");
+  return instant;
 }

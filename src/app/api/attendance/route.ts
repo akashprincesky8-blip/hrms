@@ -21,7 +21,9 @@ export const GET = handle(async (req: Request) => {
   const month = url.searchParams.get("month") || currentMonth(new Date(), settings.timezone);
   if (!validMonth(month)) return jsonError("month must be a valid YYYY-MM value");
   const employeeId = url.searchParams.get("employeeId") || undefined;
-  const isApprover = new URL(req.url).searchParams.get("self")!=="1" && ["ADMIN", "HR"].includes(session.role);
+  // A code + PIN terminal session is always limited to its own card, whatever
+  // the account's role: a shared terminal must never open company-wide data.
+  const isApprover = session.loginMethod !== "code" && url.searchParams.get("self") !== "1" && ["ADMIN", "HR"].includes(session.role);
   if (employeeId && isApprover) {
     const employee = await db.employee.findFirst({ where: { id: employeeId, companyId: session.companyId }, select: { id: true } });
     if (!employee) return jsonError("Employee not found", 404);

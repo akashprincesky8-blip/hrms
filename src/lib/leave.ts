@@ -66,6 +66,38 @@ export function computeOpeningBalance(
 }
 
 /**
+ * Opening balance for `year`, rebuilding missing earlier years. Balance rows
+ * are created lazily on the first application of a year, so a year with no
+ * row means no leave was applied for: its unused entitlement must still
+ * carry forward. `firstYear` is the earliest year that may accrue (the later
+ * of the joining year and the year the leave type was created).
+ */
+export function resolveOpeningBalance(
+  leaveType: LeaveTypeLike,
+  year: number,
+  dateOfJoining: Date,
+  rowsByYear: Map<number, PriorBalanceLike>,
+  firstYear = dateOfJoining.getUTCFullYear(),
+): { entitled: number; carriedForward: number } {
+  return computeOpeningBalance(leaveType, year, dateOfJoining, priorBalance(leaveType, year, dateOfJoining, rowsByYear, firstYear));
+}
+
+function priorBalance(
+  leaveType: LeaveTypeLike,
+  year: number,
+  dateOfJoining: Date,
+  rowsByYear: Map<number, PriorBalanceLike>,
+  firstYear: number,
+): PriorBalanceLike | null {
+  const priorYear = year - 1;
+  if (!leaveType.isCarryForward || priorYear < firstYear) return null;
+  const row = rowsByYear.get(priorYear);
+  if (row) return row;
+  const opening = resolveOpeningBalance(leaveType, priorYear, dateOfJoining, rowsByYear, firstYear);
+  return { ...opening, used: 0, pending: 0 };
+}
+
+/**
  * Leave types every new organization starts with, so the Leave module works
  * on day one. HR can edit or add types in Settings -> Leave types.
  */

@@ -10,7 +10,8 @@ import { averageDescriptor } from "@/lib/biometrics";
  *
  * Privacy model: descriptors are stored, never images, and are never returned
  * by any read endpoint (the kiosk roster is device-key only). An employee may
- * enrol their own face; enrolling *someone else* is Admin-only and audited,
+ * enrol their own face once (re-enrolling needs an HR/Admin reset); enrolling
+ * *someone else* is Admin-only and audited,
  * with the consent text stored next to the template.
  */
 const sample = z.array(z.number().min(-2).max(2)).length(128);
@@ -74,6 +75,21 @@ export const POST = handle(async (req: Request) => {
   // always records who ran the enrolment.
   if (!d.self && session.role !== "ADMIN") throw new ApiError(403, "Only an administrator can enrol another employee's face");
   if (!d.self && employee.id === session.employeeId) throw new ApiError(400, "Use self-enrolment for your own face");
+
+  // Self-enrolment is for a first enrolment only. Replacing a face (or
+  // re-enrolling after withdrawing consent) needs HR/Admin to reset it first,
+  // so nobody can swap in a coworker's face to have them punch on their behalf.
+  if (d.self) {
+    const last = await db.faceTemplate.findFirst({
+      where: { companyId: session.companyId, employeeId: employee.id },
+      orderBy: { enrolledAt: "desc" },
+      select: { status: true, revokedBy: true },
+    });
+    const resetByHr = last?.status === "REVOKED" && !!last.revokedBy && last.revokedBy !== session.sub;
+    if (last && !resetByHr) {
+      throw new ApiError(403, "Your face is already enrolled. Ask HR to reset it before enrolling again.");
+    }
+  }
 
   const vector = averageDescriptor(d.samples);
   const existing = await db.faceTemplate.findFirst({ where: { companyId: session.companyId, employeeId: employee.id, status: "ACTIVE" } });

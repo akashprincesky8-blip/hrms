@@ -41,6 +41,14 @@ describe("session security", () => {
     expect(() => sessionSecret()).toThrow(/at least 32 characters/);
   });
 
+  it("refuses the .env.example placeholder and similar published values", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    for (const value of ["replace-with-at-least-32-random-characters", "change-me-change-me-change-me-change-me", "my-example-session-secret-0123456789"]) {
+      vi.stubEnv("SESSION_SECRET", value);
+      expect(() => sessionSecret()).toThrow(/unique value/);
+    }
+  });
+
   it("accepts a strong secret in any environment", () => {
     vi.stubEnv("NODE_ENV", "staging");
     vi.stubEnv("SESSION_SECRET", "a-strong-secret-with-plenty-of-characters");

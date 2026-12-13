@@ -80,6 +80,8 @@ const payrollRulesSchema = z.object({
   ptAnnualSlabs: z.array(z.object({ from: z.number().min(0), to: z.number().positive(), monthly: z.number().min(0) })).max(20),
   tdsSlabs: z.array(z.object({ upto: z.number().positive(), rate: z.number().min(0).max(100) })).max(20),
   standardDeduction: z.number().min(0),
+  tdsRebateLimit: z.number().min(0).optional(),
+  tdsCessRate: z.number().min(0).max(100).optional(),
 });
 
 const timezoneSchema = z.string().min(1).max(80).refine((value) => {
@@ -125,7 +127,7 @@ export const PATCH = handle(async (req: Request) => {
   const d = parsed.data;
   const current = await getCompanySettings(session.companyId);
   const company = await db.company.findUniqueOrThrow({ where: { id: session.companyId }, select: { country: true } });
-  if (d.payrollRules && company.country === "IN" && JSON.stringify(statutoryTerms(d.payrollRules)) !== JSON.stringify(statutoryTerms(current.payrollRules))) {
+  if (d.payrollRules && company.country === "IN" && JSON.stringify(statutoryTerms({ ...current.payrollRules, ...d.payrollRules })) !== JSON.stringify(statutoryTerms(current.payrollRules))) {
     await writeAudit({ companyId: session.companyId, userId: session.sub, action: "STATUTORY_CHANGE_DENIED", entity: "CompanySettings" });
     return jsonError("Indian statutory terms require a reviewed compliance migration, not a settings edit", 403);
   }

@@ -125,6 +125,11 @@ describe("kiosk proofs", () => {
     expect(buddySecretValid({ deviceId: "d1", operatorUserId: "op", targetEmployeeId: "e2", secret })).toBe(false);
     expect(buddySecretValid({ deviceId: "d2", operatorUserId: "op", targetEmployeeId: "e1", secret })).toBe(false);
     expect(buddySecretValid({ deviceId: "d1", operatorUserId: "op", targetEmployeeId: "e1", secret: "short" })).toBe(false);
+    // Expires after two minutes, and the expiry cannot be edited.
+    const old = buddySecret("d1", "op", "e1", Date.now() - 121_000);
+    expect(buddySecretValid({ deviceId: "d1", operatorUserId: "op", targetEmployeeId: "e1", secret: old })).toBe(false);
+    const [, buddyMacPart] = secret.split(".");
+    expect(buddySecretValid({ deviceId: "d1", operatorUserId: "op", targetEmployeeId: "e1", secret: `${Date.now() + 9_999_999}.${buddyMacPart}` })).toBe(false);
   });
 
   it("rejects an expired identity token", async () => {

@@ -6,6 +6,7 @@
  *
  *   npm run demo              # next dev (hot reload)
  *   npm run demo -- --prod    # next build + next start (fast; for demos/recordings)
+ *   npm run demo -- --prod --skip-build   # next start on an existing build (CI)
  */
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -94,6 +95,11 @@ async function main() {
   if (!fs.existsSync(path.join(iconsDir, "icon-192.png"))) {
     spawnSync(process.execPath, ["scripts/make-icons.mjs"], { stdio: "inherit", cwd: root });
   }
+  // Face-recognition models + vendor bundle (gitignored build artifacts that
+  // `predev`/`prebuild` normally copy; the demo starts Next directly).
+  if (!fs.existsSync(path.join(root, "public", "vendor", "face-api.esm.js"))) {
+    spawnSync(process.execPath, ["scripts/copy-face-assets.mjs"], { stdio: "inherit", cwd: root });
+  }
 
   console.log("🌱 Seeding demo data...");
   const seed = spawnSync(process.execPath, binArgs("tsx", ["prisma/seed.ts"]), { stdio: "inherit", cwd: root, env: process.env });
@@ -103,13 +109,15 @@ async function main() {
     process.exit(seed.status ?? 1);
   }
 
-  console.log("\n🚀 Starting Nypun HRMS on http://localhost:3000\n");
+  console.log(`\n🚀 Starting Nypun HRMS on http://localhost:${process.env.PORT || 3000}\n`);
   console.log("   Sign in: admin@nypunhrms.dev / Admin@123  (Admin)");
   console.log("            hr@nypunhrms.dev / Hr@123        (HR)");
   console.log("            worker1@nypunhrms.dev / Worker@123 (Employee)\n");
 
   const prod = process.argv.includes("--prod");
-  if (prod) {
+  // `--skip-build` reuses an existing `.next` production build (CI builds once).
+  const skipBuild = process.argv.includes("--skip-build") && fs.existsSync(path.join(root, ".next", "BUILD_ID"));
+  if (prod && !skipBuild) {
     console.log("🏗  Building a production bundle (npm run demo -- --prod)...");
     const build = spawnSync(process.execPath, binArgs("next", ["build"]), { stdio: "inherit", cwd: root, env: { ...process.env, NODE_ENV: "production" } });
     if (build.status !== 0) {

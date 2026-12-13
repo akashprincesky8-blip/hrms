@@ -10,6 +10,16 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    services:
+      # Shadow database for the migration drift check only.
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: shadow
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 3s --health-retries 10
     steps:
       - uses: actions/checkout@v7
       - name: Setup Node.js
@@ -38,10 +48,18 @@ jobs:
           grep "error TS" /tmp/tsc.txt | head -100 | while IFS= read -r line; do echo "::error::$line"; done || true
           cat /tmp/tsc.txt
           exit "$status"
-      - name: Unit tests
-        run: npm test
-      - name: Unit test coverage (lib layer, gated)
+      - name: Unit + integration tests with coverage (lib layer, gated)
+        # One run: test:coverage executes the full suite, so a separate
+        # `npm test` would run every embedded-Postgres suite twice.
         run: npm run test:coverage
+      - name: Migrations match schema.prisma
+        # Migrations are hand-written SQL; fail if they drift from the schema.
+        run: |
+          npx prisma migrate diff \
+            --from-migrations prisma/migrations \
+            --to-schema-datamodel prisma/schema.prisma \
+            --shadow-database-url "postgresql://postgres:postgres@localhost:5432/shadow" \
+            --exit-code
       - name: Build
         run: npm run build
         env:
@@ -62,3 +80,12 @@ jobs:
           path: playwright-report/
           if-no-files-found: ignore
           retention-days: 7
+
+  docker:
+    # Catches Dockerfile / standalone-output regressions the Node build misses.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the production image
+        run: docker build --target runner -t nypun-hrms:ci .

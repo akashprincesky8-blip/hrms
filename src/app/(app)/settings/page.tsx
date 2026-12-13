@@ -24,6 +24,7 @@ interface PayrollRules {
   pfWageCeiling: number; pfEmployeeRate: number; esiGrossCeiling: number; esiEmployeeRate: number;
   ptAnnualSlabs: { from: number; to: number; monthly: number }[];
   tdsSlabs: { upto: number; rate: number }[]; standardDeduction: number;
+  tdsRebateLimit?: number; tdsCessRate?: number;
 }
 interface Dept { id: string; name: string; code: string; _count: { employees: number } }
 interface Designation { id: string; title: string; level: number }
@@ -594,7 +595,7 @@ export default function SettingsPage() {
       <Card title="Late-arrival engine" subtitle="Grace period, late marks, auto half-day and deduction policy">
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {num("Grace period (minutes)", late.graceMinutes, (v) => setLate({ ...late, graceMinutes: v }), 1, "no penalty within grace")}
-          {num("Late marks before half-day LOP", late.lateMarksBeforeHalfDay, (v) => setLate({ ...late, lateMarksBeforeHalfDay: v }), 1, "0 disables")}
+          {num("Late marks per half-day LOP", late.lateMarksBeforeHalfDay, (v) => setLate({ ...late, lateMarksBeforeHalfDay: v }), 1, "One half-day for every N marks; 0 disables")}
           <Field label="Deduction type">
             <select className="input" value={late.deductionType} onChange={(e) => setLate({ ...late, deductionType: e.target.value })}>
               {["NONE", "PER_MINUTE", "LATE_MARK", "HALF_DAY"].map((t) => <option key={t} value={t}>{t}</option>)}

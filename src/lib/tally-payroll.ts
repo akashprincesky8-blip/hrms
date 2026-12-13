@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { ApiError } from "./errors";
-import { accountLedgerXml, envelope, ledgerEntry, tallyDate, xmlEscape, type TallyVersion } from "./tally-xml";
+import { accountLedgerXml, envelope, ledgerEntry, tallyDate, tallyEducationDate, xmlEscape, type TallyVersion } from "./tally-xml";
 import { monthEnd } from "./utils";
 
 const breakdown = z.object({
@@ -25,6 +25,13 @@ interface Journal {
   slips: Slip[];
   company?: string;
   version: TallyVersion;
+  /** TallyPrime Educational mode: only the 1st, 2nd and 31st can be posted. */
+  educationMode?: boolean;
+}
+
+/** Voucher date, moved onto an Educational-mode day within the same month when needed. */
+function voucherDate(date: Date, educationMode?: boolean) {
+  return tallyDate(educationMode ? tallyEducationDate(date).date : date);
 }
 
 /** Generated only from reviewed payslips. Re-exports use the same remote IDs. */
@@ -69,7 +76,7 @@ export function payrollJournal(input: Journal) {
     }
     const key = xmlEscape(`HRMS-${input.id}-${slip.id}`);
     vouchers.push(`<VOUCHER REMOTEID="${key}" VCHTYPE="Journal" ACTION="Create" OBJVIEW="Accounting Voucher View">
-      <DATE>${tallyDate(monthEnd(input.month))}</DATE><VOUCHERTYPENAME>Journal</VOUCHERTYPENAME>
+      <DATE>${voucherDate(monthEnd(input.month), input.educationMode)}</DATE><VOUCHERTYPENAME>Journal</VOUCHERTYPENAME>
       <VOUCHERNUMBER>${xmlEscape(`SAL-${input.month}-${slip.code}`)}</VOUCHERNUMBER>
       <REFERENCE>${key}</REFERENCE><NARRATION>Salary ${xmlEscape(input.month)} · ${xmlEscape(slip.code)}</NARRATION>
       ${entries.join("\n")}
@@ -100,7 +107,7 @@ export function payrollPayments(input:Journal & {bank:string;date:Date;reference
   if(!Number.isSafeInteger(amount)||amount<0||input.bank.toLowerCase()===liability.toLowerCase())throw new ApiError(409,'Verify payment amount and bank ledger');
   const key=xmlEscape(`HRMS-PAY-${input.id}-${slip.id}`);
   vouchers.push(`<VOUCHER REMOTEID="${key}" VCHTYPE="Payment" ACTION="Create" OBJVIEW="Accounting Voucher View">
-  <DATE>${tallyDate(input.date)}</DATE><VOUCHERTYPENAME>Payment</VOUCHERTYPENAME>
+  <DATE>${voucherDate(input.date, input.educationMode)}</DATE><VOUCHERTYPENAME>Payment</VOUCHERTYPENAME>
   <VOUCHERNUMBER>${xmlEscape(`PAY-${input.month}-${slip.code}`)}</VOUCHERNUMBER>
   <REFERENCE>${xmlEscape(input.reference)}</REFERENCE><NARRATION>Salary payment ${xmlEscape(input.month)} · ${xmlEscape(slip.code)}</NARRATION>
   ${ledgerEntry(liability,true,amount/100)}${ledgerEntry(input.bank,false,amount/100)}

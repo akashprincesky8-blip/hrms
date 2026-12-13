@@ -27,6 +27,9 @@ export function isTallyVersion(value: string | null | undefined): value is Tally
 
 export function xmlEscape(value: string | number | null | undefined): string {
   return String(value == null ? "" : value)
+    // XML 1.0 forbids most control characters even when escaped; one pasted
+    // into a note would make Tally reject the whole import.
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -133,18 +136,23 @@ export function ledgerXml(
 ): string {
   void opts; // envelope dialect is currently identical; retained for versioned extensions.
   const parent = String(client.type).toUpperCase() === "VENDOR" ? "Sundry Creditors" : "Sundry Debtors";
-  const address = [client.addressLine1, client.addressLine2, client.city, client.state, client.pincode]
+  // Tally's own ledger field names: ADDRESS.LIST, LEDSTATENAME, PARTYGSTIN,
+  // INCOMETAXNUMBER (PAN). Unknown tags are silently ignored by Tally.
+  const addressLines = [client.addressLine1, client.addressLine2, [client.city, client.pincode].filter(Boolean).join(" ")]
     .filter(Boolean)
-    .map((v) => xmlEscape(v))
-    .join(", ");
-  const stateXml = client.state ? `\n        <STATE>${xmlEscape(client.state)}</STATE>` : "";
+    .map((line) => `\n          <ADDRESS>${xmlEscape(line)}</ADDRESS>`)
+    .join("");
+  const addressXml = addressLines ? `\n        <ADDRESS.LIST TYPE="String">${addressLines}\n        </ADDRESS.LIST>` : "";
+  const stateXml = client.state ? `\n        <LEDSTATENAME>${xmlEscape(client.state)}</LEDSTATENAME>` : "";
   const pinXml = client.pincode ? `\n        <PINCODE>${xmlEscape(client.pincode)}</PINCODE>` : "";
-  const gstinXml = client.gstin ? `\n        <GSTIN>${xmlEscape(client.gstin)}</GSTIN>` : "";
-  const panXml = client.pan ? `\n        <PANNUMBER>${xmlEscape(client.pan)}</PANNUMBER>` : "";
+  const gstinXml = client.gstin
+    ? `\n        <GSTREGISTRATIONTYPE>Regular</GSTREGISTRATIONTYPE>\n        <PARTYGSTIN>${xmlEscape(client.gstin)}</PARTYGSTIN>`
+    : `\n        <GSTREGISTRATIONTYPE>Unregistered/Consumer</GSTREGISTRATIONTYPE>`;
+  const panXml = client.pan ? `\n        <INCOMETAXNUMBER>${xmlEscape(client.pan)}</INCOMETAXNUMBER>` : "";
   return `      <LEDGER>
         <NAME>${xmlEscape(client.code)}</NAME>
-        <PARENT>${xmlEscape(parent)}</PARENT>${address ? `\n        <ADDRESS>${address}</ADDRESS>` : ""}
-        <COUNTRY>${xmlEscape(client.country || "India")}</COUNTRY>${stateXml}${pinXml}${gstinXml}${panXml}
+        <PARENT>${xmlEscape(parent)}</PARENT>${addressXml}
+        <COUNTRYNAME>${xmlEscape(client.country || "India")}</COUNTRYNAME>${stateXml}${pinXml}${gstinXml}${panXml}
       </LEDGER>`;
 }
 

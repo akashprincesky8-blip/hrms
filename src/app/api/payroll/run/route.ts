@@ -4,7 +4,7 @@ import { Prisma, type OvertimeStatus } from "@prisma/client";
 import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
 import { getCompanySettings } from "@/lib/attendance";
-import { aggregateLateMonth, computePayroll, paidHalfDayFraction, isPayrollWorkingDay } from "@/lib/rules";
+import { aggregateLateMonth, computePayroll, paidHalfDayFraction, isPayrollWorkingDay, pfWages, shiftWindow } from "@/lib/rules";
 import { todayISO, addCalendarDays, currentMonth, monthEnd, monthStart, weekStart } from "@/lib/utils";
 import { dateOnlySchema, monthSchema } from "@/lib/validation";
 import { logError } from "@/lib/logger";
@@ -12,7 +12,7 @@ import { z } from "zod";
 
 const runSchema = z.object({ month: monthSchema });
 
-type AttendanceRow = { adjustedMinutes: number; appliedGraceMinutes: number | null; shiftType: { graceMinutes: number; workingDays: number } | null; employeeId: string; date: Date; status: string; lateMinutes: number; workedMinutes: number; otMinutes: number };
+type AttendanceRow = { adjustedMinutes: number; appliedGraceMinutes: number | null; shiftType: { graceMinutes: number; workingDays: number; startTime?: string; endTime?: string; breakMinutes?: number } | null; employeeId: string; date: Date; status: string; lateMinutes: number; workedMinutes: number; otMinutes: number };
 type OtRow = { id: string; employeeId: string; date: Date; actualMinutes: number; payableMinutes: number | null; multiplier: unknown; status: string };
 
 export const DELETE = handle(async (req: Request) => {
@@ -104,7 +104,7 @@ export const POST = handle(async (req: Request) => {
       }),
       tx.attendanceRecord.findMany({
         where: { companyId: session.companyId, date: { gte: start, lte: end } },
-        select: { employeeId: true, date: true, status: true, checkInAt: true, checkOutAt: true, adjustedMinutes: true, appliedGraceMinutes: true, shiftType: { select: { graceMinutes: true, workingDays: true } }, lateMinutes: true, workedMinutes: true, otMinutes: true },
+        select: { employeeId: true, date: true, status: true, checkInAt: true, checkOutAt: true, adjustedMinutes: true, appliedGraceMinutes: true, shiftType: { select: { graceMinutes: true, workingDays: true, startTime: true, endTime: true, breakMinutes: true } }, lateMinutes: true, workedMinutes: true, otMinutes: true },
       }),
       tx.overtimeLog.findMany({
         where: { companyId: session.companyId, OR: [
@@ -258,6 +258,18 @@ export const POST = handle(async (req: Request) => {
       const weekUsed = new Map<string, number>();
       const buckets: { minutes: number; multiplier: number }[] = [];
       const paidLogs: { id: string; minutes: number }[] = [];
+      // Overtime is paid only for time actually worked beyond the schedule on
+      // that day (all worked time on a week-off or holiday), whatever minutes
+      // an approver entered: approval cannot create unworked overtime.
+      const workedOt = new Map<string, number>();
+      for (const row of records) {
+        const key = row.date.toISOString().slice(0, 10);
+        const offDay = !workDates.has(key) || allHolidaySet.has(key);
+        const scheduled = row.shiftType?.startTime && row.shiftType.endTime
+          ? shiftWindow(row.shiftType.startTime, row.shiftType.endTime, row.shiftType.breakMinutes ?? 0).scheduledMinutes
+          : settings.payrollRules.hoursPerDay * 60;
+        workedOt.set(key, Math.max(0, offDay ? row.workedMinutes : row.workedMinutes - scheduled));
+      }
       for (const log of logs) {
         const weekKey = weekStart(log.date).toISOString().slice(0, 10);
         const usedWeek = weekUsed.get(weekKey) ?? 0;
@@ -268,13 +280,16 @@ export const POST = handle(async (req: Request) => {
           }
           continue;
         }
+        const dayKey = log.date.toISOString().slice(0, 10);
         const minutes = Math.max(0, Math.min(
           log.actualMinutes,
+          workedOt.get(dayKey) ?? 0,
           settings.otRules.dailyCapHours * 60,
           settings.otRules.weeklyCapHours * 60 - usedWeek,
           settings.otRules.monthlyCapHours * 60 - monthUsed,
         ));
         if (!minutes) continue;
+        workedOt.set(dayKey, (workedOt.get(dayKey) ?? 0) - minutes);
         monthUsed += minutes;
         weekUsed.set(weekKey, usedWeek + minutes);
         buckets.push({ minutes, multiplier: Number(log.multiplier) });
@@ -298,7 +313,8 @@ export const POST = handle(async (req: Request) => {
       });
       if(result.totalDeductions>result.grossEarnings)throw new ApiError(409,`Review deductions exceeding earnings for ${employee.employeeCode}`);
       const earnedGross=Math.max(0,result.grossEarnings-(result.lines.find(l=>l.code==="LOP")?.amount??0));
-      const cost=policy?employerCosts(policy.t,basic,gross,basic*Math.max(0,1-lopDays/settings.payrollRules.workingDaysPerMonth),earnedGross):null;
+      const pfBase=pfWages(basic,components);
+      const cost=policy?employerCosts(policy.t,pfBase,gross,pfBase*Math.max(0,1-lopDays/settings.payrollRules.workingDaysPerMonth),earnedGross,result.otPay):null;
       payslipData.push({
         payrollRunId: run.id, employeeId: employee.id, workedDays: result.workedDays,
         paidDays: result.paidDays, lopDays: result.lopDays, grossEarnings: result.grossEarnings,

@@ -85,7 +85,10 @@ export default function TerminalPinsPanel({ canManage }: { canManage: boolean })
     setError(null);
     setSlipDone("");
     try {
-      const result = await post<{ next?: string }>("/api/attendance/sheet", { action: "confirm", token: slip.trim().toUpperCase() });
+      const token = slip.trim().toUpperCase();
+      const preview = await post<{ employee: { code: string; name: string } }>("/api/attendance/sheet", { action: "preview", token });
+      if (!window.confirm(`This slip belongs to ${preview.employee.name} (${preview.employee.code}). Check their ID card — confirm the PIN reset?`)) return;
+      const result = await post<{ next?: string }>("/api/attendance/sheet", { action: "confirm", token });
       setSlipDone(result.next ?? "Slip confirmed. The employee can set a new PIN now.");
       setSlip("");
     } catch (e) {

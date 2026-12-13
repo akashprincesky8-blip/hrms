@@ -67,6 +67,16 @@ export function resetRateLimiter() {
  * Otherwise a direct client could forge X-Forwarded-For to evade per-IP limits;
  * callers still remain limited by their account/email portion of the key.
  */
+/**
+ * The caller's address only when the deployment trusts its proxy; otherwise
+ * null. Use this for per-address buckets: without a trusted proxy every
+ * caller would share one bucket, so one noisy client could lock out all.
+ */
+export function trustedClientIp(req: Request): string | null {
+  if (process.env.TRUST_PROXY_HEADERS !== "true") return null;
+  return clientIp(req);
+}
+
 export function clientIp(req: Request): string {
   if (process.env.TRUST_PROXY_HEADERS !== "true") return "untrusted-proxy";
   const fwd = req.headers.get("x-forwarded-for");
