@@ -3,6 +3,8 @@ import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { dateOnlySchema } from "@/lib/validation";
 import { parseDateOnly } from "@/lib/utils";
+import { nextInvoiceNumber } from "@/lib/billing";
+import { getBillingConfig } from "@/lib/billing-server";
 
 type Ctx = { params: Promise<{ id: string }> };
 async function findCompanyInvoice(companyId: string, id: string) {
@@ -76,10 +78,16 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   // Re-read and apply inside a Serializable transaction guarded by the
   // status we validated against, so concurrent payment edits cannot both
   // pass the amountPaid/total checks on stale reads.
+  const prefix = data.status === "ISSUED" && invoice.number.startsWith("DRAFT-") ? (await getBillingConfig(session.companyId)).invoicePrefix : null;
   const updated = await db.$transaction(async (tx) => {
     const fresh = await tx.invoice.findFirst({ where: { id, companyId: session.companyId } });
     if (!fresh || fresh.tallySyncClaimId || fresh.status !== invoice.status || Number(fresh.amountPaid) !== currentPaid) {
       throw new Error("INVOICE_CONFLICT");
+    }
+    // Issuing takes the next number in the GST series (Serializable: no two issues share one).
+    if (prefix !== null) {
+      const existing = await tx.invoice.findMany({ where: { companyId: session.companyId }, select: { number: true } });
+      data.number = nextInvoiceNumber(fresh.date, prefix, existing.map((item) => item.number));
     }
     const updated = await tx.invoice.update({ where: { id }, data });
     await tx.auditLog.create({ data: { companyId: session.companyId, userId: session.sub, action: "INVOICE_UPDATED", entity: "Invoice", entityId: id, metaJson: { fields: Object.keys(data), status: updated.status } } });

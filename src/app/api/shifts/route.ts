@@ -4,7 +4,7 @@ import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
 import { parsePagination, paginationMeta, dateOnlySchema } from "@/lib/validation";
 import { addCalendarDays, dateOnlyInTimeZone, parseDateOnly } from "@/lib/utils";
-import { getCompanySettings } from "@/lib/attendance";
+import { getCompanySettings, isRangeInLockedPayroll, PAYROLL_LOCKED_MESSAGE } from "@/lib/attendance";
 import { shiftWindow } from "@/lib/rules";
 import { writeAudit } from "@/lib/audit";
 
@@ -60,7 +60,33 @@ const assignSchema = z.object({
   startDate: dateOnlySchema,
 });
 
-const bodySchema = z.union([createSchema, assignSchema]);
+// Explicit optionals (no defaults): an edit changes only the fields it sends.
+const time = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "Use HH:MM 24-hour format");
+const updateSchema = z.object({
+  action: z.literal("update"),
+  id: z.string().min(1),
+  name: z.string().trim().min(1).optional(),
+  startTime: time.optional(),
+  endTime: time.optional(),
+  graceMinutes: z.number().int().min(0).optional(),
+  breakMinutes: z.number().int().min(0).optional(),
+  isNightShift: z.boolean().optional(),
+  workingDays: z.number().int().min(1).max(7).optional(),
+  color: z.string().optional(),
+});
+
+const deleteTypeSchema = z.object({ action: z.literal("delete"), id: z.string().min(1) });
+
+const editAssignmentSchema = z.object({
+  action: z.literal("update-assignment"),
+  id: z.string().min(1),
+  shiftTypeId: z.string().min(1).optional(),
+  startDate: dateOnlySchema.optional(),
+});
+
+const deleteAssignmentSchema = z.object({ action: z.literal("delete-assignment"), id: z.string().min(1) });
+
+const bodySchema = z.union([createSchema, assignSchema, updateSchema, deleteTypeSchema, editAssignmentSchema, deleteAssignmentSchema]);
 
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR"]);
@@ -90,6 +116,10 @@ export const POST = handle(async (req: Request) => {
   });
     return Response.json({ shiftType }, { status: 201 });
   }
+
+  if (d.action === "update") return updateShiftType(session, d);
+  if (d.action === "delete") return deleteShiftType(session, d.id);
+  if (d.action === "update-assignment" || d.action === "delete-assignment") return changeAssignment(session, d);
 
   // action === "assign": both employee and shift must belong to this company.
   const [employee, shift] = await Promise.all([
@@ -125,3 +155,96 @@ export const POST = handle(async (req: Request) => {
   });
   return Response.json({ assignment }, { status: 201 });
 });
+
+type Session = Awaited<ReturnType<typeof requireAuth>>;
+
+/** Months already processed by payroll in which this shift type was worked. */
+async function workedInLockedPayroll(companyId: string, shiftTypeId: string) {
+  const runs = await db.payrollRun.findMany({ where: { companyId, status: { in: ["PROCESSING", "COMPLETED", "LOCKED"] } }, select: { month: true } });
+  if (!runs.length) return false;
+  const months = runs.map((r) => {
+    const start = parseDateOnly(`${r.month}-01`)!;
+    return { date: { gte: start, lt: new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 1)) } };
+  });
+  return (await db.attendanceRecord.count({ where: { companyId, shiftTypeId, OR: months } })) > 0;
+}
+
+async function updateShiftType(session: Session, d: z.infer<typeof updateSchema>) {
+  const current = await db.shiftType.findFirst({ where: { id: d.id, companyId: session.companyId } });
+  if (!current) return jsonError("Shift not found", 404);
+  const next = {
+    startTime: d.startTime ?? current.startTime, endTime: d.endTime ?? current.endTime, breakMinutes: d.breakMinutes ?? current.breakMinutes,
+    graceMinutes: d.graceMinutes ?? current.graceMinutes, workingDays: d.workingDays ?? current.workingDays, isNightShift: d.isNightShift ?? current.isNightShift,
+  };
+  if (next.startTime === next.endTime || !shiftWindow(next.startTime, next.endTime, next.breakMinutes).scheduledMinutes) return jsonError("Shift length must exceed its unpaid break");
+  const timingChanged = (Object.keys(next) as (keyof typeof next)[]).some((key) => next[key] !== current[key]);
+  // Payroll already processed reads hours, grace and working days from the
+  // shift type: changing them would silently rewrite closed months.
+  if (timingChanged && await workedInLockedPayroll(session.companyId, current.id)) {
+    return jsonError("This shift was worked in a payroll month that is already processed, so its timings cannot change. Create a new shift type and assign it from a future date instead.", 409);
+  }
+  const shiftType = await db.$transaction(async (tx) => {
+    const updated = await tx.shiftType.update({ where: { id: current.id }, data: { ...next, ...(d.name ? { name: d.name } : {}), ...(d.color ? { color: d.color } : {}) } });
+    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "SHIFT_UPDATED", entity: "ShiftType", entityId: current.id, meta: { before: { ...current }, after: { ...updated } } }, tx);
+    return updated;
+  });
+  return Response.json({ shiftType });
+}
+
+async function deleteShiftType(session: Session, id: string) {
+  const shift = await db.shiftType.findFirst({
+    where: { id, companyId: session.companyId },
+    include: { _count: { select: { assignments: true, employees: true, attendance: true, overtimeLogs: true, siteAssignments: true } } },
+  });
+  if (!shift) return jsonError("Shift not found", 404);
+  const used = Object.values(shift._count).some((n) => n > 0);
+  if (used) return jsonError("This shift is in use (roster, default shift, attendance, overtime or site duty) and cannot be deleted", 409);
+  await db.$transaction(async (tx) => {
+    await tx.shiftType.delete({ where: { id: shift.id } });
+    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "SHIFT_DELETED", entity: "ShiftType", entityId: shift.id, meta: { code: shift.code } }, tx);
+  });
+  return Response.json({ ok: true });
+}
+
+/**
+ * Edit or withdraw a roster entry that has not started yet. Entries already
+ * in effect are history (attendance and payroll read them); change those by
+ * assigning a new shift from a future date.
+ */
+async function changeAssignment(session: Session, d: z.infer<typeof editAssignmentSchema> | z.infer<typeof deleteAssignmentSchema>) {
+  const settings = await getCompanySettings(session.companyId);
+  const today = dateOnlyInTimeZone(new Date(), settings.timezone);
+  const result = await db.$transaction(async (tx) => {
+    const row = await tx.shiftAssignment.findFirst({ where: { id: d.id, employee: { companyId: session.companyId, AND: teamScope(session) } } });
+    if (!row) throw new ApiError(404, "Assignment not found");
+    await tx.$queryRaw`SELECT id FROM "Employee" WHERE id = ${row.employeeId} AND "companyId" = ${session.companyId} FOR UPDATE`;
+    if (row.startDate < today) throw new ApiError(409, "This assignment has already started; assign a new shift from a future date instead");
+    if (await isRangeInLockedPayroll(session.companyId, row.startDate, row.endDate ?? row.startDate)) throw new ApiError(409, PAYROLL_LOCKED_MESSAGE);
+    // The entry just before this one ends the day before it starts.
+    const previous = await tx.shiftAssignment.findFirst({ where: { employeeId: row.employeeId, id: { not: row.id }, startDate: { lt: row.startDate } }, orderBy: { startDate: "desc" } });
+    const following = await tx.shiftAssignment.findFirst({ where: { employeeId: row.employeeId, id: { not: row.id }, startDate: { gt: row.startDate } }, orderBy: { startDate: "asc" } });
+    const joinsPrevious = previous?.endDate && previous.endDate.getTime() === addCalendarDays(row.startDate, -1).getTime();
+    if (d.action === "delete-assignment") {
+      await tx.shiftAssignment.delete({ where: { id: row.id } });
+      // Close the gap: the earlier shift continues for the withdrawn period.
+      if (previous && joinsPrevious) await tx.shiftAssignment.update({ where: { id: previous.id }, data: { endDate: row.endDate } });
+      await writeAudit({ companyId: session.companyId, userId: session.sub, action: "SHIFT_ASSIGNMENT_DELETED", entity: "ShiftAssignment", entityId: row.id, meta: { employeeId: row.employeeId, shiftTypeId: row.shiftTypeId, startDate: row.startDate.toISOString().slice(0, 10) } }, tx);
+      return { deleted: true };
+    }
+    const shiftTypeId = d.shiftTypeId ?? row.shiftTypeId;
+    if (!await tx.shiftType.count({ where: { id: shiftTypeId, companyId: session.companyId } })) throw new ApiError(404, "Shift not found");
+    const startDate = d.startDate ? parseDateOnly(d.startDate)! : row.startDate;
+    if (startDate < today) throw new ApiError(409, "Choose today or a later date");
+    if (row.endDate && startDate > row.endDate) throw new ApiError(409, "The start date must be on or before the assignment's end date");
+    if (following && startDate >= following.startDate) throw new ApiError(409, "Another assignment starts on or before that date; choose an earlier date or remove it first");
+    if (previous && startDate <= previous.startDate) throw new ApiError(409, "The previous assignment starts on or after that date; choose a later date");
+    if (await isRangeInLockedPayroll(session.companyId, startDate, row.endDate ?? startDate)) throw new ApiError(409, PAYROLL_LOCKED_MESSAGE);
+    if (previous && (joinsPrevious || !previous.endDate || previous.endDate >= startDate)) {
+      await tx.shiftAssignment.update({ where: { id: previous.id }, data: { endDate: addCalendarDays(startDate, -1) } });
+    }
+    const updated = await tx.shiftAssignment.update({ where: { id: row.id }, data: { shiftTypeId, startDate }, include: { shiftType: true, employee: { select: { firstName: true, lastName: true } } } });
+    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "SHIFT_ASSIGNMENT_UPDATED", entity: "ShiftAssignment", entityId: row.id, meta: { before: { shiftTypeId: row.shiftTypeId, startDate: row.startDate.toISOString().slice(0, 10) }, after: { shiftTypeId, startDate: startDate.toISOString().slice(0, 10) } } }, tx);
+    return { assignment: updated };
+  });
+  return Response.json(result);
+}

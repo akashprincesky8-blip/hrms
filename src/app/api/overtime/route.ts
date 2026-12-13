@@ -34,14 +34,17 @@ export const GET = handle(async (req: Request) => {
     take: 300,
   });
 
+  // An approver's own overtime is reviewed by someone else, so it is never in
+  // their own approval queue (the API refuses a self-review anyway).
   const pending = isApprover
-    ? logs.filter((l) => l.status === "PENDING" || l.status === "AUTO_DRAFT")
+    ? logs.filter((l) => (l.status === "PENDING" || l.status === "AUTO_DRAFT") && l.employeeId !== session.employeeId)
     : [];
 
   const paidableStatuses: OvertimeStatus[] = settings.otRules.requirePreApproval ? ["APPROVED", "PAID"] : ["AUTO_DRAFT", "APPROVED", "PAID"];
+  // "Your OT usage" is always the viewer's own, also for approvers.
   const monthApprovedMinutes = await db.overtimeLog.aggregate({
     where: {
-      ...employeeScope,
+      companyId: session.companyId, employeeId: session.employeeId ?? "",
       date: { gte: monthStart(month), lte: monthEnd(month) },
       status: { in: paidableStatuses },
     },
@@ -49,7 +52,7 @@ export const GET = handle(async (req: Request) => {
   });
 
   return Response.json({
-    logs,
+    logs: logs.map((l) => ({ ...l, own: l.employeeId === session.employeeId })),
     pending,
     policy: settings.otRules,
     monthApprovedMinutes: monthApprovedMinutes._sum.actualMinutes ?? 0,
@@ -83,12 +86,19 @@ export const POST = handle(async (req: Request) => {
   const settings = await getCompanySettings(session.companyId);
   if (!settings.otRules.enabled) return jsonError("Overtime is disabled for this company");
 
+  // Show the company's own rate on the request (checkout recalculates it from the actual punches).
+  const holiday = await db.holiday.findUnique({ where: { companyId_date: { companyId: session.companyId, date } } });
+  const otType = holiday ? "HOLIDAY" as const : date.getUTCDay() === settings.weekOffDay ? "WEEK_OFF" as const : "WEEKDAY" as const;
+  const multiplier = otType === "HOLIDAY" ? settings.otRules.holidayMultiplier : otType === "WEEK_OFF" ? settings.otRules.weekOffMultiplier : settings.otRules.weekdayMultiplier;
+
   const log = await db.$transaction(async (tx) => {
     const log = await tx.overtimeLog.create({
     data: {
       companyId: session.companyId,
       employeeId: session.employeeId!,
       date,
+      otType,
+      multiplier,
       plannedMinutes: d.plannedMinutes,
       reason: d.reason,
       status: "PENDING",

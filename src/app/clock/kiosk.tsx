@@ -50,7 +50,8 @@ export default function KioskScreen() {
   const [message, setMessage] = useState("");
   const [match, setMatch] = useState<{ employee: EnrolledFace; similarity: number; quality: number } | null>(null);
   const [result, setResult] = useState<PunchResponse | null>(null);
-  const [now, setNow] = useState(() => new Date());
+  // Set after mount only, so the server render never disagrees with the browser clock.
+  const [now, setNow] = useState<Date | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const busy = useRef(false);
@@ -62,6 +63,7 @@ export default function KioskScreen() {
   }, []);
 
   useEffect(() => {
+    setNow(new Date());
     const timer = window.setInterval(() => setNow(new Date()), 1000);
     return () => window.clearInterval(timer);
   }, []);
@@ -290,7 +292,7 @@ export default function KioskScreen() {
       <header className="flex items-center justify-between rounded-2xl bg-indigo-950 px-4 py-3 text-white">
         <div>
           <p className="text-xs text-indigo-200">{info.device.label}</p>
-          <p className="font-mono text-2xl font-bold tabular-nums">{now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: true, timeZone: info.timezone })}</p>
+          <p className="font-mono text-2xl font-bold tabular-nums">{now ? now.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", hour12: true, timeZone: info.timezone }) : "\u00a0"}</p>
         </div>
         <button
           className="rounded-lg p-2 text-indigo-200 hover:bg-white/10"
@@ -369,7 +371,7 @@ export default function KioskScreen() {
           )}
         </div>
         <p className="flex items-center justify-center gap-1 text-center text-[11px] text-slate-400">
-          <Clock3 size={12} /> {roster.length} faces enrolled · {info.policy.matchThreshold * 100}% threshold
+          <Clock3 size={12} /> {roster.length} faces enrolled · {Math.round(info.policy.matchThreshold * 100)}% threshold
           {info.device.requireFace && <Badge tone="green">face required</Badge>}
         </p>
         <button className="mx-auto block text-[11px] text-slate-300 underline" onClick={() => { window.localStorage.removeItem(KEY_STORAGE); setDeviceKey(""); setInfo(null); }}>

@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { handle, requireAuth, jsonError } from "@/lib/api";
-import { isValidGstin } from "@/lib/billing";
+import { handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
+import { gstinProblem } from "@/lib/billing";
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -34,10 +34,9 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   if (!existing) return jsonError("Client not found", 404);
 
   const parsed = patchSchema.safeParse(await req.json().catch(() => null));
-  if (!parsed.success) return jsonError("Invalid client data");
-  if (parsed.data.gstin !== undefined && !isValidGstin(parsed.data.gstin)) {
-    return jsonError("GSTIN must be 15 characters");
-  }
+  if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid client data"));
+  const gstinError = gstinProblem(parsed.data.gstin !== undefined ? parsed.data.gstin : existing.gstin, parsed.data.state !== undefined ? parsed.data.state : existing.state);
+  if (gstinError) return jsonError(gstinError);
 
   const data = { ...parsed.data };
   if (typeof data.gstin === "string") data.gstin = data.gstin.trim().toUpperCase() || null;

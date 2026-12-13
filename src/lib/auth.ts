@@ -155,6 +155,13 @@ export async function getFreshSession(cookieName: string = SESSION_COOKIE): Prom
   // older tokenVersion and stop verifying here. Tokens minted before this
   // column existed have no version claim and count as version 0.
   if ((claims.tokenVersion ?? 0) !== user.tokenVersion) return null;
+  // A terminal (code + PIN) session lives only as long as the PIN it was
+  // opened with. PIN changes don't touch tokenVersion, so they never sign the
+  // employee out of the web or mobile app.
+  if (claims.loginMethod === "code") {
+    const issuedAt = (claims as { iat?: number }).iat;
+    if (!user.pinHash || !user.pinSetAt || !issuedAt || issuedAt * 1000 + 999 < user.pinSetAt.getTime()) return null;
+  }
   return {
     sub: user.id,
     email: user.email,

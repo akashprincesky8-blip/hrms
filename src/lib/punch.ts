@@ -21,6 +21,7 @@ import {
   computeLateArrival,
   graceMinutesForShift,
   inOvernightTail,
+  isPayrollWorkingDay,
   minutesSinceMidnight,
   parseHHMM,
   shiftWindow,
@@ -125,8 +126,10 @@ export async function performCheckIn(actor: Actor, targetEmployeeId: string, bod
   const lateCount = await db.attendanceRecord.count({
     where: { employeeId: targetEmployeeId, companyId: actor.companyId, status: "LATE", date: { gte: monthStart(dateOnly.toISOString().slice(0, 7)), lt: dateOnly } },
   });
+  // Work on a week-off or holiday has no shift start to be late for.
+  const weekOff = !holiday && !isPayrollWorkingDay(dateOnly, settings.weekOffDay, shift?.workingDays ?? 6, false);
   let late = { lateMinutes: 0, isLate: false, isEscalation: false, effectiveLateMinutes: 0 };
-  if (shift && !holiday) {
+  if (shift && !holiday && !weekOff) {
     const win = shiftWindow(shift.startTime, shift.endTime, shift.breakMinutes);
     late = computeLateArrival(parseHHMM(shift.startTime), now, {
       ...settings.lateRules,
@@ -260,7 +263,22 @@ export async function performCheckOut(actor: Actor, targetEmployeeId: string, bo
       data: { checkOutAt: now },
     });
     if (claim.count !== 1) throw new ApiError(409, "This check-in has already been closed or changed");
-    if (computed.otMinutes > 0 && settings.otRules.autoDetectFromAttendance) {
+    // Overtime requested in advance and approved before the shift carries no
+    // worked minutes until now: fill in what was actually worked, never more
+    // than was approved, and keep the approval.
+    const preApproved = await tx.overtimeLog.findFirst({
+      where: { employeeId: targetEmployeeId, date: record.date, status: "APPROVED", plannedMinutes: { not: null } },
+    });
+    if (preApproved) {
+      await tx.overtimeLog.update({
+        where: { id: preApproved.id },
+        data: {
+          actualMinutes: Math.min(computed.otMinutes, preApproved.plannedMinutes ?? 0),
+          shiftTypeId: preApproved.shiftTypeId ?? shift?.id, payslipId: null,
+          ...(computed.otMinutes > 0 ? { otType: computed.otType ?? preApproved.otType, multiplier: computed.otMultiplier } : {}),
+        },
+      });
+    } else if (computed.otMinutes > 0 && settings.otRules.autoDetectFromAttendance) {
       const approved = !settings.otRules.requirePreApproval;
       await tx.overtimeLog.upsert({
         where: { employeeId_date: { employeeId: targetEmployeeId, date: record.date } },

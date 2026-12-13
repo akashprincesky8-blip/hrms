@@ -339,9 +339,17 @@ describe("database-backed route workflows", () => {
     } finally { await shared.db.regularizationRequest.delete({ where: { id: own.id } }); }
   });
 
-  it("refuses employee payslip data and logs restricted settings attempts", async () => {
+  it("limits employees to their own approved payslips and logs restricted settings attempts", async () => {
     shared.role = "EMPLOYEE";
+    const own = await call(payslips,new Request("http://localhost/api/payroll/payslips?month=2024-11"));
+    expect(own.status).toBe(200);
+    const body = await own.json();
+    expect(body.isApprover).toBe(false);
+    expect(body.runs).toEqual([]);
+    expect(body.payslips.every((p: { employeeId: string }) => p.employeeId === "e")).toBe(true);
+    shared.employeeId = undefined as unknown as string;
     expect((await call(payslips,new Request("http://localhost/api/payroll/payslips"))).status).toBe(403);
+    shared.employeeId = "e";
     shared.role = "ADMIN";
     expect((await call(settingsPatch,send("PATCH","/api/settings",{payrollRules:{...DEFAULT_PAYROLL_RULES,countryPreset:"NONE"}}))).status).toBe(403);
     expect(await shared.db.auditLog.count({where:{action:"STATUTORY_CHANGE_DENIED"}})).toBe(1);

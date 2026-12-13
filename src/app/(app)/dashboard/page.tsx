@@ -118,7 +118,7 @@ export default function DashboardPage() {
                     <div className="h-1 w-full rounded bg-slate-200" />
                   )}
                   {/* Date labels only where 14 bars have room; bars stay usable on phones. */}
-                  <span className="hidden text-[9px] text-slate-400 min-[480px]:block">{t.date}</span>
+                  <span className="hidden text-[10px] text-slate-500 min-[480px]:block">{t.date}</span>
                 </div>
               );
             })}
@@ -177,7 +177,7 @@ export default function DashboardPage() {
                     <p className="text-sm font-medium text-slate-800">{n.title}</p>
                   )}
                   {n.body && <p className="text-xs text-slate-500">{n.body}</p>}
-                  <p className="text-[11px] text-slate-400">{fmtInstantDate(n.createdAt)}</p>
+                  <p className="text-[11px] text-slate-500">{fmtInstantDate(n.createdAt)}</p>
                 </div>
                 <button type="button" onClick={() => markRead(n.id)} className="btn-secondary shrink-0 !px-2 !py-1" title="Mark read">
                   <Check size={13} />

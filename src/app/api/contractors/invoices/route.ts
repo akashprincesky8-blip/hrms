@@ -35,7 +35,7 @@ const action = z.discriminatedUnion('action', [
 const round = (v: number) => Math.round(v * 100) / 100;
 
 export const GET = handle(async (req) => {
-  const { companyId, role } = await requireAuth(['ADMIN', 'HR']);
+  const { companyId, role, sub } = await requireAuth(['ADMIN', 'HR']);
   await requireModule(companyId);
   const params = new URL(req.url).searchParams;
   const month = params.get('month') ?? '';
@@ -64,6 +64,7 @@ export const GET = handle(async (req) => {
     invoices: invoices.map((i) => ({ ...i, reconciled: reconciliations.filter((r) => r.invoiceId === i.id) })),
     rows: roster.map((r) => ({ ...r, paid: !!r.employee?.payslips.length })),
     admin: role === 'ADMIN',
+    sub,
   });
 });
 

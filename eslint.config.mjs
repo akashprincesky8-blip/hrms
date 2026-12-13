@@ -10,6 +10,7 @@ const config = [
   {
     ignores: [
       ".next/**",
+      ".next-*/**",
       "coverage/**",
       "public/sw.js",
       "next-env.d.ts",

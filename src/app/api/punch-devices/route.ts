@@ -18,9 +18,9 @@ const schema = z.discriminatedUnion("action", [
     action: z.literal("create"),
     label: z.string().trim().min(2).max(80),
     code: z.string().trim().min(2).max(40).regex(/^[A-Za-z0-9_.-]+$/, "Use letters, digits, dot, dash or underscore"),
-    locationId: z.string().min(1).optional(),
-    latitude: z.number().min(-90).max(90).optional(),
-    longitude: z.number().min(-180).max(180).optional(),
+    locationId: z.string().min(1).nullable().optional(),
+    latitude: z.number().min(-90).max(90).nullable().optional(),
+    longitude: z.number().min(-180).max(180).nullable().optional(),
     radius: z.number().int().min(10).max(5000).default(200),
     requireFace: z.boolean().default(true),
     allowBuddy: z.boolean().default(false),
@@ -76,7 +76,7 @@ export const POST = handle(async (req: Request) => {
       ? await db.location.findFirst({ where: { id: d.locationId, companyId: session.companyId }, select: { id: true } })
       : null;
     if (d.locationId && !location) throw new ApiError(404, "Select a location of this company");
-    if ((d.latitude === undefined) !== (d.longitude === undefined)) throw new ApiError(400, "Provide both device coordinates or neither");
+    if ((d.latitude == null) !== (d.longitude == null)) throw new ApiError(400, "Provide both device coordinates or neither");
     if (await db.punchDevice.count({ where: { companyId: session.companyId, code: d.code } })) throw new ApiError(409, "Device code already exists");
     const key = newKey(d.code);
     const device = await db.punchDevice.create({

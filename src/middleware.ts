@@ -13,7 +13,7 @@ const PAGE_ROLES: [prefix: string, roles: string[]][] = [
   ["/tasks", ["ADMIN", "HR"]],
   ["/settlements", ["ADMIN", "HR"]],
   ["/compensation", ["ADMIN", "HR"]],
-  ["/payroll", ["ADMIN", "HR"]],
+  ["/payroll", ["ADMIN", "HR", "MANAGER", "EMPLOYEE"]],
   ["/contractors", ["ADMIN", "HR"]],
   ["/employees", ["ADMIN", "HR", "MANAGER"]],
   ["/reports", ["ADMIN", "HR", "MANAGER"]],
@@ -47,6 +47,14 @@ export async function middleware(req: NextRequest) {
   const claims = await sessionClaims(req);
 
   if (pathname === "/login") {
+    // The app layout sends a signed-but-revoked session here (password reset,
+    // deactivation, PIN reissue). Drop the stale cookie instead of bouncing
+    // back to the dashboard, which would loop forever.
+    if (req.nextUrl.searchParams.get("expired") === "1") {
+      const res = NextResponse.next();
+      res.cookies.set(SESSION_COOKIE, "", { httpOnly: true, path: "/", maxAge: 0 });
+      return res;
+    }
     if (claims) return NextResponse.redirect(new URL(claims.mustChangePassword ? "/change-password" : "/dashboard", req.url));
     return NextResponse.next();
   }
@@ -83,5 +91,5 @@ export async function middleware(req: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/((?!api|clock/sw.js|clock/manifest.webmanifest|_next/static|_next/image|favicon.ico|sw.js|manifest.json|icons).*)"],
+  matcher: ["/((?!api|clock/sw.js|clock/manifest.webmanifest|_next/static|_next/image|favicon.ico|sw.js|manifest.json|offline.html|robots.txt|icons/|vendor/|face-models/).*)"],
 };

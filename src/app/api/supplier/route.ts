@@ -36,8 +36,9 @@ export const GET = handle(async (req: Request) => {
       where: {
         contractorId,
         isActive: true,
-        // Current roster plus anything rostered during the selected month.
-        OR: [{ date: null }, { date: { gte: start, lte: end } }],
+        // Same register the company sees: workers assigned for this month.
+        // (Undated rows are not an assignment and are not billed.)
+        date: { gte: start, lte: end },
       },
       orderBy: [{ name: "asc" }],
       select: {
@@ -108,6 +109,7 @@ export const GET = handle(async (req: Request) => {
       isActive: contractor.isActive,
       company: contractor.company.name,
       currency: contractor.company.currency,
+      timezone: contractor.company.timezone,
     },
     workers,
     summary: {

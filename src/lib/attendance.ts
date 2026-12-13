@@ -127,14 +127,17 @@ export async function computePunchPair(opts: {
     ...settings.lateRules,
     graceMinutes: graceMinutesForShift(shift?.graceMinutes, settings.lateRules.graceMinutes),
   };
-  const late = computeLateArrival(
-    win.start,
-    opts.checkInAt,
-    lateRulesForShift,
-    opts.existingLateCountThisMonth,
-    settings.timezone,
-    win.end,
-  );
+  // Work on a week-off or holiday has no shift start to be late for.
+  const late = holiday || weekOff
+    ? { lateMinutes: 0, isLate: false, isEscalation: false, effectiveLateMinutes: 0 }
+    : computeLateArrival(
+      win.start,
+      opts.checkInAt,
+      lateRulesForShift,
+      opts.existingLateCountThisMonth,
+      settings.timezone,
+      win.end,
+    );
 
   let earlyLeaveMinutes = 0;
   if (shift) {

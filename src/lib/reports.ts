@@ -68,7 +68,7 @@ export async function buildReportRows(companyId: string, month: string, type: Re
     const halfDays = records.filter((record) => record.status === "HALF_DAY").length;
     const workedMinutes = records.reduce((sum, record) => sum + record.workedMinutes, 0);
     const otMinutes = records.reduce((sum, record) => sum + record.otMinutes, 0);
-    const base = { employeeCode: employee.employeeCode, name: `${employee.firstName} ${employee.lastName}`, department: employee.department?.name };
+    const base = { employeeCode: employee.employeeCode, name: `${employee.firstName} ${employee.lastName}`, department: employee.department?.name ?? "" };
 
     if (type === "late") {
       const effective = records.map(lateAfterGrace);

@@ -1,0 +1,4 @@
+# Nypun HRMS is a private business application: only the sign-in page may be indexed.
+User-agent: *
+Allow: /login$
+Disallow: /

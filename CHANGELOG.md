@@ -4,7 +4,50 @@ All notable changes to Nypun HRMS are documented here. Format based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 semver-ish with `0.x` while the product is in MVP.
 
-## [Unreleased] — Statutory payroll, access control and developer-experience fixes
+## [Unreleased] — Installable app (PWA), offline outbox, push notifications and module audit fixes
+
+### Added — installable app
+
+- Full manifest (all icon sizes, maskable icons, shortcuts, `display_override`,
+  launch handler), Apple/Windows meta tags and a safe-area aware viewport.
+- **Install app** button (Chrome/Edge/Android prompt; Add-to-Home-Screen steps on
+  iOS), hidden once the app runs installed.
+- Service worker v8: hashed static assets cache-first, pages network-only with an
+  offline fallback page, `/api/*` never cached (offline it answers 503 +
+  `X-Offline: 1`). A new version shows **Update now** instead of reloading on its own.
+- Mobile bottom navigation per role with a **More** menu, 44px touch targets,
+  sticky desktop sidebar, Alt+1…9 menu shortcuts, page loading skeleton.
+- **Offline outbox** (IndexedDB, per user): leave applications, expense/advance
+  requests and petty-cash vouchers made offline are kept on the device and sent
+  when the connection returns, with an `Idempotency-Key` so retries never create
+  duplicates. Refused items stay visible with Retry/Discard; nothing is shown as
+  submitted until the server accepts it.
+- **Push notifications** (Web Push / VAPID): opt-in from the sidebar, generic
+  text only (no salary or personal details), deep links, app-icon badge,
+  subscription renewal and removal. New `PushSubscription` and `IdempotencyKey`
+  tables (`prisma migrate deploy`).
+- Sign-out removes the device's push subscription, offline data and app caches.
+
+### Fixed — module audit
+
+- Expired sessions no longer loop between `/login` and the app.
+- Employees: edit loads and saves reporting manager, personal, bank and statutory
+  fields; only changed fields are sent; **Create login** for employees without one;
+  you can't exit yourself or the last active admin.
+- Settings: departments/designations and holidays can be edited and deleted;
+  errors and success messages are shown separately; labour-provider logins are
+  read-only.
+- Invoices: clients can be edited; drafts get a number only when issued; strict
+  GSTIN check; place of supply printed and used for IGST vs CGST/SGST; discount
+  can't exceed the subtotal; part payments; default GST rate from Settings.
+- Employees and managers see their own approved payslips under **My payslips**.
+- Terminal PIN changes end terminal sessions without signing the person out of
+  the web app.
+- Contractors: the maker of an invoice can't approve it; the form keeps input on error.
+- Camera is allowed for face enrolment and the office kiosk (`Permissions-Policy`).
+- A correct password on a suspended organization explains the suspension.
+
+## [Unreleased, earlier] — Statutory payroll, access control and developer-experience fixes
 
 ### Fixed — payroll and compliance
 
