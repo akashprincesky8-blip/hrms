@@ -9,23 +9,35 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { db } from "./db";
 import { ApiError } from "./errors";
-import { clientIp } from "./ratelimit";
+import { trustedClientIp } from "./ratelimit";
 import { sharedRateLimit } from "./ratelimit-server";
 import { sessionSecret } from "./session-secret";
 
 const DEVICE_RATE_LIMIT = 240;
 
-/** Resolve the calling device from `x-device-key`, with a per-IP budget. */
+/**
+ * Resolve the calling device from `x-device-key`. The budget is per device
+ * (after the key is verified), so an unauthenticated caller who guesses a
+ * key prefix cannot exhaust a real device's budget. Unknown keys are only
+ * throttled per source address when the proxy is trusted.
+ */
 export async function authenticateDevice(req: Request) {
   const key = req.headers.get("x-device-key") ?? "";
-  // Postgres-backed like every other production throttle, so the budget holds
-  // across replicas and restarts instead of being per-process.
-  const limit = await sharedRateLimit(`kiosk:${clientIp(req)}:${key.slice(0, 12)}`, DEVICE_RATE_LIMIT, 60_000);
-  if (!limit.allowed) throw new ApiError(429, "Too many requests from this device. Wait a minute.");
   if (!key.startsWith("pdev_")) throw new ApiError(401, "Device key missing");
   const keyHash = createHash("sha256").update(key).digest("hex");
   const device = await db.punchDevice.findFirst({ where: { keyHash, isActive: true } });
-  if (!device) throw new ApiError(401, "This office device is not registered or was disabled");
+  if (!device) {
+    const ip = trustedClientIp(req);
+    if (ip) {
+      const bad = await sharedRateLimit(`kiosk-unknown:${ip}`, 60, 60_000);
+      if (!bad.allowed) throw new ApiError(429, "Too many requests from this address. Wait a minute.");
+    }
+    throw new ApiError(401, "This office device is not registered or was disabled");
+  }
+  // Postgres-backed like every other production throttle, so the budget holds
+  // across replicas and restarts instead of being per-process.
+  const limit = await sharedRateLimit(`kiosk-device:${device.id}`, DEVICE_RATE_LIMIT, 60_000);
+  if (!limit.allowed) throw new ApiError(429, "Too many requests from this device. Wait a minute.");
   return device;
 }
 
@@ -61,15 +73,23 @@ export function verifyIdentity(token: string, deviceId: string, companyId: strin
   }
 }
 
+/** How long a supervisor's buddy-punch verification stays usable. */
+export const BUDDY_SECRET_TTL_MS = 120_000;
+
+function buddyMac(deviceId: string, operatorUserId: string, targetEmployeeId: string, exp: number) {
+  return createHmac("sha256", sessionSecret())
+    .update(`buddy:${deviceId}:${operatorUserId}:${targetEmployeeId}:${exp}`)
+    .digest("base64url");
+}
+
 /**
  * Secret proving a supervisor/HR/Manager verified a coworker's punch on this
- * device. It is bound to the device, the operator and the target employee, so
- * it can be used for exactly that one punch.
+ * device. It is bound to the device, the operator and the target employee,
+ * and expires after BUDDY_SECRET_TTL_MS (`<exp>.<mac>`).
  */
-export function buddySecret(deviceId: string, operatorUserId: string, targetEmployeeId: string) {
-  return createHmac("sha256", sessionSecret())
-    .update(`buddy:${deviceId}:${operatorUserId}:${targetEmployeeId}`)
-    .digest("base64url");
+export function buddySecret(deviceId: string, operatorUserId: string, targetEmployeeId: string, now = Date.now()) {
+  const exp = now + BUDDY_SECRET_TTL_MS;
+  return `${exp}.${buddyMac(deviceId, operatorUserId, targetEmployeeId, exp)}`;
 }
 
 export function buddySecretValid(input: {
@@ -77,9 +97,13 @@ export function buddySecretValid(input: {
   operatorUserId: string;
   targetEmployeeId: string;
   secret: string;
+  now?: number;
 }) {
-  const expected = buddySecret(input.deviceId, input.operatorUserId, input.targetEmployeeId);
-  const a = Buffer.from(input.secret);
+  const [expText, mac] = input.secret.split(".");
+  const exp = Number(expText);
+  if (!mac || !Number.isSafeInteger(exp) || exp < (input.now ?? Date.now())) return false;
+  const expected = buddyMac(input.deviceId, input.operatorUserId, input.targetEmployeeId, exp);
+  const a = Buffer.from(mac);
   const b = Buffer.from(expected);
   return a.length === b.length && timingSafeEqual(a, b);
 }

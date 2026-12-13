@@ -2,10 +2,17 @@ import { defineConfig, devices } from "@playwright/test";
 
 const DEMO_DATABASE_URL = "postgresql://nupurhrms:nupurhrms@localhost:55432/nupurhrms?schema=public";
 process.env.DATABASE_URL ||= DEMO_DATABASE_URL;
+/**
+ * The suite creates organizations, invoices and changes passwords, so it runs
+ * on its own port: a developer's `npm run dev` on :3000 (possibly pointed at a
+ * real database) is never reused by accident. Set E2E_PORT to change it.
+ */
+const PORT = Number(process.env.E2E_PORT || 3100);
+const BASE_URL = `http://localhost:${PORT}`;
 
 /**
  * Playwright E2E config. The webServer block boots the zero-setup demo
- * (embedded PostgreSQL + migrations + seed + Next.js dev server), so a
+ * (embedded PostgreSQL + migrations + seed + Next.js), so a
  * plain `npx playwright test` works from a clean checkout.
  *
  * Sessions: an auth setup project signs in once per role and saves storage
@@ -21,7 +28,7 @@ export default defineConfig({
   // without opening raw logs); locally the list reporter is enough.
   reporter: process.env.CI ? [["list"], ["github"]] : [["list"]],
   use: {
-    baseURL: "http://localhost:3000",
+    baseURL: BASE_URL,
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
   },
@@ -41,12 +48,14 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: "npm run demo",
-    url: "http://localhost:3000",
-    reuseExistingServer: true,
+    // CI runs the production build it just made; locally the dev server.
+    command: process.env.CI ? "npm run demo -- --prod --skip-build" : "npm run demo",
+    url: BASE_URL,
+    // Only a server we started on the dedicated port is reused, never in CI.
+    reuseExistingServer: !process.env.CI,
     timeout: 240_000,
     stdout: "ignore",
     stderr: "pipe",
-    env: { ...process.env, DATABASE_URL: DEMO_DATABASE_URL, SESSION_SECRET: process.env.SESSION_SECRET || "playwright-demo-secret-at-least-32-chars" },
+    env: { ...process.env, PORT: String(PORT), DATABASE_URL: DEMO_DATABASE_URL, SESSION_SECRET: process.env.SESSION_SECRET || "playwright-demo-secret-at-least-32-chars" },
   },
 });

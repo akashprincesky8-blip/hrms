@@ -21,11 +21,15 @@ export function resolveTerms(value:unknown,base:PayrollRules,basic:number,compon
  return {t,rules};
 }
 const round=(v:number)=>Math.round(v*100)/100;
-export function employerCosts(t:Terms,basic:number,gross:number,earnedBasic:number,earnedGross:number){
+/**
+ * Employer cost of one month. `pfBase`/`earnedPfBase` are PF wages (basic +
+ * DA); `otPay` is excluded from the ESI coverage test but still contributes.
+ */
+export function employerCosts(t:Terms,pfBase:number,gross:number,earnedPfBase:number,earnedGross:number,otPay=0){
  if(earnedGross>t.ptAnnualSlabs[t.ptAnnualSlabs.length-1].to)throw new ApiError(409,'PT schedule does not cover the earned wage');
  const pf=(w:number)=>round(Math.min(t.pfWageCeiling,w)*t.pfEmployerRate/100);
- const esi=(w:number)=>w<=t.esiGrossCeiling?round(w*t.esiEmployerRate/100):0;
+ const esi=(w:number,ot=0)=>w-ot<=t.esiGrossCeiling?round(w*t.esiEmployerRate/100):0;
  const fixed=round(t.insurance+t.mediclaim+t.food+t.transport+t.welfareEmployer+t.gratuityProvision);
- const monthly=round(gross+pf(basic)+esi(gross)+fixed);
- return {monthly,annual:round(monthly*12),pf:pf(earnedBasic),esi:esi(earnedGross),fixed,employerCost:round(earnedGross+pf(earnedBasic)+esi(earnedGross)+fixed)};
+ const monthly=round(gross+pf(pfBase)+esi(gross)+fixed);
+ return {monthly,annual:round(monthly*12),pf:pf(earnedPfBase),esi:esi(earnedGross,otPay),fixed,employerCost:round(earnedGross+pf(earnedPfBase)+esi(earnedGross,otPay)+fixed)};
 }

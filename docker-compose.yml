@@ -26,7 +26,6 @@ services:
         condition: service_healthy
     environment:
       DATABASE_URL: postgresql://nupurhrms:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env to a long random value}@db:5432/nupurhrms?schema=public
-      SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET to at least 32 random characters}
       TZ: UTC
     command: ["npx", "prisma", "migrate", "deploy"]
     restart: "no"
@@ -50,6 +49,7 @@ services:
       CRON_SECRET: ${CRON_SECRET:-}
       WEBAUTHN_RP_ID: ${WEBAUTHN_RP_ID:-}
       WEBAUTHN_ORIGIN: ${WEBAUTHN_ORIGIN:-}
+      ZAI_BASE_URL: ${ZAI_BASE_URL:-}
       ZAI_API_KEY: ${ZAI_API_KEY:-}
       TALLY_ENDPOINT: ${TALLY_ENDPOINT:-http://localhost:9000}
       TALLY_COMPANY: ${TALLY_COMPANY:-}
@@ -57,6 +57,7 @@ services:
       COMPANY_GSTIN: ${COMPANY_GSTIN:-}
       COMPANY_STATE_CODE: ${COMPANY_STATE_CODE:-}
       COMPANY_ADDRESS: ${COMPANY_ADDRESS:-}
+      COMPANY_BANK: ${COMPANY_BANK:-}
     ports:
       - "3000:3000"
 

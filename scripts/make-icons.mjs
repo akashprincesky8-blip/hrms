@@ -4,7 +4,7 @@
  * Draws the brand icon (indigo gradient rounded square, pixel-built "N",
  * amber accent dot) and encodes PNG files from scratch using zlib.
  * Generated on demand (npm run icons / predev / prebuild) so the repo
- * carries no binary assets.
+ * carries no binary icon files.
  */
 import zlib from "node:zlib";
 import fs from "node:fs";

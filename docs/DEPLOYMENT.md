@@ -48,12 +48,14 @@ Back up the database before baselining. New installations should only run `migra
 | --- | --- | --- |
 | `DATABASE_URL` | yes (non-Compose) | PostgreSQL connection string |
 | `POSTGRES_PASSWORD` | yes (Compose) | Postgres password; Compose refuses to start without it and interpolates it into `DATABASE_URL` |
-| `SESSION_SECRET` | yes (anything outside `development`/`test`) | JWT key; production and any other explicit `NODE_ENV` refuse missing, known-demo, or shorter-than-32-character values. Only `next dev` and the unit suite may fall back to the built-in dev secret |
+| `SESSION_SECRET` | yes (anything outside `development`/`test`) | JWT key; production and any other explicit `NODE_ENV` refuse missing values, values shorter than 32 characters, and values published in this repository (the dev secret, the `.env.example` placeholder, the demo secret) or that look like placeholders (`replace-with…`, `change-me`, `example`). Only `next dev` and the unit suite may fall back to the built-in dev secret |
 | `TZ` | recommended (`UTC`) | Process timezone. Company calendar math uses `Company.timezone`, not this value |
-| `TRUST_PROXY_HEADERS` | no (`false`) | Set `true` only behind a proxy that strips client-supplied forwarding headers |
-| `ZAI_API_KEY` / SDK config | no | Optional credentials for Nypun AI |
+| `TRUST_PROXY_HEADERS` | no (`false`) | Set `true` only behind a proxy that strips client-supplied forwarding headers. Per-address throttles (terminal PIN, forgot-PIN slips, unknown kiosk keys) only run when this is `true`; otherwise every caller would share one bucket, so only per-account / per-code limits apply |
+| `ZAI_BASE_URL` + `ZAI_API_KEY` | no | Optional Nypun AI credentials. Both must be set; otherwise the SDK looks for a `.z-ai-config` JSON file (`{"baseUrl": "…", "apiKey": "…"}`) in the working directory, home directory or `/etc`. That file holds a secret: it is git- and docker-ignored |
 | `TALLY_ENDPOINT` | no | Tally XML/HTTP fallback; company Settings normally wins |
-| `COMPANY_GSTIN`, `COMPANY_STATE_CODE`, `COMPANY_ADDRESS` | no | Billing identity fallbacks |
+| `TALLY_COMPANY` | no | Company to import into when several are open in Tally (blank = the active company) |
+| `TALLY_EDUCATION_MODE` | no (`false`) | `true` for unlicensed TallyPrime (Educational mode), which only accepts vouchers dated the 1st, 2nd or 31st: sales and payroll vouchers move to the nearest allowed day in the same month |
+| `COMPANY_GSTIN`, `COMPANY_STATE_CODE`, `COMPANY_ADDRESS`, `COMPANY_BANK` | no | Billing identity fallbacks (`COMPANY_BANK` is the bank line printed on invoice PDFs) |
 | `DOCUMENT_KEY_HEX` | for documents/attachments | 64 hex characters (32 bytes) from a cryptographic generator. Encrypts employee documents and internal task attachments; back it up separately from PostgreSQL. Losing it makes those files unrecoverable |
 | `COMPLIANCE_REVIEWERS` | for Indian pay policies | Comma-separated Admin user IDs allowed to approve compensation schedules. Without it no schedule can be approved |
 | `GRATUITY_ALLOW_240_DAYS` | no (`false`) | Opt-in jurisdiction-dependent service eligibility; requires compliance review (see below) |
@@ -64,7 +66,7 @@ Back up the database before baselining. New installations should only run `migra
 
 ## 5. Continuous integration
 
-`.github/workflows/ci.yml` is authoritative. It uses `npm ci`, generates and validates Prisma, runs ESLint, strict TypeScript, Vitest, the production build, and the Playwright E2E suite. A failing E2E run uploads the Playwright report.
+`.github/workflows/ci.yml` is authoritative. It uses `npm ci`, audits dependencies, generates and validates Prisma, runs ESLint, strict TypeScript, Vitest once with the coverage gate, a migration drift check (`prisma migrate diff --exit-code` against a shadow database), the production build, and the Playwright E2E suite against that build. A separate job builds the Docker image. A failing E2E run uploads the Playwright report.
 
 ## 6. Production checklist
 

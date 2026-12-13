@@ -5,7 +5,11 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  ALLOWED_GST_RATES,
+  GST_RATES,
   amountInWordsINR,
+  clientStateCode,
+  stateCodeFromName,
   computeTotals,
   indianFinancialYear,
   isValidGstin,
@@ -47,9 +51,31 @@ describe("GST totals", () => {
     );
     expect(t.subtotal).toBe(1751.5);
     expect(t.taxable).toBe(1751.5);
-    expect(round2(t.cgst + t.sgst)).toBe(315.27); // 18% of 1751.5 = 315.27
+    // 9% of 1751.5 = 157.635 → 157.64 each; CGST and SGST are always equal.
+    expect(t.cgst).toBe(157.64);
+    expect(t.sgst).toBe(t.cgst);
+    expect(t.total).toBe(Math.round(t.taxable + t.cgst + t.sgst));
     expect(t.isInterState).toBe(false);
     expect(t.igst).toBe(0);
+  });
+
+  it("finds the place of supply from the client's state when there is no GSTIN", () => {
+    expect(clientStateCode({ gstin: null, state: "Karnataka" })).toBe("29");
+    expect(clientStateCode({ gstin: "27AAECN1234F1ZQ", state: "Karnataka" })).toBe("27");
+    expect(stateCodeFromName("Dadra & Nagar Haveli and Daman & Diu")).toBe("26");
+    expect(stateCodeFromName("33")).toBe("33");
+    expect(stateCodeFromName("Atlantis")).toBeNull();
+    const b2c = computeTotals([{ description: "x", qty: 1, rate: 1000, gstRate: 18 }], {
+      companyStateCode: "27",
+      clientStateCode: clientStateCode({ state: "Tamil Nadu" }),
+    });
+    expect(b2c.isInterState).toBe(true);
+    expect(b2c.igst).toBe(180);
+  });
+
+  it("offers the current GST slabs including 40% and still accepts the old ones", () => {
+    expect([...GST_RATES]).toEqual([0, 5, 18, 40]);
+    expect(ALLOWED_GST_RATES).toEqual([0, 5, 12, 18, 28, 40]);
   });
 
   it("books IGST for inter-state invoices", () => {
@@ -144,6 +170,10 @@ describe("Tally XML", () => {
     expect(xmlEscape('A & B <C> "D" \'E\'')).toBe("A &amp; B &lt;C&gt; &quot;D&quot; &apos;E&apos;");
   });
 
+  it("drops characters XML 1.0 does not allow but keeps tabs and newlines", () => {
+    expect(xmlEscape("a\u000Bb\u0000c\td\ne")).toBe("abc\td\ne");
+  });
+
   it("formats dates as YYYYMMDD", () => {
     expect(tallyDate(new Date("2026-12-07"))).toBe("20261207");
     expect(tallyDate("2026-01-31")).toBe("20260131");
@@ -166,9 +196,20 @@ describe("Tally XML", () => {
   it("maps customers to Sundry Debtors and vendors to Sundry Creditors", () => {
     const customer = ledgerXml({ code: "ACME-IND", type: "CUSTOMER", gstin: "27AABCA1234B1Z5", state: "Maharashtra" });
     expect(customer).toContain("<PARENT>Sundry Debtors</PARENT>");
-    expect(customer).toContain("<GSTIN>27AABCA1234B1Z5</GSTIN>");
+    expect(customer).toContain("<PARTYGSTIN>27AABCA1234B1Z5</PARTYGSTIN>");
+    expect(customer).toContain("<LEDSTATENAME>Maharashtra</LEDSTATENAME>");
+    expect(customer).toContain("<GSTREGISTRATIONTYPE>Regular</GSTREGISTRATIONTYPE>");
     const vendor = ledgerXml({ code: "MANTRA", type: "VENDOR" });
     expect(vendor).toContain("<PARENT>Sundry Creditors</PARENT>");
+    expect(vendor).toContain("Unregistered/Consumer");
+  });
+
+  it("writes the address as Tally's ADDRESS.LIST and PAN as INCOMETAXNUMBER", () => {
+    const xml = ledgerXml({ code: "C", type: "CUSTOMER", addressLine1: "Plot 4 & 5", city: "Pune", pincode: "411026", pan: "AABCA1234B" });
+    expect(xml).toContain('<ADDRESS.LIST TYPE="String">');
+    expect(xml).toContain("<ADDRESS>Plot 4 &amp; 5</ADDRESS>");
+    expect(xml).toContain("<ADDRESS>Pune 411026</ADDRESS>");
+    expect(xml).toContain("<INCOMETAXNUMBER>AABCA1234B</INCOMETAXNUMBER>");
   });
 
   it("builds a balanced sales voucher with party debit and Sales+tax credits", () => {

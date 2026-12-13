@@ -97,7 +97,7 @@ Music in the tutorial and teaser: Sascha Ende, ende.app (CC BY 4.0).
 ### Option 2 — Docker
 
 ```bash
-printf 'SESSION_SECRET=%s\nPOSTGRES_PASSWORD=%s\n' "$(openssl rand -base64 48)" "$(openssl rand -base64 24)" > .env
+printf 'SESSION_SECRET=%s\nPOSTGRES_PASSWORD=%s\n' "$(openssl rand -base64 48)" "$(openssl rand -hex 24)" > .env   # hex: the password goes into DATABASE_URL unencoded
 docker compose up --build
 # optional demo data (never seed production):
 docker compose run --rm migrate npx prisma db seed
@@ -162,7 +162,7 @@ The engines are pure functions ([`src/lib/rules.ts`](./src/lib/rules.ts)) covere
 ## Tech stack
 
 - **Next.js 15** (App Router, TypeScript strict) — one codebase for UI + API
-- **Prisma 6** + **PostgreSQL** — 35+ models covering the full HRMS vision
+- **Prisma 6** + **PostgreSQL** — 71 models covering the full HRMS vision
 - **Tailwind CSS** + lucide-react — clean, responsive UI
 - **jose** (JWT sessions) + **bcryptjs** + **Zod** — secure auth & validation
 - **GLM** via `z-ai-web-dev-sdk` (server-side only) — the Nypun AI assistant, announcement writer and report insights
@@ -174,7 +174,7 @@ The engines are pure functions ([`src/lib/rules.ts`](./src/lib/rules.ts)) covere
 ## Project structure
 
 ```
-├── prisma/schema.prisma      # full-vision data model (35+ models)
+├── prisma/schema.prisma      # full-vision data model (71 models)
 ├── prisma/seed.ts            # demo manufacturing company + attendance since last month
 ├── scripts/demo.mjs          # zero-setup demo (embedded PostgreSQL)
 ├── src/lib/rules.ts          # Overtime / LateArrival / Payroll engines
@@ -187,13 +187,13 @@ The engines are pure functions ([`src/lib/rules.ts`](./src/lib/rules.ts)) covere
 ├── src/components/**         # UI kit, app shell, PWA registration
 ├── public/                   # PWA manifest, service worker, icons
 ├── docs/                     # architecture, modules, roadmap, API, deployment
-└── .github/workflows/ci.yml  # typecheck + tests + build
+└── .github/workflows/ci.yml  # audit, lint, typecheck, tests + coverage, migration drift, build, E2E, Docker image
 ```
 
 ## Module matrix
 
-- ✅ **Implemented (MVP)** — Auth & RBAC, Employees, Attendance (late + geo), Overtime engine, Shifts & roster, Leave, Payroll, **Invoices & Tally ERP integration**, Reports, Dashboard, Settings & rule engines, PWA
-- 🔜 **On the roadmap** (data model already in `schema.prisma`) — Recruitment, Performance (goals/KRA/appraisals), Skills matrix & training, Expense claims, Asset management, Contractor labour compliance, Safety (incidents/PPE), Announcements & notifications, Documents with expiry alerts, Multi-company UI, Hindi localization, biometric device sync, WhatsApp notifications, offline punch queue
+- ✅ **Implemented** — Auth & RBAC, Platform administration (multi-organization), Employees, Attendance (late + geo, shared code/PIN terminal, face kiosk, passkeys), Overtime engine & extra-hour requests, Shifts & roster, Leave, Payroll (PF/ESI/PT/TDS, compensation versions, Tally journals), Full & final settlement with gratuity, **Invoices & Tally ERP integration**, Contractors & labour providers, Field operations, Expense claims & finance, Documents, Announcements & notifications, HR tasks, Reports, Dashboard, Settings & rule engines, PWA
+- 🔜 **On the roadmap** (data model already in `schema.prisma`) — Recruitment, Performance (goals/KRA/appraisals), Skills matrix & training, Asset management, Safety (incidents/PPE), Hindi localization, biometric device sync, WhatsApp notifications, offline punch queue
 
 Full details: [docs/MODULES.md](./docs/MODULES.md) · Phased plan: [docs/ROADMAP.md](./docs/ROADMAP.md)
 

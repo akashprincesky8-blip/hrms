@@ -14,6 +14,8 @@ dist/
 
 # environment
 .env
+# AI provider credentials file read by z-ai-web-dev-sdk
+.z-ai-config
 .env.local
 .env*.local
 

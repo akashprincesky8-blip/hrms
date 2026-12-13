@@ -71,6 +71,17 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   });
   if (!existing) return jsonError("Employee not found", 404);
 
+  // HR may not change administrators' records, nor their own pay, bank or
+  // employment status: those need a second person (an administrator).
+  if (session.role !== "ADMIN") {
+    if (existing.user?.role === "ADMIN") return jsonError("Only an administrator can change an administrator's employee record", 403);
+    const own = existing.userId === session.sub || existing.id === session.employeeId;
+    const sensitive = ["baseSalary", "bankName", "bankAccount", "bankIfsc", "status", "dateOfLeaving"] as const;
+    if (own && sensitive.some((field) => d[field] !== undefined)) {
+      return jsonError("Your own salary, bank details and employment status must be changed by an administrator", 403);
+    }
+  }
+
   // Referenced org records must belong to this company — otherwise HR could
   // attach another tenant's department/shift/manager by guessing its id.
   if (d.managerId === id) return jsonError("An employee cannot report to themselves");
@@ -118,17 +129,22 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
     },
   });
 
-  // Keep the login in sync with employment status: exiting deactivates,
-  // re-activating restores it (HR can flip status back from the UI).
+  // Keep the login in sync with employment status: exiting deactivates and
+  // revokes sessions; only a return from EXITED restores the login. Moving
+  // between other statuses never re-enables a login an admin switched off.
   if (existing.userId && d.status && d.status !== existing.status) {
-    await tx.user.update({
-      where: { id: existing.userId },
-      data: {
-        isActive: d.status !== "EXITED",
-        // Exiting revokes outstanding sessions immediately.
-        ...(d.status === "EXITED" ? { tokenVersion: { increment: 1 } } : {}),
-      },
-    });
+    const exiting = d.status === "EXITED";
+    const returning = existing.status === "EXITED";
+    if (exiting && existing.user?.role === "ADMIN" && existing.user.isActive) {
+      const admins = await tx.user.count({ where: { companyId: session.companyId, role: "ADMIN", isActive: true } });
+      if (admins <= 1) throw new ApiError(400, "At least one active administrator is required");
+    }
+    if (exiting || returning) {
+      await tx.user.update({
+        where: { id: existing.userId },
+        data: exiting ? { isActive: false, tokenVersion: { increment: 1 } } : { isActive: true },
+      });
+    }
   }
 
     await tx.auditLog.create({ data: { companyId: session.companyId, userId: session.sub, action: "EMPLOYEE_UPDATED", entity: "Employee", entityId: id, metaJson: { fields: Object.keys(d) } } });

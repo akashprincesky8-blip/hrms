@@ -4,8 +4,8 @@ import { db } from "@/lib/db";
 import { ApiError, handle, jsonError } from "@/lib/api";
 import { signSession, signTerminalChallenge, TERMINAL_COOKIE, verifyTerminalChallenge } from "@/lib/auth";
 import { NextResponse } from "next/server";
-import { clientIp } from "@/lib/ratelimit";
-import { sharedRateLimit } from "@/lib/ratelimit-server";
+import { trustedClientIp, type RateLimitResult } from "@/lib/ratelimit";
+import { releaseRateLimit, sharedRateLimit } from "@/lib/ratelimit-server";
 import { writeAudit } from "@/lib/audit";
 import { logError } from "@/lib/logger";
 
@@ -73,10 +73,15 @@ export const POST = handle(async (req: Request) => {
   }
 
   const code = normalizeCode(parsed.data.code);
-  const ip = clientIp(req);
+  // Only failures count: each reservation is returned on a correct PIN, so a
+  // busy shift change never locks the terminal. The per-address bucket is
+  // used only behind a trusted proxy (otherwise every caller shares it).
+  const ip = trustedClientIp(req);
+  const identityKey = `terminal-pin:${code}`;
+  const ipKey = ip ? `terminal-ip:${ip}` : null;
   const [identityLimit, ipLimit] = await Promise.all([
-    sharedRateLimit(`terminal-pin:${code}`, MAX_PER_IDENTITY, WINDOW_MS),
-    sharedRateLimit(`terminal-ip:${ip}`, MAX_PER_IP, WINDOW_MS),
+    sharedRateLimit(identityKey, MAX_PER_IDENTITY, WINDOW_MS),
+    ipKey ? sharedRateLimit(ipKey, MAX_PER_IP, WINDOW_MS) : Promise.resolve({ allowed: true, remaining: MAX_PER_IP } as RateLimitResult),
   ]);
   if (!identityLimit.allowed || !ipLimit.allowed) {
     const retryAfter = Math.max(identityLimit.retryAfterSeconds ?? 0, ipLimit.retryAfterSeconds ?? 0, 1);
@@ -121,6 +126,10 @@ export const POST = handle(async (req: Request) => {
     return jsonError("Employee code or PIN is incorrect. Ask HR if you have not received a PIN.", 401);
   }
   if (!matched.employee) return jsonError("No employee profile is linked to this login", 400);
+  await Promise.all([
+    releaseRateLimit(identityKey, identityLimit.windowStart),
+    ipKey ? releaseRateLimit(ipKey, ipLimit.windowStart) : Promise.resolve(),
+  ]);
 
   const challenge = await signTerminalChallenge({
     employeeId: matched.employee.id,

@@ -12,7 +12,8 @@ COPY . .
 ENV DATABASE_URL="postgresql://build:build@localhost:5432/build"
 ENV SESSION_SECRET="build-only-secret-at-least-32-characters"
 ENV TZ=UTC
-RUN npx prisma generate && npm run build
+# `npm run build` runs prisma generate itself.
+RUN npm run build
 
 FROM base AS runner
 WORKDIR /app

@@ -1,6 +1,13 @@
 import {db} from '@/lib/db';
 import {handle,jsonError} from '@/lib/api';
 import {writeAudit} from '@/lib/audit';
+import {createHash,timingSafeEqual} from 'node:crypto';
+
+/** Constant-time comparison (hash first so differing lengths leak nothing). */
+function sameSecret(a: string, b: string) {
+  const digest = (v: string) => createHash('sha256').update(v).digest();
+  return timingSafeEqual(digest(a), digest(b));
+}
 
 /**
  * Scheduled entry point (protect with a long random CRON_SECRET as a bearer
@@ -11,7 +18,7 @@ import {writeAudit} from '@/lib/audit';
 export const POST = handle(async (req) => {
   const secret = process.env.CRON_SECRET ?? '';
   const given = req.headers.get('authorization')?.replace(/^Bearer\s+/i, '') ?? '';
-  if (secret.length < 24 || given.length < 24 || given !== secret) return jsonError('Unauthorized', 401);
+  if (secret.length < 24 || given.length < 24 || !sameSecret(given, secret)) return jsonError('Unauthorized', 401);
   const now = new Date();
   const due = await db.hRTask.findMany({
     where: { status: { in: ['OPEN', 'SUBMITTED'] }, reminderAt: { lte: now } },

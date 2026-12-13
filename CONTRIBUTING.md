@@ -5,7 +5,7 @@ Thanks for helping build the best HR platform for every industry!
 ## Dev setup
 
 ```bash
-git clone <repo-url> && cd nypun-hrms
+git clone https://github.com/akashprincesky8-blip/hrms.git && cd hrms
 npm ci
 cp .env.example .env          # set DATABASE_URL + SESSION_SECRET
 npm run demo                  # easiest: embedded PG + seed + dev server
@@ -19,9 +19,13 @@ npm run demo                  # easiest: embedded PG + seed + dev server
 | `npm run dev` | Next.js dev server |
 | `npm run demo` | embedded PostgreSQL + seed + dev server |
 | `npm run typecheck` | strict TypeScript check |
-| `npm test` | Vitest unit tests (rule engines) |
+| `npm test` | Vitest unit + embedded-PostgreSQL integration tests |
+| `npm run test:coverage` | same suite with the coverage gate CI enforces |
+| `npm run lint` | ESLint (CI fails on any warning) |
+| `npm run test:e2e` | Playwright end-to-end suite (starts its own demo on port 3100) |
 | `npm run build` | Prisma generate + production build |
 | `npm run db:deploy` / `db:migrate` / `db:seed` | Migrations & seed |
+| `npm run platform:provision` | create a platform administrator (see docs/PLATFORM_ADMIN.md) |
 
 ## Ground rules
 
@@ -35,7 +39,9 @@ npm run demo                  # easiest: embedded PG + seed + dev server
 ## PR checklist
 
 - [ ] `npm run typecheck` passes
+- [ ] `npm run lint` passes with no warnings
 - [ ] `npm test` passes (add tests for new engine behaviour)
+- [ ] Schema changes come with a migration; CI's drift check (`prisma migrate diff --exit-code`) must stay clean
 - [ ] `npm run build` passes
 - [ ] Docs updated when behaviour or endpoints change (`docs/API.md`, `docs/MODULES.md`)
 - [ ] No secrets committed; new env vars added to `.env.example` and documented

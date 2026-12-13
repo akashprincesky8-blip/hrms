@@ -44,12 +44,19 @@ export interface ServicePeriod {
 
 const DAY = 86_400_000;
 
-/** Calendar-accurate service between two dates (UTC day boundaries). */
+/**
+ * Calendar-accurate service between two dates (UTC day boundaries). The date
+ * of leaving is the last working day and counts as served, matching payroll:
+ * joining 2020-01-01 and leaving 2024-12-31 is exactly five years.
+ */
 export function servicePeriod(
   dateOfJoining: Date,
-  dateOfLeaving: Date,
+  lastWorkingDay: Date,
   allow240DayEligibility = false,
 ): ServicePeriod {
+  const dateOfLeaving = new Date(
+    Date.UTC(lastWorkingDay.getUTCFullYear(), lastWorkingDay.getUTCMonth(), lastWorkingDay.getUTCDate() + 1),
+  );
   const start = Date.UTC(
     dateOfJoining.getUTCFullYear(),
     dateOfJoining.getUTCMonth(),

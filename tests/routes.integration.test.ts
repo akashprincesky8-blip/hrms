@@ -12,7 +12,7 @@ const shared = vi.hoisted(() => ({ db: null as unknown as PrismaClient, role: "A
 vi.mock("@/lib/db", () => ({ get db() { return shared.db; } }));
 vi.mock("@/lib/auth", () => ({
   getFreshSession: async () => ({ sub: shared.sub, email: "user@example.test", role: shared.role, companyId: "c", employeeId: shared.employeeId, name: "Employee", tokenVersion: 0, loginMethod: shared.loginMethod }),
-  signSession: async () => "test-token", SESSION_COOKIE: "nupurhrms_session",
+  signSession: async () => "test-token", SESSION_COOKIE: "nupurhrms_session", TERMINAL_COOKIE: "nupurhrms_terminal",
   // The attendance APIs now also accept the shared terminal's punch cookie.
   getPunchSession: async () => ({ sub: shared.sub, email: "user@example.test", role: shared.role, companyId: "c", employeeId: shared.employeeId, name: "Employee", tokenVersion: 0, loginMethod: shared.loginMethod }),
 }));
@@ -358,7 +358,7 @@ describe("database-backed route workflows", () => {
     const date = new Date("2024-12-05");
     await shared.db.employee.update({where:{id:"e"},data:{baseSalary:26000}});
     await shared.db.companySettings.upsert({where:{companyId:"c"},create:{companyId:"c",otRuleJson:{},payrollJson:{},lateRuleJson:{deductionType:"PER_MINUTE",perMinuteAmount:2}},update:{lateRuleJson:{deductionType:"PER_MINUTE",perMinuteAmount:2}}});
-    const row = await shared.db.attendanceRecord.create({data:{companyId:"c",employeeId:"e",date,status:"LATE",lateMinutes:90,appliedGraceMinutes:15,workedMinutes:480,checkInAt:new Date("2024-12-05T05:00Z"),checkOutAt:new Date("2024-12-05T13:00Z")}});
+    const row = await shared.db.attendanceRecord.create({data:{companyId:"c",employeeId:"e",date,status:"LATE",lateMinutes:90,appliedGraceMinutes:15,workedMinutes:780,checkInAt:new Date("2024-12-05T05:00Z"),checkOutAt:new Date("2024-12-05T18:00Z")}});
     const ot = await shared.db.overtimeLog.create({data:{companyId:"c",employeeId:"e",date,status:"APPROVED",actualMinutes:300,otType:"WEEKDAY"}});
     const path = "/api/attendance/late-adjustments";
     for (const approvedMinutes of [0,30]) {
@@ -430,6 +430,50 @@ describe("database-backed route workflows", () => {
     const rows = await shared.db.salaryRevision.findMany({where:{employeeId:employee.id},orderBy:{effectiveFrom:"asc"}});
     expect(rows.map(r=>Number(r.basicAmount))).toEqual([20000,30000]);
     expect(rows[1].effectiveFrom.getUTCDate()).toBe(1);
+  });
+
+  it("keeps HR away from admin records and from their own pay, bank and status", async () => {
+    const patch = (id: string, data: unknown) => updateEmployee(send("PATCH", `/api/employees/${id}`, data), { params: Promise.resolve({ id }) });
+    const adminUser = await shared.db.user.create({ data: { companyId: "c", email: "boss@example.test", passwordHash: "x", role: "ADMIN" } });
+    const admin = await shared.db.employee.create({ data: { companyId: "c", firstName: "Ad", lastName: "Min", employeeCode: "ADM1", email: "boss@example.test", dateOfJoining: new Date("2020-01-02"), userId: adminUser.id } });
+    const hrUser = await shared.db.user.create({ data: { companyId: "c", email: "hr1@example.test", passwordHash: "x", role: "HR" } });
+    const hr = await shared.db.employee.create({ data: { companyId: "c", firstName: "H", lastName: "R", employeeCode: "HR1", email: "hr1@example.test", dateOfJoining: new Date("2020-01-02"), baseSalary: 30000, userId: hrUser.id } });
+    shared.role = "HR"; shared.sub = hrUser.id; shared.employeeId = hr.id;
+
+    expect((await patch(admin.id, { status: "EXITED" })).status).toBe(403);
+    expect((await shared.db.user.findUniqueOrThrow({ where: { id: adminUser.id } })).isActive).toBe(true);
+    expect((await patch(hr.id, { baseSalary: 90000 })).status).toBe(403);
+    expect((await patch(hr.id, { bankAccount: "123456789" })).status).toBe(403);
+    expect((await patch(hr.id, { phone: "9999999999" })).status).toBe(200);
+
+    // A login an admin switched off stays off when HR moves the record between active statuses.
+    const workerUser = await shared.db.user.create({ data: { companyId: "c", email: "off@example.test", passwordHash: "x", role: "EMPLOYEE", isActive: false } });
+    const worker = await shared.db.employee.create({ data: { companyId: "c", firstName: "W", lastName: "K", employeeCode: "OFF1", email: "off@example.test", dateOfJoining: new Date("2020-01-02"), userId: workerUser.id } });
+    expect((await patch(worker.id, { status: "ON_LEAVE" })).status).toBe(200);
+    expect((await shared.db.user.findUniqueOrThrow({ where: { id: workerUser.id } })).isActive).toBe(false);
+  });
+
+  it("refuses to exit the last active administrator", async () => {
+    await shared.db.user.updateMany({ where: { companyId: "c", role: "ADMIN" }, data: { isActive: false } });
+    const lastUser = await shared.db.user.create({ data: { companyId: "c", email: "last@example.test", passwordHash: "x", role: "ADMIN" } });
+    const last = await shared.db.employee.create({ data: { companyId: "c", firstName: "L", lastName: "A", employeeCode: "LAST", email: "last@example.test", dateOfJoining: new Date("2020-01-02"), userId: lastUser.id } });
+    shared.role = "ADMIN"; shared.sub = "someone-else"; shared.employeeId = "e";
+    const response = await updateEmployee(send("PATCH", `/api/employees/${last.id}`, { status: "EXITED" }), { params: Promise.resolve({ id: last.id }) });
+    expect(response.status).toBe(400);
+    await shared.db.user.update({ where: { id: lastUser.id }, data: { role: "EMPLOYEE" } });
+  });
+
+  it("limits a code + PIN terminal session to its own attendance even for HR", async () => {
+    shared.role = "HR"; shared.loginMethod = "code"; shared.employeeId = "e";
+    try {
+      const response = await call(getAttendance, send("GET", "/api/attendance?month=2030-01"));
+      expect(response.status).toBe(200);
+      const body = await response.json();
+      expect(body.isApprover).toBe(false);
+      expect((body.records as { employeeId: string }[]).every((r) => r.employeeId === "e")).toBe(true);
+    } finally {
+      shared.loginMethod = undefined;
+    }
   });
 
   it("requires re-review of a revised correction and retains the prior submission", async () => {

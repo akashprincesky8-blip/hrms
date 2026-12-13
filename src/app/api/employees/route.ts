@@ -58,7 +58,7 @@ export const GET = handle(async (req: Request) => {
 
 const createSchema = z.object({
   firstName: z.string().min(1).max(80), lastName: z.string().min(1).max(80), email: z.string().email(),
-  phone: z.string().max(30).optional(), employeeCode: z.string().min(1).max(30),
+  phone: z.string().max(30).optional(), employeeCode: z.string().trim().min(1).max(30).transform((code) => code.toUpperCase()), // terminal and PIN lookups are upper-case
   dateOfJoining: dateOnlySchema, dateOfBirth: dateOnlySchema.optional(), gender: z.enum(["MALE", "FEMALE", "OTHER"]).optional(),
   departmentId: z.string().optional(), designationId: z.string().optional(), locationId: z.string().optional(),
   managerId: z.string().optional(), defaultShiftId: z.string().optional(),

@@ -56,6 +56,8 @@ export function statutoryTerms(r: PayrollRules) {
     r.ptAnnualSlabs.map((s) => [s.from, s.to, s.monthly]),
     r.tdsSlabs.map((s) => [s.upto, s.rate]),
     r.standardDeduction,
+    r.tdsRebateLimit ?? null,
+    r.tdsCessRate ?? null,
   ];
 }
 

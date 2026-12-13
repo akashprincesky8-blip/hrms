@@ -10,6 +10,7 @@ import {
   netPunchMinutes,
   minutesSinceMidnight,
   shiftWindow,
+  upgradePayrollRules,
   DEFAULT_LATE_RULES,
   DEFAULT_OT_RULES,
   DEFAULT_PAYROLL_RULES,
@@ -43,7 +44,7 @@ export async function getCompanySettings(companyId: string, client: Pick<Prisma.
   return {
     otRules: asRules<OvertimeRules>(settings?.otRuleJson, DEFAULT_OT_RULES),
     lateRules: asRules<LateRules>(settings?.lateRuleJson, DEFAULT_LATE_RULES),
-    payrollRules: asRules<PayrollRules>(settings?.payrollJson, { ...DEFAULT_PAYROLL_RULES, countryPreset }),
+    payrollRules: upgradePayrollRules(asRules<PayrollRules>(settings?.payrollJson, { ...DEFAULT_PAYROLL_RULES, countryPreset })),
     weekOffDay: settings?.weekOffDays ?? 0,
     // A corrupt stored timezone must not crash every punch; fall back to the
     // product default (PATCH /api/settings validates new values).

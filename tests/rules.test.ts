@@ -49,7 +49,7 @@ describe("OvertimeEngine", () => {
     expect(r.otMinutes).toBe(45); // rounds 47 → 45
     expect(r.cappedOtMinutes).toBe(45);
     expect(r.otType).toBe("WEEKDAY");
-    expect(r.multiplier).toBe(1.5);
+    expect(r.multiplier).toBe(2); // Factories Act s.59: twice the ordinary rate
   });
 
   it("pays holiday multiplier on holidays", () => {
@@ -61,7 +61,12 @@ describe("OvertimeEngine", () => {
   it("adds night premium on night shifts", () => {
     const r = computeOvertime({ ...base, workedMinutes: 540 + 90, isNightShift: true });
     expect(r.otType).toBe("NIGHT");
-    expect(r.multiplier).toBeCloseTo(1.6);
+    expect(r.multiplier).toBeCloseTo(2.1);
+  });
+
+  it("adds the night premium on week-off and holiday night work too", () => {
+    expect(computeOvertime({ ...base, workedMinutes: 90, isWeekOff: true, isNightShift: true }).multiplier).toBeCloseTo(2.1);
+    expect(computeOvertime({ ...base, workedMinutes: 90, isHoliday: true, isNightShift: true }).multiplier).toBeCloseTo(2.1);
   });
 
   it("respects the daily cap", () => {
@@ -109,6 +114,15 @@ describe("LateArrivalEngine", () => {
     expect(summary.lateMarks).toBe(4);
     expect(summary.halfDayTriggered).toBe(true); // ≥ 3 marks
     expect(summary.deductionAmount).toBe(500); // half of daily rate
+  });
+
+  it("deducts one half-day for every N late marks", () => {
+    const nine = Array.from({ length: 9 }, () => 15);
+    const summary = aggregateLateMonth(nine, { ...DEFAULT_LATE_RULES, deductionType: "HALF_DAY" }, 1000);
+    expect(summary.halfDays).toBe(3);
+    expect(summary.deductionAmount).toBe(1500);
+    expect(aggregateLateMonth([15, 15], { ...DEFAULT_LATE_RULES, deductionType: "HALF_DAY" }, 1000).deductionAmount).toBe(0);
+    expect(aggregateLateMonth(nine, { ...DEFAULT_LATE_RULES, deductionType: "HALF_DAY", lateMarksBeforeHalfDay: 0 }, 1000).halfDays).toBe(0);
   });
 
   it("does not deduct when deduction type is NONE", () => {

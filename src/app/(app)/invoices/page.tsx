@@ -5,7 +5,7 @@ import { FileText, Plus, Users, RefreshCw, Download, CheckCircle2, XCircle, Rece
 import { api, post, patch, del, register } from "@/lib/client";
 import { Card, Badge, Spinner, Modal, Field, EmptyState, StatCard } from "@/components/ui";
 import { fmtMoney, fmtDate, todayISO, fmtInstantDate } from "@/lib/utils";
-import { GST_RATES } from "@/lib/billing";
+import { ALLOWED_GST_RATES, LEGACY_GST_RATES, clientStateCode as placeOfSupply } from "@/lib/billing";
 
 interface InvoiceRow {
   id: string;
@@ -146,7 +146,8 @@ export default function InvoicesPage() {
   const taxable = Math.max(subtotal - discount, 0);
   const totalGst = lines.reduce((a, l) => a + (l.qty * l.rate * l.gstRate) / 100, 0) * (subtotal > 0 ? taxable / subtotal : 1);
   const companyStateCode = tally?.config.companyGstin ? tally.config.companyGstin.slice(0, 2) : null;
-  const clientStateCode = clients.find((c) => c.id === clientId)?.gstin?.slice(0, 2) ?? null;
+  const selectedClient = clients.find((c) => c.id === clientId);
+  const clientStateCode = selectedClient ? placeOfSupply(selectedClient) : null;
   const interState = Boolean(companyStateCode && clientStateCode && companyStateCode !== clientStateCode);
   const grandTotal = Math.round(taxable + totalGst);
 
@@ -692,9 +693,9 @@ export default function InvoicesPage() {
                 </div>
                 <div className="col-span-2 flex items-center gap-1">
                   <select value={l.gstRate} onChange={(e) => setLines(lines.map((x, j) => (j === i ? { ...x, gstRate: Number(e.target.value) } : x)))} className="w-full rounded-lg border border-slate-300 px-1.5 py-1.5 text-sm" aria-label="GST rate">
-                    {GST_RATES.map((r) => (
+                    {ALLOWED_GST_RATES.map((r) => (
                       <option key={r} value={r}>
-                        {r}%
+                        {r}%{(LEGACY_GST_RATES as readonly number[]).includes(r) ? " (old slab)" : ""}
                       </option>
                     ))}
                   </select>

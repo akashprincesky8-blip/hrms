@@ -3,6 +3,7 @@ import {
   computeOpeningBalance,
   openingCarriedForward,
   openingEntitlement,
+  resolveOpeningBalance,
   type LeaveTypeLike,
 } from "../src/lib/leave";
 
@@ -63,5 +64,32 @@ describe("computeOpeningBalance", () => {
     const prior = { entitled: 12, carriedForward: 0, used: 4, pending: 0 };
     const result = computeOpeningBalance(accrual, 2026, new Date(Date.UTC(2026, 6, 15)), prior);
     expect(result).toEqual({ entitled: 6, carriedForward: 8 });
+  });
+});
+
+describe("resolveOpeningBalance (missing prior-year rows)", () => {
+  const el = { annualQuota: 15, accrualPerMonth: 0, isCarryForward: true, maxCarryForward: 15 };
+  const joined = new Date(Date.UTC(2023, 0, 10));
+
+  it("carries forward a year in which no leave was applied", () => {
+    // 2025 has no row: 15 unused days still carry into 2026.
+    expect(resolveOpeningBalance(el, 2026, joined, new Map())).toEqual({ entitled: 15, carriedForward: 15 });
+  });
+
+  it("uses a stored prior row when one exists", () => {
+    const rows = new Map([[2025, { entitled: 15, carriedForward: 0, used: 10, pending: 2 }]]);
+    expect(resolveOpeningBalance(el, 2026, joined, rows).carriedForward).toBe(3);
+  });
+
+  it("does not accrue before the first tracked year", () => {
+    expect(resolveOpeningBalance(el, 2026, joined, new Map(), 2026).carriedForward).toBe(0);
+    expect(resolveOpeningBalance(el, 2023, joined, new Map()).carriedForward).toBe(0);
+  });
+
+  it("chains several missing years without an uncapped type running away", () => {
+    const uncapped = { ...el, maxCarryForward: 0 };
+    // 2023, 2024, 2025 unused → 45 carried into 2026.
+    expect(resolveOpeningBalance(uncapped, 2026, joined, new Map()).carriedForward).toBe(45);
+    expect(resolveOpeningBalance({ ...el, isCarryForward: false }, 2026, joined, new Map()).carriedForward).toBe(0);
   });
 });

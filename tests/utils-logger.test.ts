@@ -116,7 +116,8 @@ describe("overtime engine remaining branches", () => {
   it("holiday takes precedence over week-off and night shift", () => {
     const r = computeOvertime({ ...base, workedMinutes: 540 + 90, isHoliday: true, isWeekOff: true, isNightShift: true });
     expect(r.otType).toBe("HOLIDAY");
-    expect(r.multiplier).toBe(DEFAULT_OT_RULES.holidayMultiplier);
+    // Night premium applies on top of the holiday rate.
+    expect(r.multiplier).toBeCloseTo(DEFAULT_OT_RULES.holidayMultiplier + DEFAULT_OT_RULES.nightShiftExtra);
   });
 
   it("respects the weekly cap", () => {

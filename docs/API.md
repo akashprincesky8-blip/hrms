@@ -65,15 +65,17 @@ so an HR session never has to stay open on the shared device.
 
 | Method | Endpoint | Auth | Notes |
 | --- | --- | --- | --- |
-| POST | `/api/attendance/terminal` `{action:"identify",code,pin}` | — | Checks code + PIN against the bcrypt `User.pinHash`. Returns `{challenge, employee{code,name}}`; the challenge is signed, single-purpose and expires in 3 minutes. Wrong code and wrong PIN give the same `401`; unknown codes still run a bcrypt compare, so timing does not reveal who exists. Throttled (8 / identity + 60 / IP per 5 min) → `429` |
+| POST | `/api/attendance/terminal` `{action:"identify",code,pin}` | — | Checks code + PIN against the bcrypt `User.pinHash`. Returns `{challenge, employee{code,name}}`; the challenge is signed, single-purpose and expires in 3 minutes. Wrong code and wrong PIN give the same `401`; unknown codes still run a bcrypt compare, so timing does not reveal who exists. Only failures count against the throttle (8 / code, plus 60 / IP when `TRUST_PROXY_HEADERS=true`, per 5 min) → `429`; a correct PIN returns its reservation |
 | POST | `/api/attendance/terminal` `{action:"sign-in",challenge}` | — | Exchanges a valid challenge for a **punch-only** session (`loginMethod:"code"`, 12 h) in its own `nupurhrms_terminal` cookie. The normal session cookie is not touched, so the HR user who set the device up stays logged in on their own browser |
 | GET/POST/DELETE | `/api/users/pins` | ADMIN (GET also HR) | `GET ?q=` roster with `hasPin`/`pinSetAt`/`lastUsedAt` and a summary. `POST {employeeCode, pin?}` sets a 4–8 digit PIN, generates one when omitted, returns the plaintext **once**, and bumps `tokenVersion`. `DELETE ?employeeCode=` revokes it. Only bcrypt hashes are stored |
-| POST | `/api/attendance/sheet` `{code}` | — | "Forgot PIN": issues an attendance slip (8-character, ambiguity-free token, 30 min). Unknown codes return `{token:null}` with a generic message, so nobody can enumerate employees |
-| POST | `/api/attendance/sheet` `{action:"confirm",token}` | ADMIN, HR | HR confirms the slip at the desk after seeing it. Single-use, audited (`PIN_RESET_CONFIRMED`) |
-| POST | `/api/attendance/sheet` `{action:"reset",token,pin}` | — | Sets a new PIN, allowed only for a slip HR confirmed in the last 15 minutes. HR never sees or chooses the PIN |
+| POST | `/api/attendance/sheet` `{code}` | — | "Forgot PIN": issues an attendance slip (8-character, ambiguity-free token, 30 min). The answer is identical whether or not the code exists or has a PIN (always a token, never a name), so nobody can enumerate employees. When several companies use the same code each gets its own slip, confirmable only by that company's HR |
+| POST | `/api/attendance/sheet` `{action:"preview",token}` | ADMIN, HR | Shows whose slip it is (`employee{code,name}`) so HR can check the worker's ID before confirming |
+| POST | `/api/attendance/sheet` `{action:"confirm",token}` | ADMIN, HR | HR confirms the slip at the desk. Single-use, audited (`PIN_RESET_CONFIRMED`); returns the employee |
+| POST | `/api/attendance/sheet` `{action:"reset",token,pin}` | — | Sets a new PIN, allowed only for a slip HR confirmed in the last 15 minutes. The slip is claimed atomically, so two concurrent resets cannot both use it. HR never sees or chooses the PIN |
 
 A code session is accepted only where attendance is recorded — `GET
-/api/attendance?self=1`, `POST /api/attendance/check-in`,
+/api/attendance` (always the signed-in employee's own card, even for an HR or
+Admin account), `POST /api/attendance/check-in`,
 `POST /api/attendance/check-out`, `POST /api/attendance/hour-extension`,
 `GET /api/auth/me` — via `requireAuth(undefined, { allowCodeSession: true })`.
 Every other route answers `403` ("This terminal session can only record
@@ -179,7 +181,7 @@ to `/supplier` and nowhere else.
 
 | Method | Endpoint | Roles | Notes |
 | --- | --- | --- | --- |
-| POST | `/api/payroll/run` | ADMIN, HR | `{ month: "YYYY-MM" }`; idempotent per month; aggregates attendance, OT, late marks, LOP; statutory by company preset; allocates payable OT; does not confirm payment. A crashed `PROCESSING` run (heartbeat quiet >30 min) is cleared automatically so HR can retry. Days actually worked are never also paid as leave |
+| POST | `/api/payroll/run` | ADMIN, HR | `{ month: "YYYY-MM" }`; idempotent per month; aggregates attendance, OT, late marks, LOP; statutory by company preset (PF on basic + DA; ESI coverage judged without OT; PT by monthly slab; TDS under the FY 2025-26 new regime with the 87A rebate, marginal relief and 4% cess, surcharge not modelled); allocates payable OT, never more than the time actually worked beyond the schedule that day (all worked time on a week-off or holiday); late marks deduct one half-day per N marks; does not confirm payment. A crashed `PROCESSING` run (heartbeat quiet >30 min) is cleared automatically so HR can retry. Days actually worked are never also paid as leave |
 | DELETE | `/api/payroll/run?id=` | ADMIN, HR | Deletes a DRAFT/FAILED (or stale PROCESSING) run so the month can be re-run |
 | PATCH | `/api/payroll/run` | ADMIN | `{id,action:"approve"}` by a different user, then `{id,action:"record-payment",reference}` after payment |
 | GET | `/api/payroll/payslips?month=YYYY-MM` | ADMIN, HR | Runs and payslips. Other roles get 403. |
@@ -226,6 +228,11 @@ All AI endpoints return `503` with a friendly message when the GLM service is un
 | GET | `/api/tally/export` | ADMIN, HR | `?type=masters\|vouchers&version=erp9\|prime2.0\|prime2.1[&from&to]` | Full Import Data XML envelope (download + manual import). Vouchers require `from`/`to`, capped at 92 days / 500 invoices / 100 lines / 5 MB |
 | POST | `/api/tally/sync` | ADMIN, HR | `{ from, to, endpoint?, version? }` | Builds vouchers from issued invoices not yet synced and POSTs them to the Tally XML server. Private-LAN-only targets, pinned DNS, no redirects; marks synced invoices; non-idempotent by design |
 
+| POST | `/api/tally/masters` | ADMIN, HR | — | Creates the ledgers pushed vouchers need (one party ledger per active client under Sundry Debtors/Creditors with `LEDSTATENAME`, `PARTYGSTIN`, `INCOMETAXNUMBER`, `ADDRESS.LIST`, plus the Sales/CGST/SGST/IGST/Round Off ledgers from Billing settings). Only ledgers missing in Tally are sent; idempotent by name |
+| POST | `/api/tally/reconcile` | ADMIN | `{ claimId, invoiceIds[], outcome: "IMPORTED"\|"NOT_IMPORTED" }` | Resolves a sync batch whose Tally reply was lost (claim older than 2 minutes): marks the listed invoices synced or releases them for another push. Audited (`TALLY_RECONCILED`); see docs/INTEGRATIONS.md |
+
+With `TALLY_EDUCATION_MODE` (or the Billing setting) on, sales vouchers and the payroll journal/payment vouchers are dated on the nearest day TallyPrime Educational mode accepts (1st, 2nd or 31st) in the same month.
+
 `413` is returned when export caps are exceeded; `502` when Tally replies with `LINEERROR`/`ERRORS`; `400` when the endpoint fails the SSRF guard.
 
 ## Dashboard & Settings
@@ -248,6 +255,23 @@ All AI endpoints return `503` with a friendly message when the GLM service is un
 | GET | `/api/notifications?unread=true` | any | Own notifications (latest 50) + `unreadCount` |
 | PATCH | `/api/notifications` | any | `{ id }` marks one own notification read; `{ all: true }` marks all read |
 | GET | `/api/audit?entity=&action=&userId=&page=&pageSize=` | ADMIN | Company audit trail, newest first (paginated; actor email resolved server-side) |
+
+## Platform administration
+
+Separate from company logins: platform administrators sign in at `/platform/login` with their own cookie (`nupurhrms_platform_session`) and manage organizations, not HR data. See docs/PLATFORM_ADMIN.md for provisioning.
+
+| Method | Endpoint | Auth | Body / Query | Notes |
+| --- | --- | --- | --- | --- |
+| POST | `/api/platform/login` | — | `{ email, password }` | Throttled per email+IP and per email |
+| POST | `/api/platform/logout` | platform | — | Clears the platform cookie |
+| POST | `/api/platform/password` | platform | `{ currentPassword, newPassword }` | 12+ characters with upper, lower and a number; 5 attempts / 15 min |
+| GET | `/api/platform/organizations` | platform | — | All organizations with plan, trial/paid status and usage |
+| POST | `/api/platform/organizations` | platform | organization + first admin | Creates a company with default leave types and its first administrator (one-time password) |
+| PATCH | `/api/platform/organizations/[id]` | platform | `{ action: "set-plan" \| "set-suspended" \| "extend-trial" \| "mark-paid" \| "reset-admin" \| "set-modules", … }` | One audited action per call |
+| GET | `/api/platform/plans` | platform | — | Subscription plans |
+| POST | `/api/platform/plans` | platform | plan fields | Creates a plan |
+| PATCH | `/api/platform/plans/[id]` | platform | plan fields | Updates or deactivates a plan |
+| GET | `/api/platform/audit` | platform | — | Platform audit trail |
 
 ## Conventions
 

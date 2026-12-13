@@ -5,7 +5,7 @@ import { ApiError, handle, requireAuth, jsonError, issueMessage } from "@/lib/ap
 import { getCompanySettings, isRangeInLockedPayroll, PAYROLL_LOCKED_MESSAGE } from "@/lib/attendance";
 import { dateOnlySchema } from "@/lib/validation";
 import { parseDateOnly, todayISO } from "@/lib/utils";
-import { computeOpeningBalance } from "@/lib/leave";
+import { resolveOpeningBalance, type PriorBalanceLike } from "@/lib/leave";
 
 export const GET = handle(async () => {
   const session = await requireAuth();
@@ -34,16 +34,16 @@ export const GET = handle(async () => {
   const missing = leaveTypes.filter((type) => !balances.some((b) => b.leaveTypeId === type.id));
   if (session.employeeId && missing.length) {
     const [employee, prior] = await Promise.all([
-      db.employee.findUnique({ where: { id: session.employeeId }, select: { dateOfJoining: true } }),
-      db.leaveBalance.findMany({ where: { employeeId: session.employeeId, year: year - 1, leaveTypeId: { in: missing.map((t) => t.id) } } }),
+      db.employee.findUnique({ where: { id: session.employeeId }, select: { dateOfJoining: true, createdAt: true } }),
+      db.leaveBalance.findMany({ where: { employeeId: session.employeeId, year: { lt: year }, leaveTypeId: { in: missing.map((t) => t.id) } } }),
     ]);
     const projected = missing.map((type) => {
-      const last = prior.find((b) => b.leaveTypeId === type.id);
-      const opening = computeOpeningBalance(
-        { annualQuota: Number(type.annualQuota), accrualPerMonth: Number(type.accrualPerMonth), isCarryForward: type.isCarryForward, maxCarryForward: Number(type.maxCarryForward) },
+      const opening = resolveOpeningBalance(
+        leaveTypeTerms(type),
         year,
         employee?.dateOfJoining ?? new Date(Date.UTC(year, 0, 1)),
-        last ? { entitled: Number(last.entitled), carriedForward: Number(last.carriedForward), used: Number(last.used), pending: Number(last.pending) } : null,
+        rowsByYear(prior.filter((b) => b.leaveTypeId === type.id)),
+        firstAccrualYear(employee, year),
       );
       return { id: `projected-${type.id}`, year, leaveTypeId: type.id, entitled: String(opening.entitled), carriedForward: String(opening.carriedForward), used: "0", pending: "0", leaveType: type, projected: true };
     });
@@ -52,6 +52,33 @@ export const GET = handle(async () => {
 
   return Response.json({ leaveTypes, balances: allBalances, requests, pending: isApprover ? requests.filter((r) => r.status === "PENDING") : [], isApprover, canReverseApproved: ["ADMIN", "HR"].includes(session.role), viewerEmployeeId: session.employeeId, year });
 });
+
+type LeaveTypeRow = { annualQuota: unknown; accrualPerMonth: unknown; isCarryForward: boolean; maxCarryForward: unknown };
+type BalanceRow = { year: number; entitled: unknown; carriedForward: unknown; used: unknown; pending: unknown };
+
+function leaveTypeTerms(type: LeaveTypeRow) {
+  return {
+    annualQuota: Number(type.annualQuota),
+    accrualPerMonth: Number(type.accrualPerMonth),
+    isCarryForward: type.isCarryForward,
+    maxCarryForward: Number(type.maxCarryForward),
+  };
+}
+
+function rowsByYear(rows: BalanceRow[]) {
+  return new Map<number, PriorBalanceLike>(
+    rows.map((b) => [b.year, { entitled: Number(b.entitled), carriedForward: Number(b.carriedForward), used: Number(b.used), pending: Number(b.pending) }]),
+  );
+}
+
+/**
+ * Earliest year a balance can accrue: the joining year, but never before the
+ * employee was added to Nypun HRMS (earlier years were tracked elsewhere).
+ */
+function firstAccrualYear(employee: { dateOfJoining: Date; createdAt: Date } | null, year: number) {
+  if (!employee) return year;
+  return Math.max(employee.dateOfJoining.getUTCFullYear(), employee.createdAt.getUTCFullYear());
+}
 
 const applySchema = z.object({
   leaveTypeId: z.string().min(1), startDate: dateOnlySchema, endDate: dateOnlySchema,
@@ -94,28 +121,17 @@ export const POST = handle(async (req: Request) => {
       // First balance of the year: apply monthly-accrual proration for
       // mid-year joiners and carry forward last year's unused days.
       const [employee, prior] = await Promise.all([
-        tx.employee.findUnique({ where: { id: session.employeeId! }, select: { dateOfJoining: true } }),
-        tx.leaveBalance.findUnique({
-          where: { employeeId_leaveTypeId_year: { employeeId: session.employeeId!, leaveTypeId: leaveType.id, year: year - 1 } },
+        tx.employee.findUnique({ where: { id: session.employeeId! }, select: { dateOfJoining: true, createdAt: true } }),
+        tx.leaveBalance.findMany({
+          where: { employeeId: session.employeeId!, leaveTypeId: leaveType.id, year: { lt: year } },
         }),
       ]);
-      const opening = computeOpeningBalance(
-        {
-          annualQuota: Number(leaveType.annualQuota),
-          accrualPerMonth: Number(leaveType.accrualPerMonth),
-          isCarryForward: leaveType.isCarryForward,
-          maxCarryForward: Number(leaveType.maxCarryForward),
-        },
+      const opening = resolveOpeningBalance(
+        leaveTypeTerms(leaveType),
         year,
         employee?.dateOfJoining ?? new Date(Date.UTC(year, 0, 1)),
-        prior
-          ? {
-              entitled: Number(prior.entitled),
-              carriedForward: Number(prior.carriedForward),
-              used: Number(prior.used),
-              pending: Number(prior.pending),
-            }
-          : null,
+        rowsByYear(prior),
+        firstAccrualYear(employee, year),
       );
       balance = await tx.leaveBalance.create({
         data: {
