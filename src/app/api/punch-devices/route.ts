@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { createHash, randomBytes } from "node:crypto";
+import { isIP } from "node:net";
 import { db } from "@/lib/db";
 import { ApiError, handle, jsonError, requireAuth } from "@/lib/api";
 import { writeAudit } from "@/lib/audit";
@@ -13,6 +14,18 @@ import { writeAudit } from "@/lib/audit";
  * cannot read records, and it may only punch employees when the company's
  * presence policy allows it.
  */
+/** Industrial-machine fields (all optional; see docs/DEVICES.md). */
+const optionalText = (max: number) => z.string().trim().max(max).nullable().optional().transform((v) => (v ? v : v === undefined ? undefined : null));
+const machineFields = {
+  direction: z.enum(["IN", "OUT", "BOTH"]).optional(),
+  deviceType: z.enum(["FACE_KIOSK", "BIOMETRIC_MACHINE", "RFID_READER", "PIN_TERMINAL"]).optional(),
+  vendor: optionalText(80),
+  model: optionalText(80),
+  serialNo: optionalText(80),
+  ipAddress: optionalText(45).refine((v) => !v || isIP(v) !== 0, "Enter a valid IPv4 or IPv6 address"),
+  heartbeatIntervalMin: z.number().int().min(1).max(1440).optional(),
+};
+
 const schema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("create"),
@@ -24,6 +37,7 @@ const schema = z.discriminatedUnion("action", [
     radius: z.number().int().min(10).max(5000).default(200),
     requireFace: z.boolean().default(true),
     allowBuddy: z.boolean().default(false),
+    ...machineFields,
   }),
   z.object({
     action: z.literal("update"),
@@ -36,12 +50,23 @@ const schema = z.discriminatedUnion("action", [
     requireFace: z.boolean().optional(),
     allowBuddy: z.boolean().optional(),
     isActive: z.boolean().optional(),
+    ...machineFields,
   }),
   z.object({ action: z.literal("rotate"), id: z.string().min(1) }),
 ]);
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const newKey = (code: string) => `pdev_${code.toLowerCase().replace(/[^a-z0-9]/g, "")}_${randomBytes(24).toString("base64url")}`;
+
+/** A serial number, when given, identifies one machine within the company. */
+async function assertSerialFree(companyId: string, serialNo: string | null | undefined, exceptId?: string) {
+  if (!serialNo) return;
+  const clash = await db.punchDevice.findFirst({
+    where: { companyId, serialNo: { equals: serialNo, mode: "insensitive" }, ...(exceptId ? { id: { not: exceptId } } : {}) },
+    select: { id: true },
+  });
+  if (clash) throw new ApiError(409, "Another device already has this serial number");
+}
 
 export const GET = handle(async () => {
   const { companyId } = await requireAuth(["ADMIN", "HR"]);
@@ -50,6 +75,8 @@ export const GET = handle(async () => {
     select: {
       id: true, label: true, code: true, locationId: true, latitude: true, longitude: true, radius: true,
       requireFace: true, allowBuddy: true, isActive: true, lastSeenAt: true, createdAt: true,
+      direction: true, deviceType: true, vendor: true, model: true, serialNo: true, ipAddress: true,
+      heartbeatIntervalMin: true, lastHeartbeatAt: true,
       location: { select: { name: true } },
     },
     orderBy: { createdAt: "desc" },
@@ -78,6 +105,7 @@ export const POST = handle(async (req: Request) => {
     if (d.locationId && !location) throw new ApiError(404, "Select a location of this company");
     if ((d.latitude == null) !== (d.longitude == null)) throw new ApiError(400, "Provide both device coordinates or neither");
     if (await db.punchDevice.count({ where: { companyId: session.companyId, code: d.code } })) throw new ApiError(409, "Device code already exists");
+    await assertSerialFree(session.companyId, d.serialNo);
     const key = newKey(d.code);
     const device = await db.punchDevice.create({
       data: {
@@ -92,9 +120,16 @@ export const POST = handle(async (req: Request) => {
         requireFace: d.requireFace,
         allowBuddy: d.allowBuddy,
         createdBy: session.sub,
+        ...(d.direction ? { direction: d.direction } : {}),
+        ...(d.deviceType ? { deviceType: d.deviceType } : {}),
+        vendor: d.vendor ?? null,
+        model: d.model ?? null,
+        serialNo: d.serialNo ?? null,
+        ipAddress: d.ipAddress ?? null,
+        ...(d.heartbeatIntervalMin ? { heartbeatIntervalMin: d.heartbeatIntervalMin } : {}),
       },
     });
-    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "PUNCH_DEVICE_CREATED", entity: "PunchDevice", entityId: device.id, meta: { code: d.code, requireFace: d.requireFace } });
+    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "PUNCH_DEVICE_CREATED", entity: "PunchDevice", entityId: device.id, meta: { code: d.code, requireFace: d.requireFace, deviceType: device.deviceType, direction: device.direction } });
     // The plaintext key is returned exactly once. The device stores it locally.
     return Response.json({ id: device.id, code: device.code, key });
   }
@@ -111,6 +146,7 @@ export const POST = handle(async (req: Request) => {
     const location = await db.location.findFirst({ where: { id: d.locationId, companyId: session.companyId }, select: { id: true } });
     if (!location) throw new ApiError(404, "Select a location of this company");
   }
+  if (d.serialNo) await assertSerialFree(session.companyId, d.serialNo, device.id);
   const updated = await db.punchDevice.update({
     where: { id: device.id },
     data: {
@@ -122,8 +158,15 @@ export const POST = handle(async (req: Request) => {
       ...(d.requireFace !== undefined ? { requireFace: d.requireFace } : {}),
       ...(d.allowBuddy !== undefined ? { allowBuddy: d.allowBuddy } : {}),
       ...(d.isActive !== undefined ? { isActive: d.isActive } : {}),
+      ...(d.direction !== undefined ? { direction: d.direction } : {}),
+      ...(d.deviceType !== undefined ? { deviceType: d.deviceType } : {}),
+      ...(d.vendor !== undefined ? { vendor: d.vendor } : {}),
+      ...(d.model !== undefined ? { model: d.model } : {}),
+      ...(d.serialNo !== undefined ? { serialNo: d.serialNo } : {}),
+      ...(d.ipAddress !== undefined ? { ipAddress: d.ipAddress } : {}),
+      ...(d.heartbeatIntervalMin !== undefined ? { heartbeatIntervalMin: d.heartbeatIntervalMin } : {}),
     },
   });
-  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "PUNCH_DEVICE_UPDATED", entity: "PunchDevice", entityId: device.id, meta: { active: updated.isActive } });
+  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "PUNCH_DEVICE_UPDATED", entity: "PunchDevice", entityId: device.id, meta: { active: updated.isActive, deviceType: updated.deviceType, direction: updated.direction } });
   return Response.json({ ok: true });
 });

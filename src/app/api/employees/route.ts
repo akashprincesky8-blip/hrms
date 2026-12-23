@@ -9,6 +9,7 @@ import { dateOnlySchema, parsePagination, paginationMeta } from "@/lib/validatio
 import { parseDateOnly } from "@/lib/utils";
 import { writeAudit } from "@/lib/audit";
 import type { Prisma } from "@prisma/client";
+import { LIFECYCLES, isLifecycle, lifecycleMap, lifecycleWhere, recordStatusChange } from "@/lib/lifecycle";
 import { assertUniqueIdentity, assertValidManager, bankAccountSchema, ifscSchema, panSchema, sensitiveFieldsSet, uanSchema } from "./_lib";
 
 const EMPLOYEE_STATUSES = ["ACTIVE", "ON_LEAVE", "SUSPENDED", "EXITED"] as const;
@@ -38,7 +39,11 @@ export const GET = handle(async (req: Request) => {
   if (statusParam && statusParam !== "ALL" && !EMPLOYEE_STATUSES.includes(statusParam as (typeof EMPLOYEE_STATUSES)[number])) {
     return jsonError("status must be one of ACTIVE, ON_LEAVE, SUSPENDED, EXITED, ALL");
   }
-  const statusWhere: Prisma.EmployeeWhereInput = !statusParam ? { status: { not: "EXITED" } }
+  // ?lifecycle=Notice etc. (see src/lib/lifecycle.ts); it replaces the
+  // default "current staff" filter, since some lifecycles are exited people.
+  const lifecycleParam = url.searchParams.get("lifecycle") || undefined;
+  if (lifecycleParam && !isLifecycle(lifecycleParam)) return jsonError(`lifecycle must be one of ${LIFECYCLES.join(", ")}`);
+  const statusWhere: Prisma.EmployeeWhereInput = !statusParam ? (lifecycleParam ? {} : { status: { not: "EXITED" } })
     : statusParam === "ALL" ? {} : { status: statusParam as (typeof EMPLOYEE_STATUSES)[number] };
   const pagination = parsePagination(url, { defaultPageSize: 100, maxPageSize: 200 });
   if (!pagination) return jsonError("page and pageSize must be positive integers (pageSize ≤ 200)");
@@ -53,6 +58,7 @@ export const GET = handle(async (req: Request) => {
     ] } : {}),
     ...(departmentId ? { departmentId } : {}), ...statusWhere,
   };
+  if (lifecycleParam && isLifecycle(lifecycleParam)) (where.AND as Prisma.EmployeeWhereInput[]).push(lifecycleWhere(lifecycleParam));
   const [employees, total] = await Promise.all([
     db.employee.findMany({
       where,
@@ -66,8 +72,10 @@ export const GET = handle(async (req: Request) => {
     db.employee.count({ where }),
   ]);
   const paginationOut = paginationMeta(total, pagination.page, pagination.pageSize);
+  const lifecycles = await lifecycleMap(db, employees);
+  const withLifecycle = employees.map((employee) => ({ ...employee, lifecycle: lifecycles.get(employee.id) ?? "Live" }));
   if (session.role === "MANAGER") {
-    const safeEmployees = employees.map((employee) => {
+    const safeEmployees = withLifecycle.map((employee) => {
       const { baseSalary: _baseSalary, bankName: _bankName, bankAccount: _bankAccount, bankIfsc: _bankIfsc,
         panNumber: _panNumber, uanNumber: _uanNumber, pfNumber: _pfNumber, esiNumber: _esiNumber, ...safe } = employee;
       void [_baseSalary, _bankName, _bankAccount, _bankIfsc, _panNumber, _uanNumber, _pfNumber, _esiNumber];
@@ -75,7 +83,7 @@ export const GET = handle(async (req: Request) => {
     });
     return Response.json({ employees: safeEmployees, pagination: paginationOut });
   }
-  return Response.json({ employees, pagination: paginationOut });
+  return Response.json({ employees: withLifecycle, pagination: paginationOut });
 });
 
 const createSchema = z.object({
@@ -88,6 +96,8 @@ const createSchema = z.object({
   baseSalary: z.number().nonnegative().default(0), bankName: z.string().max(100).optional(),
   bankAccount: bankAccountSchema.optional(), bankIfsc: ifscSchema.optional(), panNumber: panSchema.optional(),
   uanNumber: uanSchema.optional(), pfNumber: z.string().max(30).optional(), esiNumber: z.string().max(30).optional(),
+  noticePeriodDays: z.number().int().min(0).max(365).optional(),
+  probationEndsOn: dateOnlySchema.optional(), confirmedOn: dateOnlySchema.optional(),
   createLogin: z.boolean().default(true),
 });
 
@@ -97,6 +107,9 @@ export const POST = handle(async (req: Request) => {
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid data"));
   const input = parsed.data;
   const email = input.email.toLowerCase();
+  if ((input.probationEndsOn && input.probationEndsOn < input.dateOfJoining) || (input.confirmedOn && input.confirmedOn < input.dateOfJoining)) {
+    return jsonError("Probation end and confirmation date cannot be before the date of joining");
+  }
 
   const clash = await db.employee.findFirst({
     where: { companyId: session.companyId, OR: [{ email }, { employeeCode: input.employeeCode }] },
@@ -129,8 +142,13 @@ export const POST = handle(async (req: Request) => {
         defaultShiftId: input.defaultShiftId || null, employmentType: input.employmentType, baseSalary: input.baseSalary,
         bankName: input.bankName, bankAccount: input.bankAccount, bankIfsc: input.bankIfsc, panNumber: input.panNumber,
         uanNumber: input.uanNumber, pfNumber: input.pfNumber, esiNumber: input.esiNumber, userId: user?.id,
+        noticePeriodDays: input.noticePeriodDays ?? null,
+        probationEndsOn: input.probationEndsOn ? parseDateOnly(input.probationEndsOn) : null,
+        confirmedOn: input.confirmedOn ? parseDateOnly(input.confirmedOn) : null,
       },
     });
+    await recordStatusChange(tx, { companyId: session.companyId, employeeId: employee.id, fromStatus: null, toStatus: employee.status,
+      effectiveOn: employee.dateOfJoining, reason: "Joined", changedById: session.sub, lifecycle: "Live" });
     // Identity and org placement only; pay and statutory numbers are named, never stored.
     await writeAudit({ companyId: session.companyId, userId: session.sub, action: "EMPLOYEE_CREATED", entity: "Employee", entityId: employee.id, meta: {
       employeeCode: employee.employeeCode, name: `${employee.firstName} ${employee.lastName}`, email,

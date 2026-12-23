@@ -8,6 +8,11 @@ import { statutoryTerms } from "@/lib/payroll-inputs";
 import { writeAudit } from "@/lib/audit";
 import { biometricPolicySchema, resolveBiometricPolicy } from "@/lib/biometrics";
 
+/** Monthly attendance lock and punch de-duplication (defaults when the company has no settings row). */
+function attendanceLockSettings(row?: { attendanceLockRequired: boolean; duplicatePunchMinutes: number } | null) {
+  return { attendanceLockRequired: row?.attendanceLockRequired ?? false, duplicatePunchMinutes: row?.duplicatePunchMinutes ?? 2 };
+}
+
 export const GET = handle(async () => {
   const session = await requireAuth(["ADMIN", "HR", "MANAGER"]);
   const company = await db.company.findUnique({
@@ -28,6 +33,7 @@ export const GET = handle(async () => {
       },
       settings,
       biometrics: resolveBiometricPolicy(companySettings?.biometricJson),
+      attendanceLock: attendanceLockSettings(companySettings),
       billing: {},
       viewer: { role: session.role, email: session.email },
     });
@@ -36,6 +42,7 @@ export const GET = handle(async () => {
     company,
     settings,
     biometrics: resolveBiometricPolicy(company?.settings?.biometricJson),
+    attendanceLock: attendanceLockSettings(company?.settings),
     billing: company?.settings?.billingJson ?? {},
     viewer: { role: session.role, email: session.email },
   });
@@ -118,6 +125,8 @@ const patchSchema = z.object({
   payrollRules: payrollRulesSchema.optional(),
   billing: billingSchema.optional(),
   biometrics: biometricPolicySchema.optional(),
+  attendanceLockRequired: z.boolean().optional(),
+  duplicatePunchMinutes: z.number().int().min(1).max(30).optional(),
 });
 
 export const PATCH = handle(async (req: Request) => {
@@ -151,6 +160,8 @@ export const PATCH = handle(async (req: Request) => {
       weekOffDays: d.weekOffDay ?? 0,
       ...(d.billing ? { billingJson: d.billing } : {}),
       ...(d.biometrics ? { biometricJson: d.biometrics } : {}),
+      ...(d.attendanceLockRequired !== undefined ? { attendanceLockRequired: d.attendanceLockRequired } : {}),
+      ...(d.duplicatePunchMinutes !== undefined ? { duplicatePunchMinutes: d.duplicatePunchMinutes } : {}),
     },
     update: {
       // Merge instead of replace: a stale settings form must not wipe a key
@@ -162,11 +173,14 @@ export const PATCH = handle(async (req: Request) => {
       ...(d.weekOffDay !== undefined ? { weekOffDays: d.weekOffDay } : {}),
       ...(d.billing ? { billingJson: d.billing } : {}),
       ...(d.biometrics ? { biometricJson: d.biometrics } : {}),
+      ...(d.attendanceLockRequired !== undefined ? { attendanceLockRequired: d.attendanceLockRequired } : {}),
+      ...(d.duplicatePunchMinutes !== undefined ? { duplicatePunchMinutes: d.duplicatePunchMinutes } : {}),
     },
   });
 
   await writeAudit({ companyId: session.companyId, userId: session.sub, action: "SETTINGS_UPDATED", entity: "CompanySettings", meta: { fields: Object.keys(d) } }, tx);
   });
   const settings = await getCompanySettings(session.companyId);
-  return Response.json({ settings });
+  const lockRow = await db.companySettings.findUnique({ where: { companyId: session.companyId }, select: { attendanceLockRequired: true, duplicatePunchMinutes: true } });
+  return Response.json({ settings, attendanceLock: attendanceLockSettings(lockRow) });
 });

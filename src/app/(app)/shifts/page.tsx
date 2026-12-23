@@ -4,7 +4,20 @@ import { useCallback, useEffect, useState } from "react";
 import { Moon, Sun, Plus, Pencil, Trash2 } from "lucide-react";
 import { register, post } from "@/lib/client";
 import { Card, Badge, Spinner, Modal, Field, EmptyState } from "@/components/ui";
-import { fmtDate, fmtTime } from "@/lib/utils";
+import { cn, fmtDate, fmtTime } from "@/lib/utils";
+import RosterTab from "./roster-tab";
+import RotationsTab from "./rotations-tab";
+import SwapsTab from "./swaps-tab";
+import HolidaysTab from "./holidays-tab";
+
+const TABS = [
+  { key: "shifts", label: "Shift types" },
+  { key: "roster", label: "Roster" },
+  { key: "rotations", label: "Rotations" },
+  { key: "swaps", label: "Swaps" },
+  { key: "holidays", label: "Holidays" },
+] as const;
+type Tab = (typeof TABS)[number]["key"];
 
 interface ShiftType {
   id: string;
@@ -16,6 +29,8 @@ interface ShiftType {
   breakMinutes: number;
   isNightShift: boolean;
   workingDays: number;
+  color: string;
+  locationId: string | null;
   _count: { assignments: number };
 }
 
@@ -33,6 +48,8 @@ export default function ShiftsPage() {
   const [assignments, setAssignments] = useState<Assignment[]>([]);
   const [isApprover, setIsApprover] = useState(false);
   const [canManage, setCanManage] = useState(false);
+  const [hasEmployee, setHasEmployee] = useState(false);
+  const [tab, setTab] = useState<Tab>("shifts");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -65,11 +82,12 @@ export default function ShiftsPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await register<{ shiftTypes: ShiftType[]; assignments: Assignment[]; isApprover: boolean; canManage: boolean }, "assignments">("/api/shifts", "assignments");
+      const data = await register<{ shiftTypes: ShiftType[]; assignments: Assignment[]; isApprover: boolean; canManage: boolean; hasEmployee: boolean }, "assignments">("/api/shifts", "assignments");
       setShiftTypes(data.shiftTypes);
       setAssignments(data.assignments);
       setIsApprover(data.isApprover);
       setCanManage(data.canManage);
+      setHasEmployee(data.hasEmployee);
       if (data.canManage) {
         const empData = await register<{ employees: typeof employees }, "employees">("/api/employees?pageSize=200", "employees");
         setEmployees(empData.employees);
@@ -84,6 +102,19 @@ export default function ShiftsPage() {
   useEffect(() => {
     load();
   }, [load]);
+
+  // Deep links such as /shifts?tab=swaps (swap notifications).
+  useEffect(() => {
+    const wanted = new URLSearchParams(window.location.search).get("tab");
+    if (TABS.some((t) => t.key === wanted)) setTab(wanted as Tab);
+  }, []);
+
+  function selectTab(next: Tab) {
+    setTab(next);
+    const url = new URL(window.location.href);
+    if (next === "shifts") url.searchParams.delete("tab"); else url.searchParams.set("tab", next);
+    window.history.replaceState(null, "", url);
+  }
 
   async function createShift() {
     setCreateMsg(null);
@@ -156,7 +187,7 @@ export default function ShiftsPage() {
           <h1 className="text-xl font-bold text-slate-800">Shifts & roster</h1>
           <p className="text-sm text-slate-500">General, morning, afternoon and night shifts for every industry</p>
         </div>
-        {canManage && (
+        {canManage && tab === "shifts" && (
           <div className="flex gap-2">
             <button className="btn-secondary" onClick={() => { setAssignMsg(null); setAssignOpen(true); }}>Assign shift</button>
             <button className="btn-primary" onClick={() => openCreate()}><Plus size={15} /> New shift</button>
@@ -164,8 +195,35 @@ export default function ShiftsPage() {
         )}
       </div>
 
+      <div role="tablist" aria-label="Shift sections" className="flex gap-1 overflow-x-auto rounded-xl border border-slate-200 bg-white p-1">
+        {TABS.filter((t) => t.key !== "rotations" || isApprover).map((t) => (
+          <button
+            key={t.key}
+            type="button"
+            role="tab"
+            id={`tab-${t.key}`}
+            aria-selected={tab === t.key}
+            aria-controls={`panel-${t.key}`}
+            onClick={() => selectTab(t.key)}
+            className={cn("min-h-[44px] flex-1 whitespace-nowrap rounded-lg px-4 text-sm font-medium transition", tab === t.key ? "bg-brand-600 text-white" : "text-slate-600 hover:bg-slate-50")}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+
       {error && <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600">{error}</p>}
 
+      {tab !== "shifts" && (
+        <div role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`}>
+          {tab === "roster" && <RosterTab shiftTypes={shiftTypes} />}
+          {tab === "rotations" && <RotationsTab shiftTypes={shiftTypes} canManage={canManage} />}
+          {tab === "swaps" && <SwapsTab hasEmployee={hasEmployee} canManage={canManage} />}
+          {tab === "holidays" && <HolidaysTab canManage={canManage} />}
+        </div>
+      )}
+
+      {tab === "shifts" && (<div role="tabpanel" id="panel-shifts" aria-labelledby="tab-shifts" className="space-y-5">
       {/* Shift type cards */}
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         {shiftTypes.map((s) => (
@@ -236,6 +294,7 @@ export default function ShiftsPage() {
             </div>
           )}
       </Card>
+      </div>)}
 
       {/* Create shift modal */}
       <Modal open={createOpen} onClose={() => setCreateOpen(false)} title={editId ? "Edit shift type" : "Create shift type"}>

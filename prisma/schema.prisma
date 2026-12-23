@@ -208,6 +208,11 @@ model Company {
   statutoryRules      StatutoryRule[]
   separations         Separation[]
   statusHistory       EmployeeStatusHistory[]
+  punchLogs           PunchLog[]
+  attendancePeriods   AttendancePeriod[]
+  attendanceFixes     AttendanceCorrection[]
+  shiftRotations      ShiftRotation[]
+  plantHolidays       PlantHoliday[]
 }
 
 // Platform identities are separate from tenant users and have no tenant access.
@@ -257,11 +262,15 @@ model CompanySettings {
 
   // Rule engines are fully configurable so the same product fits
   // factories, offices, retail chains or global teams.
-  otRuleJson      Json // OvertimeRules (multipliers, caps, approval policy)
-  lateRuleJson    Json // LateRules (grace period, late-mark policy, deductions)
-  payrollJson     Json // PayrollRules (statutory components, working days, rates)
-  weekOffDays     Int     @default(0) // weekday number for the default week-off (0 = Sunday)
-  enforceGeoFence Boolean @default(false) // reject punches outside an assigned location
+  otRuleJson             Json // OvertimeRules (multipliers, caps, approval policy)
+  lateRuleJson           Json // LateRules (grace period, late-mark policy, deductions)
+  payrollJson            Json // PayrollRules (statutory components, working days, rates)
+  weekOffDays            Int     @default(0) // weekday number for the default week-off (0 = Sunday)
+  enforceGeoFence        Boolean @default(false) // reject punches outside an assigned location
+  /// When on, payroll for a month needs that month's attendance period LOCKED.
+  attendanceLockRequired Boolean @default(false)
+  /// Punches of the same employee closer than this are marked duplicates.
+  duplicatePunchMinutes  Int     @default(2)
 
   // Billing & Tally configuration (see docs/INTEGRATIONS.md):
   // { companyGstin, companyStateCode, companyAddress, invoicePrefix,
@@ -367,6 +376,7 @@ model Location {
   departments           Department[]
   shiftTypes            ShiftType[]
   userAccess            UserPlantAccess[]
+  plantHolidays         PlantHoliday[]
 
   @@unique([companyId, name])
 }
@@ -380,6 +390,8 @@ model Employee {
   advances        SalaryAdvance[]
   separations     Separation[]
   statusHistory   EmployeeStatusHistory[]
+  punchLogs       PunchLog[]
+  rotations       RotationAssignment[]
   id              String                  @id @default(cuid())
   companyId       String
   company         Company                 @relation(fields: [companyId], references: [id], onDelete: Cascade)
@@ -504,15 +516,22 @@ model ShiftAssignment {
 }
 
 model ShiftSwapRequest {
-  id           String           @id @default(cuid())
-  requesterId  String
-  requester    Employee         @relation("SwapRequester", fields: [requesterId], references: [id], onDelete: Cascade)
-  targetId     String
-  target       Employee         @relation("SwapTarget", fields: [targetId], references: [id], onDelete: Cascade)
-  assignmentId String?
-  assignment   ShiftAssignment? @relation("SwapForAssignment", fields: [assignmentId], references: [id], onDelete: SetNull)
-  status       RequestStatus    @default(PENDING)
-  createdAt    DateTime         @default(now())
+  id                String           @id @default(cuid())
+  requesterId       String
+  requester         Employee         @relation("SwapRequester", fields: [requesterId], references: [id], onDelete: Cascade)
+  targetId          String
+  target            Employee         @relation("SwapTarget", fields: [targetId], references: [id], onDelete: Cascade)
+  assignmentId      String?
+  assignment        ShiftAssignment? @relation("SwapForAssignment", fields: [assignmentId], references: [id], onDelete: SetNull)
+  status            RequestStatus    @default(PENDING)
+  createdAt         DateTime         @default(now())
+  companyId         String?
+  date              DateTime?        @db.Date
+  fromShiftTypeId   String?
+  toShiftTypeId     String?
+  reason            String?
+  approvalRequestId String?
+  decidedAt         DateTime?
 }
 
 // ---------- Attendance ----------
@@ -664,23 +683,34 @@ model WebAuthnChallenge {
 
 /// Shared office device (kiosk / door tablet) authorised to capture punches.
 model PunchDevice {
-  id          String    @id @default(cuid())
-  companyId   String
-  company     Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  label       String
-  code        String
-  keyHash     String
-  locationId  String?
-  location    Location? @relation(fields: [locationId], references: [id], onDelete: SetNull)
-  latitude    Float?
-  longitude   Float?
-  radius      Int       @default(200)
-  requireFace Boolean   @default(true)
-  allowBuddy  Boolean   @default(false)
-  isActive    Boolean   @default(true)
-  lastSeenAt  DateTime?
-  createdBy   String
-  createdAt   DateTime  @default(now())
+  id                   String          @id @default(cuid())
+  companyId            String
+  company              Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  label                String
+  code                 String
+  keyHash              String
+  locationId           String?
+  location             Location?       @relation(fields: [locationId], references: [id], onDelete: SetNull)
+  latitude             Float?
+  longitude            Float?
+  radius               Int             @default(200)
+  requireFace          Boolean         @default(true)
+  allowBuddy           Boolean         @default(false)
+  isActive             Boolean         @default(true)
+  lastSeenAt           DateTime?
+  createdBy            String
+  createdAt            DateTime        @default(now())
+  // Industrial attendance machines: separate IN and OUT readers per gate.
+  direction            DeviceDirection @default(BOTH)
+  deviceType           DeviceType      @default(FACE_KIOSK)
+  vendor               String?
+  model                String?
+  serialNo             String?
+  ipAddress            String?
+  heartbeatIntervalMin Int             @default(15)
+  lastHeartbeatAt      DateTime?
+  offlineAlertedAt     DateTime?
+  punchLogs            PunchLog[]
 
   @@unique([companyId, code])
 }
@@ -1881,4 +1911,179 @@ model EmployeeStatusHistory {
   createdAt   DateTime        @default(now())
 
   @@index([employeeId, createdAt])
+}
+
+// ---------- Stage 2: attendance pipeline, lock, rotation ----------
+
+enum DeviceDirection {
+  IN
+  OUT
+  BOTH
+}
+
+enum DeviceType {
+  FACE_KIOSK
+  BIOMETRIC_MACHINE
+  RFID_READER
+  PIN_TERMINAL
+}
+
+enum PunchDirection {
+  IN
+  OUT
+  UNKNOWN
+}
+
+enum PunchLogStatus {
+  PENDING
+  PROCESSED
+  DUPLICATE
+  UNMATCHED
+  IGNORED
+  ERROR
+}
+
+/// Append-only raw punch event, one row per machine or app punch. Attendance
+/// records are derived from these; nothing here is edited except its status.
+model PunchLog {
+  id            String           @id @default(cuid())
+  companyId     String
+  company       Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  deviceId      String?
+  device        PunchDevice?     @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+  employeeId    String?
+  employee      Employee?        @relation(fields: [employeeId], references: [id], onDelete: SetNull)
+  /// Code as sent by the machine, kept even when no employee matches.
+  employeeCode  String?
+  punchedAt     DateTime
+  direction     PunchDirection   @default(UNKNOWN)
+  source        AttendanceSource
+  /// Hash of (device, code, time) so a re-sent batch is not stored twice.
+  dedupeKey     String
+  status        PunchLogStatus   @default(PENDING)
+  duplicateOfId String?
+  attendanceId  String?
+  error         String?
+  importBatch   String?
+  receivedAt    DateTime         @default(now())
+  processedAt   DateTime?
+
+  @@unique([companyId, dedupeKey])
+  @@index([companyId, employeeId, punchedAt])
+  @@index([companyId, status, punchedAt])
+}
+
+enum AttendancePeriodStatus {
+  OPEN
+  HR_PREPARED
+  DEPT_VERIFIED
+  LOCK_REQUESTED
+  LOCKED
+}
+
+/// Monthly attendance lock: HR prepares, departments verify, HR requests the
+/// lock and management approves it. Unlock needs a reason and approval.
+model AttendancePeriod {
+  id                String                  @id @default(cuid())
+  companyId         String
+  company           Company                 @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  month             String
+  /// Plant this period covers; null = whole company.
+  locationId        String?
+  status            AttendancePeriodStatus  @default(OPEN)
+  preparedById      String?
+  preparedAt        DateTime?
+  /// Department sign-offs: [{ departmentId, userId, at, note }].
+  verificationsJson Json?
+  requestedById     String?
+  requestedAt       DateTime?
+  approvalRequestId String?
+  lockedById        String?
+  lockedAt          DateTime?
+  unlockCount       Int                     @default(0)
+  createdAt         DateTime                @default(now())
+  updatedAt         DateTime                @updatedAt
+  events            AttendancePeriodEvent[]
+
+  @@index([companyId, month])
+}
+
+model AttendancePeriodEvent {
+  id           String           @id @default(cuid())
+  periodId     String
+  period       AttendancePeriod @relation(fields: [periodId], references: [id], onDelete: Cascade)
+  action       String
+  userId       String
+  departmentId String?
+  reason       String?
+  createdAt    DateTime         @default(now())
+
+  @@index([periodId, createdAt])
+}
+
+/// HR correction of a worker's day, with the reason and old/new values.
+model AttendanceCorrection {
+  id            String   @id @default(cuid())
+  companyId     String
+  company       Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  employeeId    String
+  date          DateTime @db.Date
+  attendanceId  String?
+  beforeJson    Json?
+  afterJson     Json
+  reason        String
+  correctedById String
+  createdAt     DateTime @default(now())
+
+  @@index([companyId, date])
+  @@index([employeeId, date])
+}
+
+/// Repeating shift pattern, e.g. 6 days A, 1 off, 6 days B, 1 off. A null
+/// shift in the pattern is a week-off day.
+model ShiftRotation {
+  id          String               @id @default(cuid())
+  companyId   String
+  company     Company              @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name        String
+  locationId  String?
+  /// [{ shiftTypeId: string | null, days: number }]
+  patternJson Json
+  cycleDays   Int
+  isActive    Boolean              @default(true)
+  createdAt   DateTime             @default(now())
+  updatedAt   DateTime             @updatedAt
+  assignments RotationAssignment[]
+
+  @@unique([companyId, name])
+}
+
+model RotationAssignment {
+  id         String        @id @default(cuid())
+  rotationId String
+  rotation   ShiftRotation @relation(fields: [rotationId], references: [id], onDelete: Cascade)
+  employeeId String
+  employee   Employee      @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  startDate  DateTime      @db.Date
+  endDate    DateTime?     @db.Date
+  /// Day of the cycle the employee starts on (0-based).
+  offsetDays Int           @default(0)
+  createdAt  DateTime      @default(now())
+
+  @@index([employeeId, startDate])
+}
+
+/// Holiday for one plant only (company-wide holidays stay in Holiday).
+model PlantHoliday {
+  id         String   @id @default(cuid())
+  companyId  String
+  company    Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  locationId String
+  location   Location @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  name       String
+  date       DateTime @db.Date
+  isPaid     Boolean  @default(true)
+
+  @@unique([locationId, date])
+  @@index([companyId, date])
 }

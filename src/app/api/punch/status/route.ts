@@ -1,6 +1,6 @@
 import { db } from "@/lib/db";
 import { handle, jsonError } from "@/lib/api";
-import { authenticateDevice, KIOSK_STATUS_LIMIT } from "@/lib/kiosk";
+import { authenticateKiosk, KIOSK_STATUS_LIMIT } from "@/lib/kiosk";
 import { addCalendarDays, dateOnlyInTimeZone, parseDateOnly } from "@/lib/utils";
 import { getCompanySettings } from "@/lib/attendance";
 import { minutesSinceMidnight } from "@/lib/rules";
@@ -22,7 +22,7 @@ import { logInfo } from "@/lib/logger";
  * because this screen sits in a public part of the office.
  */
 export const GET = handle(async (req: Request) => {
-  const device = await authenticateDevice(req);
+  const device = await authenticateKiosk(req);
   const url = new URL(req.url);
   const dateParam = url.searchParams.get("date");
   const settings = await getCompanySettings(device.companyId);

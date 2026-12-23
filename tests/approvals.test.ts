@@ -67,7 +67,7 @@ const step = (level: number, approverType: PolicyStepInput["approverType"], extr
 
 describe("approval module catalogue", () => {
   it("lists every module the engine serves with a label", () => {
-    expect(Object.keys(APPROVAL_MODULES)).toHaveLength(17);
+    expect(Object.keys(APPROVAL_MODULES)).toHaveLength(24);
     expect(isApprovalModule("FULL_AND_FINAL")).toBe(true);
     expect(isApprovalModule("TEST")).toBe(false);
     expect(isApprovalModule("toString")).toBe(false);

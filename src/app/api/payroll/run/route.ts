@@ -4,6 +4,7 @@ import { Prisma, type OvertimeStatus } from "@prisma/client";
 import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
 import { getCompanySettings } from "@/lib/attendance";
+import { payrollLockBlock } from "@/lib/attendance-lock";
 import { aggregateLateMonth, computePayroll, paidHalfDayFraction, isPayrollWorkingDay, pfWages, shiftWindow } from "@/lib/rules";
 import { todayISO, addCalendarDays, currentMonth, monthEnd, monthStart, weekStart } from "@/lib/utils";
 import { dateOnlySchema, monthSchema } from "@/lib/validation";
@@ -102,6 +103,9 @@ export const POST = handle(async (req: Request) => {
   if (month >= currentMonth(new Date(), initialSettings.timezone)) {
     return jsonError("Payroll can only be run after the month has ended");
   }
+  // Companies that require it run payroll only on a LOCKED attendance month.
+  const attendanceLock = await payrollLockBlock(db, session.companyId, month);
+  if (attendanceLock) return jsonError(attendanceLock, 409);
 
   const existing = await db.payrollRun.findUnique({ where: { companyId_month: { companyId: session.companyId, month } } });
   if (existing) {

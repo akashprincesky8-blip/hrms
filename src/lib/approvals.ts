@@ -50,6 +50,13 @@ export const APPROVAL_MODULES = {
   FORM16_RELEASE: "Form 16 release",
   VISITOR_PASS: "Visitor pass",
   CANTEEN_POLICY: "Canteen policy",
+  SHIFT_SWAP: "Shift swap",
+  ATTENDANCE_CORRECTION: "Attendance correction",
+  REQUISITION_HIRE: "Hire against requisition",
+  APPRAISAL: "Appraisal",
+  TRAINING_NOMINATION: "Training nomination",
+  VEHICLE_PASS: "Vehicle pass",
+  BENEFIT_ENROLMENT: "Benefit enrolment",
 } as const;
 export type ApprovalModule = keyof typeof APPROVAL_MODULES;
 export const APPROVAL_MODULE_LIST = Object.entries(APPROVAL_MODULES).map(([value, label]) => ({ value: value as ApprovalModule, label }));

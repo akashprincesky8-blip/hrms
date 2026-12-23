@@ -6,7 +6,6 @@ import {
   computeOvertime,
   effectiveLateMinutes,
   graceMinutesForShift,
-  isPayrollWorkingDay,
   netPunchMinutes,
   minutesSinceMidnight,
   shiftWindow,
@@ -19,6 +18,7 @@ import {
   type PayrollRules,
 } from "./rules";
 import { dateOnlyInTimeZone, isValidTimeZone, minutesBetween, monthStart, weekStart } from "./utils";
+import { chooseDayShift, dayIsWeekOff, parsePattern, rotationShiftIdOn, type DayShift } from "./shift-rotation";
 
 export interface ResolvedSettings {
   otRules: OvertimeRules;
@@ -53,40 +53,85 @@ export async function getCompanySettings(companyId: string, client: Pick<Prisma.
   };
 }
 
-export async function isHoliday(companyId: string, date: Date): Promise<boolean> {
+export interface HolidayHit { id: string; name: string; isPaid: boolean; scope: "COMPANY" | "PLANT"; locationId: string | null }
+
+/**
+ * The holiday on a date: the company holiday, or (with an employee) a plant
+ * holiday of that employee's plant. A plant holiday never applies elsewhere.
+ */
+export async function holidayOn(companyId: string, date: Date, employeeId?: string | null, client: Pick<Prisma.TransactionClient, "holiday" | "plantHoliday" | "employee"> = db): Promise<HolidayHit | null> {
   const day = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
-  const holiday = await db.holiday.findUnique({
-    where: { companyId_date: { companyId, date: day } },
-  });
-  return !!holiday;
+  const holiday = await client.holiday.findUnique({ where: { companyId_date: { companyId, date: day } } });
+  if (holiday) return { id: holiday.id, name: holiday.name, isPaid: holiday.isPaid, scope: "COMPANY", locationId: null };
+  if (!employeeId) return null;
+  const employee = await client.employee.findFirst({ where: { id: employeeId, companyId }, select: { locationId: true } });
+  if (!employee?.locationId) return null;
+  const plant = await client.plantHoliday.findUnique({ where: { locationId_date: { locationId: employee.locationId, date: day } } });
+  if (!plant || plant.companyId !== companyId) return null;
+  return { id: plant.id, name: plant.name, isPaid: plant.isPaid, scope: "PLANT", locationId: plant.locationId };
 }
 
-/** Resolve the effective shift for an employee on a calendar date: roster → default → company first shift. */
-export async function resolveShift(companyId: string, employeeId: string, date: Date): Promise<ShiftType | null> {
+/** Company holiday on a date; pass the employee to include their plant's holidays. */
+export async function isHoliday(companyId: string, date: Date, employeeId?: string | null): Promise<boolean> {
+  return !!(await holidayOn(companyId, date, employeeId));
+}
+
+/**
+ * Resolve an employee's day: site assignment → roster → rotation → default
+ * shift → company first shift (rules in src/lib/shift-rotation.ts). `weekOff`
+ * is the rotation's answer, or null when the company weekly off applies.
+ */
+export async function resolveDay(companyId: string, employeeId: string, date: Date): Promise<DayShift<ShiftType>> {
   const dayStart = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
   const dayEnd = new Date(dayStart.getTime() + 86_399_999);
 
-  const site = await assignedSite(companyId,employeeId,dayStart);
-  if(site?.shift.companyId===companyId)return site.shift;
-  const assignment = await db.shiftAssignment.findFirst({
-    where: {
-      employeeId,
-      employee: { companyId },
-      startDate: { lte: dayEnd },
-      OR: [{ endDate: null }, { endDate: { gte: dayStart } }],
-    },
-    orderBy: { startDate: "desc" },
-    include: { shiftType: true },
-  });
-  if (assignment?.shiftType.companyId === companyId) return assignment.shiftType;
+  const site = await assignedSite(companyId, employeeId, dayStart);
+  const [assignment, cover, employee] = await Promise.all([
+    db.shiftAssignment.findFirst({
+      where: {
+        employeeId,
+        employee: { companyId },
+        startDate: { lte: dayEnd },
+        OR: [{ endDate: null }, { endDate: { gte: dayStart } }],
+      },
+      orderBy: [{ startDate: "desc" }, { createdAt: "desc" }],
+      include: { shiftType: true },
+    }),
+    db.rotationAssignment.findFirst({
+      where: { employeeId, employee: { companyId }, rotation: { companyId }, startDate: { lte: dayEnd }, OR: [{ endDate: null }, { endDate: { gte: dayStart } }] },
+      orderBy: { startDate: "desc" },
+      include: { rotation: { select: { patternJson: true } } },
+    }),
+    db.employee.findFirst({ where: { id: employeeId, companyId }, include: { defaultShift: true } }),
+  ]);
+  const rotationShiftId = cover ? rotationShiftIdOn(parsePattern(cover.rotation.patternJson), cover, dayStart) : undefined;
+  const rotationShift = rotationShiftId ? await db.shiftType.findFirst({ where: { id: rotationShiftId, companyId } }) : null;
+  const defaultShift = employee?.defaultShift?.companyId === companyId ? employee.defaultShift : null;
+  const needsFallback = !defaultShift && !(site?.shift.companyId === companyId) && !(assignment?.shiftType.companyId === companyId) && !rotationShift;
+  const fallback = needsFallback ? await db.shiftType.findFirst({ where: { companyId }, orderBy: { code: "asc" } }) : null;
 
-  const employee = await db.employee.findFirst({
-    where: { id: employeeId, companyId },
-    include: { defaultShift: true },
+  return chooseDayShift<ShiftType>({
+    site: site?.shift.companyId === companyId ? site.shift : null,
+    roster: assignment?.shiftType.companyId === companyId ? { startDate: assignment.startDate, endDate: assignment.endDate, shift: assignment.shiftType } : null,
+    rotation: cover && rotationShiftId !== undefined ? { startDate: cover.startDate, shiftTypeId: rotationShiftId, shift: rotationShift } : null,
+    defaultShift,
+    fallback,
   });
-  if (employee?.defaultShift?.companyId === companyId) return employee.defaultShift;
+}
 
-  return db.shiftType.findFirst({ where: { companyId }, orderBy: { code: "asc" } });
+/** Resolve the effective shift for an employee on a calendar date (see resolveDay). */
+export async function resolveShift(companyId: string, employeeId: string, date: Date): Promise<ShiftType | null> {
+  return (await resolveDay(companyId, employeeId, date)).shift;
+}
+
+/**
+ * Whether the date is the employee's week-off: their rotation decides while
+ * one covers the date, otherwise the company weekly off (with the shift's
+ * working days, as before). `shift` overrides the resolved shift's working days.
+ */
+export async function isWeekOffFor(companyId: string, employeeId: string, date: Date, weekOffDay: number, shift?: Pick<ShiftType, "workingDays"> | null): Promise<boolean> {
+  const day = await resolveDay(companyId, employeeId, date);
+  return dayIsWeekOff(day, date, weekOffDay, shift === undefined ? undefined : shift?.workingDays ?? 6);
 }
 
 export interface PunchComputation {
@@ -114,8 +159,8 @@ export async function computePunchPair(opts: {
   existingLateCountThisMonth: number;
 }): Promise<PunchComputation> {
   const { settings, shift } = opts;
-  const holiday = await isHoliday(opts.companyId, opts.date);
-  const weekOff = !isPayrollWorkingDay(opts.date, settings.weekOffDay, shift?.workingDays ?? 6, false);
+  const holiday = await isHoliday(opts.companyId, opts.date, opts.employeeId);
+  const weekOff = await isWeekOffFor(opts.companyId, opts.employeeId, opts.date, settings.weekOffDay, shift);
 
   const win = shift
     ? shiftWindow(shift.startTime, shift.endTime, shift.breakMinutes)

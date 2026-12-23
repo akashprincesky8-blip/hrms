@@ -1,6 +1,6 @@
 import { db } from "@/lib/db";
 import { handle } from "@/lib/api";
-import { authenticateDevice, KIOSK_ROSTER_LIMIT } from "@/lib/kiosk";
+import { authenticateKiosk, KIOSK_ROSTER_LIMIT } from "@/lib/kiosk";
 import { logInfo } from "@/lib/logger";
 
 /**
@@ -17,7 +17,7 @@ import { logInfo } from "@/lib/logger";
  * the server logs it, so a cut roster is never silent.
  */
 export const GET = handle(async (req: Request) => {
-  const device = await authenticateDevice(req);
+  const device = await authenticateKiosk(req);
   const templates = await db.faceTemplate.findMany({
     where: {
       companyId: device.companyId,
