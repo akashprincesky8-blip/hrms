@@ -238,6 +238,7 @@ model Company {
   vehiclePasses        VehiclePass[]
   contractorLicences   ContractorLicence[]
   contractorChallans   ContractorChallan[]
+  savedReports         SavedReport[]
 }
 
 // Platform identities are separate from tenant users and have no tenant access.
@@ -1892,6 +1893,9 @@ model ApprovalRequest {
   createdAt         DateTime         @default(now())
   updatedAt         DateTime         @updatedAt
   actions           ApprovalAction[]
+  /// Set when the SLA reminder / escalation for the current level was sent.
+  remindedAt        DateTime?
+  escalatedAt       DateTime?
 
   @@index([companyId, status])
   @@index([companyId, entityType, entityId])
@@ -3043,4 +3047,75 @@ model ContractorChallan {
 
   @@unique([contractorId, kind, month])
   @@index([companyId, month])
+}
+
+// ---------- Stage 5: control tower, scheduler, report builder ----------
+
+enum JobRunStatus {
+  RUNNING
+  SUCCESS
+  FAILED
+  SKIPPED
+}
+
+/// One execution of a scheduled job (per company when the job is per company).
+model ScheduledJobRun {
+  id          String       @id @default(cuid())
+  job         String
+  companyId   String?
+  status      JobRunStatus @default(RUNNING)
+  triggeredBy String       @default("CRON")
+  startedAt   DateTime     @default(now())
+  finishedAt  DateTime?
+  resultJson  Json?
+  error       String?
+
+  @@index([job, startedAt])
+  @@index([companyId, startedAt])
+}
+
+enum ReportFrequency {
+  NONE
+  DAILY
+  WEEKLY
+  MONTHLY
+}
+
+/// A saved report definition built on one dataset.
+model SavedReport {
+  id           String           @id @default(cuid())
+  companyId    String
+  company      Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name         String
+  dataset      String
+  /// { columns: [...], filters: [...], groupBy?, sort? }
+  configJson   Json
+  /// Roles that may run it besides the owner (never more than their own permissions allow).
+  sharedRoles  Role[]
+  frequency    ReportFrequency  @default(NONE)
+  /// Weekday (0-6) for WEEKLY, day of month (1-28) for MONTHLY.
+  scheduleDay  Int?
+  recipientIds String[]
+  lastRunAt    DateTime?
+  createdById  String
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
+  snapshots    ReportSnapshot[]
+
+  @@unique([companyId, name])
+}
+
+/// A scheduled report's output, kept for download for a limited time.
+model ReportSnapshot {
+  id          String      @id @default(cuid())
+  reportId    String
+  report      SavedReport @relation(fields: [reportId], references: [id], onDelete: Cascade)
+  companyId   String
+  runById     String
+  rowCount    Int
+  content     String
+  generatedAt DateTime    @default(now())
+  expiresAt   DateTime
+
+  @@index([reportId, generatedAt])
 }

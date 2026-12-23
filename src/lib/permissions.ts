@@ -172,6 +172,9 @@ const CATALOGUE = {
 
   // Reports
   "reports.view": { label: "View reports", group: "Reports", scopes: ALL, defaults: APPROVER },
+  "reports.build": { label: "Build, save and schedule reports", group: "Reports", scopes: ORG, defaults: ADMIN_HR },
+  "controltower.view": { label: "View the management control tower", group: "Reports", scopes: ORG, defaults: ADMIN_HR },
+  "scheduler.manage": { label: "View and run scheduled jobs", group: "Reports", scopes: ON_OFF, defaults: ADMIN_ONLY },
   "audit.view": { label: "View audit log", group: "Reports", scopes: ON_OFF, defaults: ADMIN_ONLY },
 
   // Administration
