@@ -9,9 +9,11 @@ const amounts={salary:'Unpaid salary (last month)',arrears:'Additional salary ar
 const COMPUTED=['salary','leave','notice','noticePay','gratuity'] as const;
 type ComputedKey=typeof COMPUTED[number];
 type Field={amount:number|null;working:string};
-type Computed={lastDay:string;wageError?:string;fields:Record<ComputedKey,Field>;inServiceEncashments:{id:string;days:number;amount:number;status:string}[];heldSalaries:{rows:{id:string;month:string;reason:string;status:string;netPay:number|null}[];total:number;working:string};advance:{amount:number;count:number;working:string};proposedNet:number};
+type Computed={lastDay:string;wageError?:string;fields:Record<ComputedKey,Field>;inServiceEncashments:{id:string;days:number;amount:number;status:string}[];heldSalaries:{rows:{id:string;month:string;reason:string;status:string;netPay:number|null}[];total:number;working:string};advance:{amount:number;count:number;working:string};assets?:Assets;proposedNet:number};
+// Unreturned assets and approved asset recoveries (deducted as assetRecovery; a different figure needs a reason).
+type Assets={unreturned:{assignmentId:string;name:string;assetTag:string|null;assignedAt:string;dueBackOn:string|null}[];recoveries:{id:string;name:string;assetTag:string|null;reason:string;amount:number;workingLines:string[]}[];pending:{id:string;name:string;assetTag:string|null;reason:string;proposedAmount:number}[];amount:number;working:string};
 type Preview={employee:{code:string;name:string};eligible:boolean;amount:number;gross:number;ceiling:number;capped:boolean;completedYears:number;basis:string;reason?:string;basicMonthly:number;computed:Computed};
-type Case={id:string;employee:{employeeCode:string;firstName:string;lastName:string};lastDay:string;status:string;preparedBy:string;net:string;paymentRef?:string;note?:string;breakdown:Record<string,string|number>&{computed?:Partial<Record<ComputedKey,number|null>>;overrideReasons?:Partial<Record<ComputedKey,string>>}};
+type Case={id:string;employee:{employeeCode:string;firstName:string;lastName:string};lastDay:string;status:string;preparedBy:string;net:string;paymentRef?:string;note?:string;breakdown:Record<string,string|number>&{computed?:Partial<Record<ComputedKey,number|null>>;overrideReasons?:Partial<Record<ComputedKey|'assetRecovery',string>>}};
 export default function Settlements(){
  const {data,feedback,busy,save}=useRegister<{admin:boolean;sub:string;rows:Case[]}>('/api/settlements');
  const [preview,setPreview]=useState<Preview|null>(null);
@@ -22,17 +24,19 @@ export default function Settlements(){
  <div className="my-3"><SeparationPrefill/></div>
  <div className="mb-3"><FnfPreview onResult={setPreview}/></div>
  <Entry key={preview?.employee.code??'blank'} label="Submit for independent approval" submit={v=>{
-  const reasons=Object.fromEntries(COMPUTED.filter(k=>k!=='gratuity'&&v[`reason_${k}`]?.trim()).map(k=>[k,v[`reason_${k}`].trim()]));
-  const rest=Object.fromEntries(Object.entries(v).filter(([k])=>!k.startsWith('reason_')));
-  return save({...rest,action:'prepare',...Object.fromEntries(Object.keys(amounts).map(k=>[k,Number(v[k])])),...(Object.keys(reasons).length?{reasons}:{})});
+  const reasons=Object.fromEntries([...COMPUTED.filter(k=>k!=='gratuity'),'assetRecovery'].filter(k=>v[`reason_${k}`]?.trim()).map(k=>[k,v[`reason_${k}`].trim()]));
+  const rest=Object.fromEntries(Object.entries(v).filter(([k])=>!k.startsWith('reason_')&&k!=='assetRecovery'));
+  return save({...rest,action:'prepare',...Object.fromEntries(Object.keys(amounts).map(k=>[k,Number(v[k])])),...(v.assetRecovery!==undefined&&v.assetRecovery!==''?{assetRecovery:Number(v.assetRecovery)}:{}),...(Object.keys(reasons).length?{reasons}:{})});
  }}>
  <Input label="Exited employee code" name="code" initial={preview?.employee.code}/><Input label="Receiving employee code" name="receiver"/><Input label="Pending work and tasks" name="pendingWork"/><Input label="Assets, ID and document return" name="assets"/><Input label="Access revoked / transferred (no passwords)" name="access"/><Input label="Department and HR clearance references" name="clearance"/>
  {Object.entries(amounts).map(([k,v])=>{
   const f=c?.fields[k as ComputedKey];
   return <div key={k}><Input type="number" initial={f?.amount!=null?String(f.amount):'0'} name={k} label={`${v} (₹)`}/>{f&&<p className="mt-1 text-[11px] text-slate-500">{f.amount!=null?<>Computed <b>{fmtMoney(f.amount)}</b>: </>:null}{f.working}</p>}</div>;
  })}
+ {c?.assets&&(c.assets.amount>0||c.assets.recoveries.length>0)&&<div><Input type="number" initial={String(c.assets.amount)} name="assetRecovery" label="Approved asset recovery (₹)"/><p className="mt-1 text-[11px] text-slate-500">Approved <b>{fmtMoney(c.assets.amount)}</b>: {c.assets.working}. Never more than approved.</p></div>}
  <Input name="gratuityBasis" label="Eligibility and verified calculation reference (also the reason if gratuity differs)"/>
  {c&&COMPUTED.filter(k=>k!=='gratuity'&&c.fields[k].amount!=null).map(k=><Input key={`reason_${k}`} name={`reason_${k}`} optional label={`Reason if ${amounts[k].toLowerCase()} differs from computed`}/>)}
+ {c?.assets&&(c.assets.amount>0||c.assets.recoveries.length>0)&&<Input name="reason_assetRecovery" optional label="Reason if the asset recovery differs from approved"/>}
  </Entry></details></Card>
  {!data.rows.length&&<EmptyState title="No settlements"/>}
  {data.rows.map(r=><Card key={r.id} title={`${r.employee.employeeCode} · ${r.employee.firstName} ${r.employee.lastName} · ${Number(r.net)<0?`Recoverable from employee ${fmtMoney(-Number(r.net))}`:fmtMoney(r.net)}`} subtitle={`Last day ${fmtDate(r.lastDay)} · Advance recovery ${fmtMoney(r.breakdown.advance)}`} action={<Badge>{r.status}</Badge>}>
@@ -106,6 +110,7 @@ function FnfPreview({onResult}:{onResult:(p:Preview|null)=>void}){
    <ul className="space-y-1 text-xs text-slate-600">{COMPUTED.map(k=><li key={k}><b>{amounts[k]}</b>: {c.fields[k].amount!=null?fmtMoney(c.fields[k].amount!):'not computed'} · {c.fields[k].working}</li>)}
     <li><b>Advance recovery</b>: {fmtMoney(c.advance.amount)} · {c.advance.working}</li>
     <li><b>Held salary</b>: {c.heldSalaries.working}{c.heldSalaries.rows.map(h=><span key={h.id} className="block pl-3">{h.month} · {h.status.toLowerCase().replace('_',' ')}{h.netPay!=null&&<> · {fmtMoney(h.netPay)}</>} · {h.reason}</span>)}</li>
+    {c.assets&&<AssetItems a={c.assets}/>}
     {c.inServiceEncashments.length>0&&<li className="text-amber-700"><b>In-service encashment</b>: {c.inServiceEncashments.length} request(s) still pending or unpaid ({c.inServiceEncashments.reduce((s,e)=>s+e.days,0)} day(s)); they are not part of this settlement.</li>}
    </ul>
   </div>}
@@ -118,6 +123,16 @@ function CaseFigures({b}:{b:Case['breakdown']}){
  if(!computed)return null;
  return <div className="mb-3 overflow-x-auto"><table className="w-full text-xs"><thead><tr className="text-left text-slate-500"><th className="py-1 pr-3">Figure</th><th className="pr-3">Settled</th><th className="pr-3">Computed</th><th>Reason for change</th></tr></thead>
   <tbody>{COMPUTED.map(k=><tr key={k} className="border-t border-slate-100"><td className="py-1 pr-3">{amounts[k]}</td><td className="pr-3">{fmtMoney(Number(b[k]??0))}</td><td className="pr-3">{computed[k]!=null?fmtMoney(computed[k]!):'not computed'}</td><td>{b.overrideReasons?.[k]??(k==='gratuity'&&computed.gratuity!=null&&Number(b.gratuity??0)!==computed.gratuity?String(b.gratuityBasis??''):'')}</td></tr>)}</tbody></table>
+  {b.assetRecovery!=null&&<p className="mt-1">Asset recovery {fmtMoney(Number(b.assetRecovery))} (approved {fmtMoney(Number(b.assetRecoveryApproved??0))}){b.overrideReasons?.assetRecovery&&<> · {b.overrideReasons.assetRecovery}</>}{b.assetRecoveryItems&&<span className="block text-slate-500">{String(b.assetRecoveryItems)}</span>}</p>}
   {b.heldSalaryToRelease!=null&&<p className="mt-1 text-amber-700">Held salary {fmtMoney(b.heldSalaryToRelease)} ({String(b.heldSalaryMonths??'')}) to be released via approval; not part of this settlement.</p>}
  </div>
+}
+
+/** Assets in the computed F&F: unreturned issues block clearance; approved recoveries are deducted; pending ones must be decided first. */
+function AssetItems({a}:{a:Assets}){
+ return <li><b>Asset recovery</b>: {fmtMoney(a.amount)} · {a.working}
+  {a.recoveries.map(r=><span key={r.id} className="block pl-3">{r.assetTag??r.name} · {r.reason} · {fmtMoney(r.amount)}{r.workingLines.length>0&&<span className="block pl-3 text-slate-500">{r.workingLines.join(' · ')}</span>}</span>)}
+  {a.pending.map(r=><span key={r.id} className="block pl-3 text-amber-700">{r.assetTag??r.name} · {r.reason} · {fmtMoney(r.proposedAmount)} awaiting approval</span>)}
+  {a.unreturned.map(u=><span key={u.assignmentId} className="block pl-3 text-red-700">Not returned: {u.assetTag??u.name} (issued {fmtDate(u.assignedAt)}{u.dueBackOn&&<>, due {fmtDate(u.dueBackOn)}</>}); return it or mark it lost on the Assets page</span>)}
+ </li>
 }

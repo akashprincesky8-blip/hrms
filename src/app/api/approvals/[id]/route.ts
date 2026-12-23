@@ -12,6 +12,14 @@ import "@/lib/handlers/increment";
 import "@/lib/handlers/salary-hold";
 import "@/lib/handlers/form16";
 import "@/lib/handlers/leave-encashment";
+import "@/lib/handlers/appraisal";
+import "@/lib/handlers/asset-recovery";
+import "@/lib/handlers/disciplinary";
+import "@/lib/handlers/visitor-pass";
+import "@/lib/handlers/vehicle-pass";
+import "@/lib/handlers/training-nomination";
+import "@/lib/handlers/requisition";
+import "@/lib/handlers/offer";
 import {
   APPROVER_TYPE_LABELS, approvalModuleLabel, approvalPeople, approverCapacity, cancelApproval, companyToday, decideApproval, readSteps,
 } from "@/lib/approvals";

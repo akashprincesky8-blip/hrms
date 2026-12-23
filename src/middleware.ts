@@ -19,6 +19,9 @@ const PAGE_ROLES: [prefix: string, roles: string[]][] = [
   ["/payroll", ["ADMIN", "HR", "MANAGER", "EMPLOYEE"]],
   ["/tax/register", ["ADMIN", "HR"]],
   ["/contractors", ["ADMIN", "HR"]],
+  ["/recruitment", ["ADMIN", "HR", "MANAGER"]],
+  ["/alerts", ["ADMIN", "HR"]],
+  ["/performance/cycles", ["ADMIN", "HR"]],
   ["/employees", ["ADMIN", "HR", "MANAGER"]],
   ["/reports", ["ADMIN", "HR", "MANAGER"]],
   ["/invoices", ["ADMIN", "HR", "MANAGER"]],
@@ -27,6 +30,7 @@ const PAGE_ROLES: [prefix: string, roles: string[]][] = [
   ["/settings/permissions", ["ADMIN"]],
   ["/settings/approvals", ["ADMIN"]],
   ["/settings/plants", ["ADMIN", "HR"]],
+  ["/settings/letters", ["ADMIN", "HR"]],
   ["/settings", ["ADMIN", "HR", "MANAGER"]],
 ];
 
@@ -86,7 +90,7 @@ export async function middleware(req: NextRequest) {
   // A labour-provider login (`CONTRACTOR`) has one destination: its own portal.
   // Everything else is off-limits at the edge; the APIs refuse it as well.
   if (claims.role === "CONTRACTOR") {
-    if (pathname === "/supplier" || pathname === "/change-password") return NextResponse.next();
+    if (pathname === "/supplier" || pathname.startsWith("/supplier/") || pathname === "/change-password") return NextResponse.next();
     return NextResponse.redirect(new URL("/supplier", req.url));
   }
   if (pathname === "/supplier" || pathname.startsWith("/supplier/")) {

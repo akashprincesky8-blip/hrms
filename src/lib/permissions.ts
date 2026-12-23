@@ -132,6 +132,7 @@ const CATALOGUE = {
   "recruitment.manage": { label: "Manage openings and candidates", group: "Recruitment", scopes: ORG, defaults: ADMIN_HR },
   "recruitment.interview": { label: "Record interview feedback", group: "Recruitment", scopes: ALL, defaults: APPROVER },
   "recruitment.offer.approve": { label: "Approve offers", group: "Recruitment", scopes: ORG, defaults: ADMIN_ONLY },
+  "recruitment.requisition.raise": { label: "Raise manpower requisitions", group: "Recruitment", scopes: ALL, defaults: APPROVER },
 
   // Performance
   "performance.goals.manage": { label: "Set goals", group: "Performance", scopes: ALL, defaults: VIEW_ALL_TEAM_OWN },
@@ -141,6 +142,7 @@ const CATALOGUE = {
   // Training
   "training.view": { label: "View training", group: "Training", scopes: ALL, defaults: VIEW_ALL_TEAM_OWN },
   "training.manage": { label: "Manage programmes and assignments", group: "Training", scopes: ORG, defaults: ADMIN_HR },
+  "training.nominate": { label: "Nominate employees for training", group: "Training", scopes: ALL, defaults: APPROVER },
 
   // Assets
   "assets.view": { label: "View assets", group: "Assets", scopes: ALL, defaults: VIEW_ALL_TEAM_OWN },
@@ -150,11 +152,13 @@ const CATALOGUE = {
   "disciplinary.view": { label: "View disciplinary cases", group: "Disciplinary", scopes: ALL, defaults: ADMIN_HR },
   "disciplinary.raise": { label: "Raise a disciplinary case", group: "Disciplinary", scopes: ALL, defaults: APPROVER },
   "disciplinary.decide": { label: "Decide disciplinary action", group: "Disciplinary", scopes: ORG, defaults: ADMIN_HR },
+  "letters.manage": { label: "Manage letter templates and issue letters", group: "Disciplinary", scopes: ON_OFF, defaults: ADMIN_HR },
 
   // Gate
   "gate.passes.request": { label: "Request gate passes", group: "Gate", scopes: SELF, defaults: SELF_SERVICE },
   "gate.passes.approve": { label: "Approve gate passes", group: "Gate", scopes: ALL, defaults: APPROVER },
   "gate.security": { label: "Security desk (check visitors and passes)", group: "Gate", scopes: ORG, defaults: ADMIN_HR },
+  "gate.visitors.invite": { label: "Invite visitors and request vehicle passes", group: "Gate", scopes: ALL, defaults: g("COMPANY", "COMPANY", "OWN", "OWN") },
 
   // Canteen
   "canteen.view": { label: "View canteen usage", group: "Canteen", scopes: ALL, defaults: g("COMPANY", "COMPANY", "OWN", "OWN") },
@@ -162,6 +166,8 @@ const CATALOGUE = {
 
   // Contractors
   "contractors.manage": { label: "Manage labour providers and workers", group: "Contractors", scopes: ORG, defaults: ADMIN_HR },
+  "contractors.compliance": { label: "Verify contractor licences and PF/ESI challans", group: "Contractors", scopes: ORG, defaults: ADMIN_HR },
+  "alerts.view": { label: "View expiry and compliance alerts", group: "Reports", scopes: ORG, defaults: ADMIN_HR },
   "contractors.portal": { label: "Labour provider portal (own workers and invoices)", group: "Contractors", scopes: SELF, defaults: g("NONE", "NONE", "NONE", "NONE", "OWN") },
 
   // Reports

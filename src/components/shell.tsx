@@ -6,6 +6,7 @@ import { usePathname, useRouter } from "next/navigation";
 import {
   MapPin, Wallet, Files, MessagesSquare, ListChecks, Scale, Lock, Network, DoorOpen, PencilLine, Fingerprint,
   Layers, TrendingUp, PauseCircle, Coins, HeartPulse, UtensilsCrossed, Calculator, FileSpreadsheet, FileText, FileUp,
+  UserPlus, Target, GraduationCap, Package, Gavel, ShieldCheck, BellRing, ClipboardCheck,
   LayoutDashboard,
   Users,
   Clock,
@@ -56,6 +57,7 @@ const NAV = [
   { group: "Workday", href: "/overtime", label: "Overtime", icon: Timer, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   { group: "Workday", href: "/shifts", label: "Shifts", icon: CalendarRange, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   { group: "Workday", href: "/field", label: "Sites & gate passes", icon: MapPin, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { group: "Workday", href: "/gate", label: "Visitors & vehicles", icon: ShieldCheck, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   { group: "Pay", href: "/payroll", label: "Payroll", icon: Banknote, roles: ["ADMIN", "HR"] },
   { group: "Pay", href: "/payroll", label: "My payslips", icon: Banknote, roles: ["MANAGER", "EMPLOYEE"] },
   { group: "Pay", href: "/finance", label: "Expenses & advances", icon: Wallet, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
@@ -75,15 +77,24 @@ const NAV = [
   { group: "People", href: "/org", label: "Org chart", icon: Network, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   { group: "People", href: "/separations", label: "Resignation & exit", icon: DoorOpen, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   { group: "People", href: "/settlements", label: "Full & final", icon: Files, roles: ["ADMIN", "HR"] },
+  { group: "People", href: "/recruitment", label: "Recruitment", icon: UserPlus, roles: ["ADMIN", "HR", "MANAGER"] },
+  { group: "People", href: "/performance", label: "Performance", icon: Target, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { group: "People", href: "/training", label: "Training & skills", icon: GraduationCap, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { group: "People", href: "/assets", label: "Assets", icon: Package, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { group: "People", href: "/disciplinary", label: "Disciplinary", icon: Gavel, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { group: "People", href: "/letters", label: "Letters", icon: FileText, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   // Only shown when the platform administrator enabled the labour module for
   // this organization; organizations without labour providers never see it.
   { group: "People", href: "/contractors", label: "Contractors", icon: Users, roles: ["ADMIN", "HR"], module: "contractors" as const },
   // Labour-provider portal: its own, single entry.
   { group: "People", href: "/supplier", label: "My workers", icon: Users, roles: ["CONTRACTOR"], providerHome: true },
+  { group: "People", href: "/supplier/compliance", label: "Compliance", icon: ClipboardCheck, roles: ["CONTRACTOR"] },
   { group: "People", href: "/tasks", label: "HR & Admin tasks", icon: MessagesSquare, roles: ["ADMIN", "HR"] },
   { group: "Control", href: "/reports", label: "Reports", icon: FileBarChart, roles: ["ADMIN", "HR", "MANAGER"] },
   { group: "Control", href: "/compliance", label: "Statutory rules", icon: Scale, roles: ["ADMIN", "HR"] },
   { group: "Control", href: "/compliance/filings", label: "PF, ESI & PT returns", icon: FileUp, roles: ["ADMIN", "HR"] },
+  { group: "Control", href: "/alerts", label: "Expiry alerts", icon: BellRing, roles: ["ADMIN", "HR"] },
+  { group: "Control", href: "/contractors/compliance", label: "Contractor compliance", icon: ClipboardCheck, roles: ["ADMIN", "HR"], module: "contractors" as const },
   { group: "Control", href: "/settings", label: "Settings", icon: Settings, roles: ["ADMIN", "HR"] },
 ];
 
