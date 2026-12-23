@@ -70,6 +70,8 @@ export default function PlatformConsole({ admin }: { admin: { name: string; emai
   // just bounce back to this console.
   try { await post('/api/platform/logout', {}); }
   catch { toast.error("Sign-out failed. Check your connection and try again."); return; }
+  // A full page load drops every piece of in-memory console state.
+  // eslint-disable-next-line @next/next/no-location-assign-relative-destination
   window.location.assign('/platform/login');
 }}>Sign out</button></nav>
     </div></header>
