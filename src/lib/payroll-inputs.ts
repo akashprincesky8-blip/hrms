@@ -12,6 +12,9 @@ const components = z.array(
   }),
 );
 
+/** Line codes payroll writes itself (benefit lines use "BEN_<plan>"). */
+export const RESERVED_CODES = ["GATE", "ADVANCE", "LWF", "OT_PAY", "LOP", "LATE", "PF", "ESI", "PT", "TDS", "CANTEEN", "LEAVE_ENC"];
+
 export function compensation(basic: number, structure: unknown) {
   const parsed = components.safeParse(structure);
   if (!(basic > 0) || !parsed.success)
@@ -19,7 +22,7 @@ export function compensation(basic: number, structure: unknown) {
   const codes = new Set<string>();
   let gross = 0;
   for (const item of parsed.data) {
-    if (["GATE", "ADVANCE", "LWF", "OT_PAY", "LOP", "LATE", "PF", "ESI", "PT", "TDS"].includes(item.code.toUpperCase()))
+    if (RESERVED_CODES.includes(item.code.toUpperCase()) || item.code.toUpperCase().startsWith("BEN_"))
       throw new ApiError(409, `Salary structure uses reserved payroll code ${item.code}`);
     if (codes.has(item.code)) throw new ApiError(409, "Duplicate salary component");
     codes.add(item.code);

@@ -46,7 +46,10 @@ export const GET = handle(async (req) => {
   let payment;
   if(type==='payments'){
     if(!run.paidAt||!run.bankLedger||!run.paymentDate||!run.paymentReference)return jsonError('Record completed payment with bank ledger and payment date first',409);
-    payment=payrollPayments({...input,bank:run.bankLedger,date:run.paymentDate,reference:run.paymentReference});
+    // Salaries on hold when the payment was recorded were not in the bank batch;
+    // they are paid separately when the hold is released.
+    const held=new Set(((run.totalsJson as {heldPayslipIds?:unknown}|null)?.heldPayslipIds as string[]|undefined)??[]);
+    payment=payrollPayments({...input,slips:input.slips.filter((slip)=>!held.has(slip.id)),bank:run.bankLedger,date:run.paymentDate,reference:run.paymentReference});
   }
   const {count,total}=payment??result;
   const {ledgers}=result;

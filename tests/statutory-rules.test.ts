@@ -15,7 +15,8 @@ const minWage = { rates: [{ industry: "Engineering", zone: "Zone A", skillCatego
 const bonus = { minPercent: 1, maxPercent: 2, eligibilityWageCeiling: 100, calculationCeiling: 50, useMinimumWageIfHigher: true };
 const gratuity = { ceilingAmount: 1000, daysPerYear: 10, divisor: 20, minimumServiceYears: 3 };
 const ot = { rateMultiplier: 1.5, maxHoursPerDay: null, maxHoursPerWeek: 10, maxHoursPerQuarter: null };
-const valid = { PF: pf, ESI: esi, PT: pt, LWF: lwf, MIN_WAGE: minWage, BONUS: bonus, GRATUITY: gratuity, OT: ot } as const;
+const tds = { regime: "NEW", slabs: [{ upto: 100, rate: 0 }, { upto: null, rate: 10 }], standardDeduction: 10, rebateLimit: 0, rebateMarginalRelief: false, cessRate: 1 };
+const valid = { PF: pf, ESI: esi, PT: pt, LWF: lwf, MIN_WAGE: minWage, BONUS: bonus, GRATUITY: gratuity, OT: ot, TDS: tds } as const;
 
 const fail = (kind: keyof typeof valid, payload: unknown) => {
   const r = parsePayload(kind, payload);

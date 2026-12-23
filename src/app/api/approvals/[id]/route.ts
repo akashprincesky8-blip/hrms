@@ -6,6 +6,12 @@ import { getApprovalHandler } from "@/lib/approval-handlers";
 import "@/lib/handlers/attendance-lock";
 import "@/lib/handlers/separation";
 import "@/lib/handlers/shift-swap";
+import "@/lib/handlers/benefit-enrolment";
+import "@/lib/handlers/canteen-policy";
+import "@/lib/handlers/increment";
+import "@/lib/handlers/salary-hold";
+import "@/lib/handlers/form16";
+import "@/lib/handlers/leave-encashment";
 import {
   APPROVER_TYPE_LABELS, approvalModuleLabel, approvalPeople, approverCapacity, cancelApproval, companyToday, decideApproval, readSteps,
 } from "@/lib/approvals";

@@ -8,6 +8,7 @@ import { handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { dateOnlySchema, parsePagination, paginationMeta } from "@/lib/validation";
 import { parseDateOnly } from "@/lib/utils";
 import { writeAudit } from "@/lib/audit";
+import { assignStructureOnHire } from "@/lib/salary";
 import type { Prisma } from "@prisma/client";
 import { LIFECYCLES, isLifecycle, lifecycleMap, lifecycleWhere, recordStatusChange } from "@/lib/lifecycle";
 import { assertUniqueIdentity, assertValidManager, bankAccountSchema, ifscSchema, panSchema, sensitiveFieldsSet, uanSchema } from "./_lib";
@@ -97,6 +98,7 @@ const createSchema = z.object({
   bankAccount: bankAccountSchema.optional(), bankIfsc: ifscSchema.optional(), panNumber: panSchema.optional(),
   uanNumber: uanSchema.optional(), pfNumber: z.string().max(30).optional(), esiNumber: z.string().max(30).optional(),
   noticePeriodDays: z.number().int().min(0).max(365).optional(),
+  salaryStructureId: z.string().min(1).optional(),
   probationEndsOn: dateOnlySchema.optional(), confirmedOn: dateOnlySchema.optional(),
   createLogin: z.boolean().default(true),
 });
@@ -149,6 +151,9 @@ export const POST = handle(async (req: Request) => {
     });
     await recordStatusChange(tx, { companyId: session.companyId, employeeId: employee.id, fromStatus: null, toStatus: employee.status,
       effectiveOn: employee.dateOfJoining, reason: "Joined", changedById: session.sub, lifecycle: "Live" });
+    // Chosen structure, else the company default; none = payroll keeps using baseSalary.
+    await assignStructureOnHire(tx, { companyId: session.companyId, employeeId: employee.id, structureId: input.salaryStructureId ?? null,
+      basic: input.baseSalary, effectiveFrom: employee.dateOfJoining, actorUserId: session.sub });
     // Identity and org placement only; pay and statutory numbers are named, never stored.
     await writeAudit({ companyId: session.companyId, userId: session.sub, action: "EMPLOYEE_CREATED", entity: "Employee", entityId: employee.id, meta: {
       employeeCode: employee.employeeCode, name: `${employee.firstName} ${employee.lastName}`, email,

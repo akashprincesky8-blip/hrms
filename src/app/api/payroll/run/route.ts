@@ -5,7 +5,14 @@ import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
 import { getCompanySettings } from "@/lib/attendance";
 import { payrollLockBlock } from "@/lib/attendance-lock";
-import { aggregateLateMonth, computePayroll, paidHalfDayFraction, isPayrollWorkingDay, pfWages, shiftWindow } from "@/lib/rules";
+import { aggregateLateMonth, computePayroll, paidHalfDayFraction, pfWages, shiftWindow } from "@/lib/rules";
+import { benefitDeductions } from "@/lib/benefits";
+import { canteenDeductions } from "@/lib/canteen";
+import { attachHoldsToRun, heldPayslipIds } from "@/lib/salary-hold";
+import { applyDueIncrements } from "@/lib/handlers/increment";
+import { loadPayrollCalendar, payrollDay } from "@/lib/payroll/calendar";
+import { earlierPeriodMonths, employeeStatutory, esiCoveredEarlier, loadStatutoryBook } from "@/lib/payroll/statutory";
+import { loadRunTax, tdsHook, type EmployeeTax } from "@/lib/payroll/tax";
 import { todayISO, addCalendarDays, currentMonth, monthEnd, monthStart, weekStart } from "@/lib/utils";
 import { dateOnlySchema, monthSchema } from "@/lib/validation";
 import { logError } from "@/lib/logger";
@@ -24,8 +31,10 @@ const MATERIALISED_STATUSES = ["ABSENT", "ON_LEAVE", "HALF_DAY"] as const;
  * wrong calculation can be corrected and recalculated. It reverses exactly what
  * the calculation's final transaction wrote: payslips, overtime allocation
  * (payroll is the only writer of OvertimeLog.payableMinutes), advance-due
- * allocations and the attendance rows it materialised. Approved (LOCKED) or
- * paid runs stay immutable.
+ * allocations, the attendance rows it materialised, billed canteen entries,
+ * applied leave encashments (back to APPROVED) and salary holds it linked.
+ * A run with a statutory filing that is not SUPERSEDED cannot be discarded.
+ * Approved (LOCKED) or paid runs stay immutable.
  */
 async function discardCompleted(session: { companyId: string; sub: string }, run: { id: string; month: string; createdAt: Date; totalsJson: Prisma.JsonValue }, reason: string) {
   const { companyId } = session;
@@ -41,6 +50,17 @@ async function discardCompleted(session: { companyId: string; sub: string }, run
       throw new ApiError(409, "Payslips in this run are reconciled to supplier invoices; reverse those reconciliations first");
     if (slipIds.length && await tx.overtimeLog.count({ where: { companyId, payslipId: { in: slipIds }, status: "PAID" } }))
       throw new ApiError(409, "Overtime in this run is already marked paid");
+    if (await tx.statutoryFiling.count({ where: { companyId, payrollRunId: run.id, status: { not: "SUPERSEDED" } } }))
+      throw new ApiError(409, "Statutory filings were generated from this run; supersede them before discarding it");
+    const canteen = slipIds.length
+      ? await tx.canteenConsumption.updateMany({ where: { companyId, payslipId: { in: slipIds } }, data: { payslipId: null } })
+      : { count: 0 };
+    const encashments = slipIds.length
+      ? await tx.leaveEncashment.updateMany({ where: { companyId, payslipId: { in: slipIds }, status: "APPLIED" }, data: { payslipId: null, status: "APPROVED" } })
+      : { count: 0 };
+    const holds = slipIds.length
+      ? await tx.salaryHold.updateMany({ where: { companyId, payslipId: { in: slipIds } }, data: { payslipId: null } })
+      : { count: 0 };
     const overtime = slipIds.length
       ? await tx.overtimeLog.updateMany({ where: { companyId, payslipId: { in: slipIds } }, data: { payslipId: null, payableMinutes: null } })
       : { count: 0 };
@@ -58,8 +78,10 @@ async function discardCompleted(session: { companyId: string; sub: string }, run
     const attendance = await tx.attendanceRecord.deleteMany({ where: materialised });
     await tx.payrollRun.delete({ where: { id: run.id } }); // payslips cascade
     await tx.auditLog.create({ data: { companyId, userId: session.sub, action: "PAYROLL_RUN_DISCARDED", entity: "PayrollRun", entityId: run.id,
-      metaJson: { month: run.month, reason, payslips: slipIds.length, overtimeReleased: overtime.count, advanceDuesReleased: dues.count, attendanceRemoved: attendance.count, totals: run.totalsJson ?? null } as Prisma.InputJsonObject } });
-    return { payslips: slipIds.length, attendanceRemoved: attendance.count, advanceDuesReleased: dues.count, overtimeReleased: overtime.count };
+      metaJson: { month: run.month, reason, payslips: slipIds.length, overtimeReleased: overtime.count, advanceDuesReleased: dues.count, attendanceRemoved: attendance.count,
+        canteenReleased: canteen.count, encashmentsReleased: encashments.count, holdsReleased: holds.count, totals: run.totalsJson ?? null } as Prisma.InputJsonObject } });
+    return { payslips: slipIds.length, attendanceRemoved: attendance.count, advanceDuesReleased: dues.count, overtimeReleased: overtime.count,
+      canteenReleased: canteen.count, encashmentsReleased: encashments.count, holdsReleased: holds.count };
   }, { timeout: 30_000 });
 }
 
@@ -119,6 +141,10 @@ export const POST = handle(async (req: Request) => {
     if (deleted.count !== 1) return jsonError("Payroll run changed; reload and try again", 409);
   }
 
+  // Finish approved increments effective on or before the 1st of the month
+  // (structure/designation onto EmployeeSalary) so the snapshot reads them.
+  // Later-dated ones stay pending and cannot change this month's salary.
+  await db.$transaction((tx) => applyDueIncrements(tx, session.companyId, monthStart(month), { force: true }), { timeout: 30_000 });
   const run = await db.payrollRun.create({ data: { companyId: session.companyId, month, status: "PROCESSING" } });
   const start = monthStart(month);
   const end = monthEnd(month);
@@ -127,7 +153,7 @@ export const POST = handle(async (req: Request) => {
   try {
     // Read settings and every input from one PostgreSQL snapshot. Period
     // guards prevent edits to attendance/leave/OT once PROCESSING is claimed.
-    const { settings, employees, existingAttendance, overtime, leaves, holidays, dues, gatePasses } = await db.$transaction(async (tx) => {
+    const { settings, employees, existingAttendance, overtime, leaves, dues, gatePasses, calendarData, book, esiContinuing, benefits, canteen, encashments, tax } = await db.$transaction(async (tx) => {
       const settings = await getCompanySettings(session.companyId, tx);
       const company = await tx.company.findUniqueOrThrow({ where: { id: session.companyId }, select: { country: true } });
       if (company.country === "IN") {
@@ -148,14 +174,14 @@ export const POST = handle(async (req: Request) => {
       const gatePasses = await tx.gatePass.findMany({where:{attendance:{companyId:session.companyId},date:pending.date,status:{in:["PENDING","APPROVED"]}}});
       if(gatePasses.some(p=>!p.returnAt))throw new ApiError(409,"Resolve outstanding gate passes first");
       const payableStatuses: OvertimeStatus[] = settings.otRules.requirePreApproval ? ["APPROVED"] : ["AUTO_DRAFT", "APPROVED"];
-      const [employees, existingAttendance, overtime, leaves, holidays] = await Promise.all([
+      const [employees, existingAttendance, overtime, leaves] = await Promise.all([
       tx.employee.findMany({
         where: {
           companyId: session.companyId,
           dateOfJoining: { lte: end },
           OR: [{ dateOfLeaving: null }, { dateOfLeaving: { gte: start } }],
         },
-        include: { salary: { include: { structure: true } }, defaultShift: true,
+        include: { salary: { include: { structure: true } }, defaultShift: true, location: { select: { state: true } },
           policies:{where:{status:"APPROVED",date:{lte:start}},orderBy:{date:"desc"},take:1},
           siteAssignments:{where:{date:{gte:start,lte:end}},include:{shift:true}},
           contractorMonths: { where: { date:start, isActive:true }, select: {contractorId:true} },
@@ -183,9 +209,26 @@ export const POST = handle(async (req: Request) => {
         },
         include: { leaveType: { select: { name: true, isPaid: true } } },
       }),
-      tx.holiday.findMany({ where: { companyId: session.companyId, date: { gte: start, lte: end } }, select: { date: true, isPaid: true } }),
       ]);
-      return { settings, employees, existingAttendance, overtime, leaves, holidays, dues, gatePasses };
+      const employeeIds = employees.map((employee) => employee.id);
+      const india = settings.payrollRules.countryPreset === "IN";
+      // Stage 3 inputs from the same snapshot: rotation/plant calendar,
+      // published statutory rules (in force on the month's last day), benefit
+      // premiums, canteen, approved in-service leave encashments and TDS.
+      const [calendarData, book, benefits, canteen, encashments, tax] = await Promise.all([
+        loadPayrollCalendar(tx, session.companyId, employeeIds, start, lastDay),
+        india ? loadStatutoryBook(tx, session.companyId, lastDay) : Promise.resolve(null),
+        benefitDeductions(tx, session.companyId, start, lastDay),
+        canteenDeductions(tx, session.companyId, start, lastDay),
+        tx.leaveEncashment.findMany({
+          where: { companyId: session.companyId, context: "IN_SERVICE", status: "APPROVED", payslipId: null },
+          select: { id: true, employeeId: true, amount: true, basisJson: true, updatedAt: true }, orderBy: { createdAt: "asc" },
+        }),
+        india && employeeIds.length ? loadRunTax(tx, session.companyId, month, employeeIds) : Promise.resolve(new Map<string, EmployeeTax>()),
+      ]);
+      const esiRule = book?.rule("ESI", null);
+      const esiContinuing = esiRule ? await esiCoveredEarlier(tx, session.companyId, earlierPeriodMonths(esiRule.payload.contributionPeriods, month)) : new Set<string>();
+      return { settings, employees, existingAttendance, overtime, leaves, dues, gatePasses, calendarData, book, esiContinuing, benefits, canteen, encashments, tax };
     }, { isolationLevel: "RepeatableRead", timeout: 30_000 });
 
     // Never apply a salary to dates before its declared effective date. The
@@ -223,8 +266,8 @@ export const POST = handle(async (req: Request) => {
       const list = otByEmployee.get(log.employeeId) ?? [];
       list.push(log); otByEmployee.set(log.employeeId, list);
     }
-    const allHolidaySet = new Set(holidays.map((holiday) => holiday.date.toISOString().slice(0, 10)));
-    const holidaysSet = new Set(holidays.filter((holiday) => holiday.isPaid).map((holiday) => holiday.date.toISOString().slice(0, 10)));
+    // Holidays per employee: company holidays plus their own plant's (paid or not).
+    const holidaysOf = new Map<string, Set<string>>();
     const generatedAttendance: { companyId: string; employeeId: string; date: Date; status: "ABSENT" | "ON_LEAVE" | "HALF_DAY"; notes?: string }[] = [];
     const calendar = new Map<string, Set<string>>();
     const fullMonthWorkingDays = new Map<string, number>();
@@ -238,12 +281,18 @@ export const POST = handle(async (req: Request) => {
       const workDates = new Set<string>();
       calendar.set(employee.id, workDates);
       const recordedShift = new Map(rows.map(row => [row.date.getTime(), row.shiftType]));
+      const holidayDates = new Set<string>();
+      holidaysOf.set(employee.id, holidayDates);
       let fullMonthExpected = 0;
       const joined = new Date(Date.UTC(employee.dateOfJoining.getUTCFullYear(), employee.dateOfJoining.getUTCMonth(), employee.dateOfJoining.getUTCDate()));
       for (let day = start; day <= lastDay; day = addCalendarDays(day, 1)) {
         const key = day.toISOString().slice(0, 10);
-        const shift = recordedShift.get(day.getTime()) ?? employee.siteAssignments.find(a=>a.date.getTime()===day.getTime())?.shift ?? employee.shiftAssignments.find(a => a.startDate <= day && (!a.endDate || a.endDate >= day))?.shiftType ?? employee.defaultShift;
-        if (!isPayrollWorkingDay(day, settings.weekOffDay, shift?.workingDays ?? 6, holidaysSet.has(key))) continue;
+        // Rotation week-offs and plant holidays come from the same day
+        // resolution as attendance; without them this is the company weekly
+        // off and paid company holidays, as before.
+        const plan = payrollDay(calendarData, employee, day, settings.weekOffDay, recordedShift.get(day.getTime()));
+        if (plan.holiday) holidayDates.add(key);
+        if (!plan.working) continue;
         fullMonthExpected++;
         if (day < joined || (employee.dateOfLeaving && day > employee.dateOfLeaving)) continue;
         workDates.add(key);
@@ -267,6 +316,27 @@ export const POST = handle(async (req: Request) => {
     let totalOt = 0;
     const paidOtByEmployee = new Map<string, { id: string; minutes: number }[]>();
     const payslipData: Prisma.PayslipCreateManyInput[] = [];
+    // Rows the final transaction links to their payslips (employeeId → ids).
+    const canteenLinks = new Map<string, string[]>();
+    const encashmentLinks = new Map<string, string[]>();
+    const warnings: string[] = [];
+    const monthNumber = Number(month.slice(5, 7));
+    const statutoryOn = lastDay.toISOString().slice(0, 10);
+
+    // Approved in-service encashments due by this month (basisJson.payMonth,
+    // else approved by month end). Leave balances were debited at approval.
+    const encashByEmployee = new Map<string, { id: string; amount: number }[]>();
+    for (const row of encashments) {
+      const payMonth = (row.basisJson as { payMonth?: unknown } | null)?.payMonth;
+      if (typeof payMonth === "string" ? payMonth > month : row.updatedAt > end) continue;
+      if (!inRun.has(row.employeeId)) continue;
+      const list = encashByEmployee.get(row.employeeId) ?? [];
+      list.push({ id: row.id, amount: Number(row.amount) });
+      encashByEmployee.set(row.employeeId, list);
+    }
+    const outside = (ids: Iterable<string>) => [...ids].filter((id) => !inRun.has(id)).length;
+    if (outside(canteen.keys())) warnings.push(`${outside(canteen.keys())} employee(s) outside this payroll have unbilled canteen entries for ${month}; recover them in their settlement.`);
+    if (outside(benefits.keys())) warnings.push(`${outside(benefits.keys())} employee(s) outside this payroll have benefit premiums for ${month} that were not deducted.`);
 
     for (const employee of employees) {
       const revision = employee.salaryRevisions[0];
@@ -277,6 +347,7 @@ export const POST = handle(async (req: Request) => {
       const policy=version?resolveTerms(version.terms,settings.payrollRules,basic,components):null;
       const records = attendanceByEmployee.get(employee.id) ?? [];
       const workDates = calendar.get(employee.id)!;
+      const holidayDates = holidaysOf.get(employee.id) ?? new Set<string>();
       const payableRecords = records.filter((row) => {
         const key = row.date.toISOString().slice(0, 10);
         return workDates.has(key);
@@ -299,14 +370,14 @@ export const POST = handle(async (req: Request) => {
           const key = leave.startDate.toISOString().slice(0, 10);
           const row = records.find((item) => item.date.toISOString().slice(0, 10) === key);
           // A worked half day and half-day paid leave complement each other.
-          if (workDates.has(key) && !allHolidaySet.has(key)) paidLeaveDays += paidHalfDayFraction(row?.status, row?.workedMinutes);
+          if (workDates.has(key) && !holidayDates.has(key)) paidLeaveDays += paidHalfDayFraction(row?.status, row?.workedMinutes);
           continue;
         }
         const leaveStart = leave.startDate > start ? leave.startDate : start;
         const leaveEnd = leave.endDate < lastDay ? leave.endDate : lastDay;
         for (let day = leaveStart; day <= leaveEnd; day = addCalendarDays(day, 1)) {
           const key = day.toISOString().slice(0, 10);
-          if (workDates.has(key) && !allHolidaySet.has(key) && !workedDateSet.has(key)) paidLeaveDays++;
+          if (workDates.has(key) && !holidayDates.has(key) && !workedDateSet.has(key)) paidLeaveDays++;
         }
       }
       const fullExpected = fullMonthWorkingDays.get(employee.id) ?? settings.payrollRules.workingDaysPerMonth;
@@ -331,7 +402,7 @@ export const POST = handle(async (req: Request) => {
       const workedOt = new Map<string, number>();
       for (const row of records) {
         const key = row.date.toISOString().slice(0, 10);
-        const offDay = !workDates.has(key) || allHolidaySet.has(key);
+        const offDay = !workDates.has(key) || holidayDates.has(key);
         const scheduled = row.shiftType?.startTime && row.shiftType.endTime
           ? shiftWindow(row.shiftType.startTime, row.shiftType.endTime, row.shiftType.breakMinutes ?? 0).scheduledMinutes
           : settings.payrollRules.hoursPerDay * 60;
@@ -371,16 +442,55 @@ export const POST = handle(async (req: Request) => {
       },0);
       const passCharge = Number((unpaidMinutes*gross/settings.payrollRules.workingDaysPerMonth/settings.payrollRules.hoursPerDay/60).toFixed(2));
       const gateLine = passCharge ? [{code:"GATE",name:"Unpaid gate pass",value:passCharge,type:"DEDUCTION" as const,calcType:"FIXED" as const}] : [];
+      const slipWarnings: string[] = [];
+      // Statutory terms: a published rule (central PF/ESI; PT/LWF/minimum wage
+      // of the plant's state) wins over the compensation schedule and the
+      // company settings; the source of each is recorded on the payslip.
+      const state = employee.location?.state?.trim().toUpperCase() || null;
+      const stat = book ? employeeStatutory(book, { state, gender: employee.gender, month: monthNumber, baseSource: version ? `policy:${version.id}` : "company settings", esiContinuing: esiContinuing.has(employee.id) }) : null;
+      if (stat?.minWage) slipWarnings.push(`Minimum wage not checked (${stat.minWage.source}): ${stat.minWage.reason}`);
+      const employeeTax = tax.get(employee.id);
+      if (employeeTax?.warning) slipWarnings.push(employeeTax.warning);
+      const encashed = encashByEmployee.get(employee.id) ?? [];
+      const encashTotal = Math.round(encashed.reduce((sum, row) => sum + row.amount, 0) * 100) / 100;
+      const nonWageEarnings = encashTotal > 0 ? [{ code: "LEAVE_ENC", name: "Leave encashment", amount: encashTotal }] : [];
+      const tds = tax.size ? tdsHook(employeeTax, month, gross) : undefined;
       const calculate = (lines: typeof components) => computePayroll({
         basic, gross, components: lines, presentDays, paidLeaveDays, lopDays,
         otMinutes: monthUsed, otMultiplier: settings.otRules.weekdayMultiplier, otBuckets: buckets,
         lateDeduction: late.deductionAmount, rules: policy?.rules??settings.payrollRules,
+        ...(stat ? { statutory: stat.input } : {}), ...(nonWageEarnings.length ? { nonWageEarnings } : {}), ...(tds ? { tds } : {}),
       });
-      // Recover whole dues oldest first while they fit in this month's pay; any
-      // remainder stays unallocated for the next run or the F&F settlement.
+      // Optional deductions are taken whole, in order, while they fit in this
+      // month's pay: benefit premiums, canteen, then advance dues oldest first.
+      // A due that does not fit waits for the next run or the F&F settlement;
+      // a premium or canteen bill that does not fit is not deducted, is
+      // recorded as a warning, and its canteen entries stay unbilled.
       const employeeDues = dues.filter(d=>d.employeeId===employee.id);
-      const trial = employeeDues.length ? calculate([...components, ...gateLine]) : null;
+      const benefitLines = benefits.get(employee.id) ?? [];
+      const canteenEntry = canteen.get(employee.id);
+      const optional = employeeDues.length || benefitLines.some((line) => line.amount > 0) || (canteenEntry?.amount ?? 0) > 0;
+      const trial = optional ? calculate([...components, ...gateLine]) : null;
       let headroom = trial ? Math.round((trial.grossEarnings - trial.totalDeductions) * 100) : 0;
+      const employerBenefits: { code: string; name: string; enrolmentId: string; employee: number; employer: number; deducted: boolean }[] = [];
+      for (const line of benefitLines) {
+        const paise = Math.round(line.amount * 100);
+        const fits = paise > 0 && paise <= headroom;
+        if (fits) {
+          headroom -= paise;
+          components.push({ code: line.code, name: line.name, value: paise / 100, type: "DEDUCTION", calcType: "FIXED" });
+        } else if (paise > 0) slipWarnings.push(`${line.name} premium of ${line.amount} not deducted: it does not fit in this month's pay`);
+        employerBenefits.push({ code: line.code, name: line.name, enrolmentId: line.enrolmentId, employee: fits ? line.amount : 0, employer: line.employerAmount, deducted: fits });
+      }
+      if (canteenEntry && canteenEntry.amount > 0) {
+        const paise = Math.round(canteenEntry.amount * 100);
+        if (paise <= headroom) {
+          headroom -= paise;
+          components.push({ code: "CANTEEN", name: "Canteen", value: paise / 100, type: "DEDUCTION", calcType: "FIXED" });
+          canteenLinks.set(employee.id, canteenEntry.entryIds);
+        } else slipWarnings.push(`Canteen of ${canteenEntry.amount} not deducted: it does not fit in this month's pay; the entries stay unbilled`);
+      }
+      if (encashed.length) encashmentLinks.set(employee.id, encashed.map((row) => row.id));
       let recoveryPaise = 0;
       const recovered: typeof dues = [];
       for (const due of employeeDues) {
@@ -394,15 +504,30 @@ export const POST = handle(async (req: Request) => {
       components.push(...gateLine);
       const result = calculate(components);
       if(result.totalDeductions>result.grossEarnings)throw new ApiError(409,`Review deductions exceeding earnings for ${employee.employeeCode}`);
-      const earnedGross=Math.max(0,result.grossEarnings-(result.lines.find(l=>l.code==="LOP")?.amount??0));
+      // Wages after LOP, without one-off non-wage earnings (leave encashment).
+      const earnedGross=Math.max(0,result.grossEarnings-encashTotal-(result.lines.find(l=>l.code==="LOP")?.amount??0));
       const pfBase=pfWages(basic,components);
-      const cost=policy?employerCosts(policy.t,pfBase,gross,pfBase*Math.max(0,1-lopDays/settings.payrollRules.workingDaysPerMonth),earnedGross,result.otPay):null;
+      const overrides = {
+        nonWage: encashTotal,
+        ...(stat ? { pf: stat.employer.pf, esi: stat.employer.esi, ptFromRule: stat.employer.ptFromRule, ...(stat.employer.lwfRule ? { welfareEmployer: result.statutory?.lwfEmployer ?? 0 } : {}) } : {}),
+      };
+      const cost=policy?employerCosts(policy.t,pfBase,gross,pfBase*Math.max(0,1-lopDays/settings.payrollRules.workingDaysPerMonth),earnedGross,result.otPay,overrides):null;
+      const statutory = result.statutory ? {
+        ...result.statutory, on: statutoryOn, state,
+        rateSource: { ...result.statutory.rateSource, minWage: stat?.minWage ? `not checked (${stat.minWage.source})` : "no published rule" },
+        minWage: stat?.minWage ?? null,
+      } : undefined;
+      for (const warning of slipWarnings) warnings.push(`${employee.employeeCode}: ${warning}`);
       payslipData.push({
         payrollRunId: run.id, employeeId: employee.id, workedDays: result.workedDays,
         paidDays: result.paidDays, lopDays: result.lopDays, grossEarnings: result.grossEarnings,
         otPay: result.otPay, lateDeduction: late.deductionAmount,
         totalDeductions: result.totalDeductions, netPay: result.netPay,
-        componentsJson: { ...result, cost, policyId:version?.id??null, inputs: { contractorId:employee.contractorMonths[0]?.contractorId ?? null, employeeCode: employee.employeeCode, basic, components, workDates: [...workDates], effectiveLate, buckets, advanceDueIds: recovered.map(d=>d.id), advanceDuesDeferred: employeeDues.length - recovered.length } } as unknown as Prisma.InputJsonObject,
+        componentsJson: { ...result, ...(statutory ? { statutory } : {}), cost, policyId:version?.id??null,
+          ...(employerBenefits.length ? { employerBenefits } : {}), ...(slipWarnings.length ? { warnings: slipWarnings } : {}),
+          inputs: { contractorId:employee.contractorMonths[0]?.contractorId ?? null, employeeCode: employee.employeeCode, basic, components, workDates: [...workDates], effectiveLate, buckets, advanceDueIds: recovered.map(d=>d.id), advanceDuesDeferred: employeeDues.length - recovered.length,
+            ...(canteenLinks.has(employee.id) ? { canteenEntryIds: canteenLinks.get(employee.id) } : {}),
+            ...(encashed.length ? { leaveEncashmentIds: encashed.map((row) => row.id) } : {}) } } as unknown as Prisma.InputJsonObject,
       });
       totalGross += result.grossEarnings;
       totalNet += result.netPay;
@@ -423,6 +548,24 @@ export const POST = handle(async (req: Request) => {
       if (generatedAttendance.length) await tx.attendanceRecord.createMany({ data: generatedAttendance, skipDuplicates: true });
       if (payslipData.length) await tx.payslip.createMany({ data: payslipData });
       const payslips = await tx.payslip.findMany({ where: { payrollRunId: run.id }, select: { id: true, employeeId: true } });
+      // Bill canteen entries and apply encashments to their employee's payslip,
+      // only rows still unlinked: anything changed since the snapshot refuses the run.
+      const canteenIds = [...canteenLinks.values()].flat();
+      if (canteenIds.length) {
+        const linked = await tx.$executeRaw`UPDATE "CanteenConsumption" c SET "payslipId" = p.id
+          FROM "Payslip" p WHERE p."payrollRunId" = ${run.id} AND p."employeeId" = c."employeeId"
+            AND c.id = ANY(${canteenIds}::text[]) AND c."companyId" = ${session.companyId} AND c."payslipId" IS NULL`;
+        if (linked !== canteenIds.length) throw new ApiError(409, "Canteen entries changed while payroll was calculating; calculate again");
+      }
+      const encashmentIds = [...encashmentLinks.values()].flat();
+      if (encashmentIds.length) {
+        const applied = await tx.$executeRaw`UPDATE "LeaveEncashment" e SET "payslipId" = p.id, status = 'APPLIED', "updatedAt" = now()
+          FROM "Payslip" p WHERE p."payrollRunId" = ${run.id} AND p."employeeId" = e."employeeId"
+            AND e.id = ANY(${encashmentIds}::text[]) AND e."companyId" = ${session.companyId}
+            AND e.context = 'IN_SERVICE' AND e.status = 'APPROVED' AND e."payslipId" IS NULL`;
+        if (applied !== encashmentIds.length) throw new ApiError(409, "Leave encashments changed while payroll was calculating; calculate again");
+      }
+      const holdsAttached = await attachHoldsToRun(tx, session.companyId, month, payslips);
       // Allocate OT without marking it paid grouped by (payslip, capped minutes) so a month
       // with hundreds of logs needs a handful of UPDATEs, not one per log.
       const otGroups = new Map<string, { payslipId: string; minutes: number; ids: string[] }>();
@@ -450,12 +593,15 @@ export const POST = handle(async (req: Request) => {
             totalNet: Number(totalNet.toFixed(2)), totalOtPay: Number(totalOt.toFixed(2)),
             absencesMaterialized: generatedAttendance.filter((row) => row.status === "ABSENT").length,
             advanceDuesDeferred: deferredDues,
-            calculationVersion: 2,
+            calculationVersion: 3,
             settingsSnapshot: settings as unknown as Prisma.InputJsonObject,
+            statutoryOn,
+            canteenEntriesBilled: canteenIds.length, leaveEncashmentsApplied: encashmentIds.length, holdsAttached,
+            ...(warnings.length ? { warnings: warnings.slice(0, 500), warningCount: warnings.length } : {}),
           },
         },
       });
-    });
+    }, { timeout: 60_000 });
 
     return Response.json({ run: finalRun, payslips: payslipData.length, totalNet: Number(totalNet.toFixed(2)) });
   } catch (error) {
@@ -481,7 +627,7 @@ export const PATCH = handle(async (req: Request) => {
   if (!parsed.success) return jsonError('Provide a valid run and decision or payment reference');
   const input = parsed.data;
   const companyId = session.companyId;
-  await db.$transaction(async tx => {
+  const held = await db.$transaction(async tx => {
     const where = { id: input.id, companyId, paidAt: null };
     const now = new Date();
     if(input.action==="approve"&&process.env.NODE_ENV==="production"){
@@ -506,12 +652,20 @@ export const PATCH = handle(async (req: Request) => {
           data: { paidAt: now, paymentReference: input.reference, bankLedger:input.bankLedger, paymentDate:input.paymentDate?new Date(input.paymentDate):null },
         });
     if (!result.count) throw new ApiError(409, 'Check run status. Approval requires an administrator other than the preparer.');
+    // Payslips under a live salary hold stay out of the bank payment, and
+    // their overtime is not marked paid; the list is kept on the run.
+    let heldIds: string[] = [];
     if (input.action === 'record-payment') {
+      heldIds = await heldPayslipIds(tx, input.id);
       await tx.$queryRaw`SELECT set_config('hrms.payroll_write', 'on', true)`;
-      await tx.overtimeLog.updateMany({ where: { companyId, payslip: { payrollRunId: input.id }, payableMinutes: { gt: 0 } }, data: {status: 'PAID'} });
+      await tx.overtimeLog.updateMany({ where: { companyId, payslip: { payrollRunId: input.id, ...(heldIds.length ? { id: { notIn: heldIds } } : {}) }, payableMinutes: { gt: 0 } }, data: {status: 'PAID'} });
+      const paid = await tx.payrollRun.findUniqueOrThrow({ where: { id: input.id }, select: { totalsJson: true } });
+      const totals = paid.totalsJson && typeof paid.totalsJson === 'object' && !Array.isArray(paid.totalsJson) ? paid.totalsJson as Prisma.JsonObject : {};
+      await tx.payrollRun.update({ where: { id: input.id }, data: { totalsJson: { ...totals, heldPayslipIds: heldIds } } });
     }
     await tx.auditLog.create({ data: {companyId, userId: session.sub, entity: 'PayrollRun', entityId: input.id,
-      action: input.action === 'approve' ? 'PAYROLL_APPROVED' : 'PAYROLL_PAYMENT_RECORDED', metaJson: input} });
+      action: input.action === 'approve' ? 'PAYROLL_APPROVED' : 'PAYROLL_PAYMENT_RECORDED', metaJson: input.action === 'record-payment' ? { ...input, heldPayslipIds: heldIds } : input} });
+    return heldIds;
   });
-  return Response.json({ok:true});
+  return Response.json(input.action === 'record-payment' ? { ok: true, heldPayslipIds: held } : { ok: true });
 });

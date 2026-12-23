@@ -5,6 +5,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
   MapPin, Wallet, Files, MessagesSquare, ListChecks, Scale, Lock, Network, DoorOpen, PencilLine, Fingerprint,
+  Layers, TrendingUp, PauseCircle, Coins, HeartPulse, UtensilsCrossed, Calculator, FileSpreadsheet, FileText, FileUp,
   LayoutDashboard,
   Users,
   Clock,
@@ -59,6 +60,15 @@ const NAV = [
   { group: "Pay", href: "/payroll", label: "My payslips", icon: Banknote, roles: ["MANAGER", "EMPLOYEE"] },
   { group: "Pay", href: "/finance", label: "Expenses & advances", icon: Wallet, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   { group: "Pay", href: "/compensation", label: "Pay policies", icon: Banknote, roles: ["ADMIN", "HR"] },
+  { group: "Pay", href: "/payroll/structures", label: "Salary structures", icon: Layers, roles: ["ADMIN", "HR"] },
+  { group: "Pay", href: "/payroll/increments", label: "Increments", icon: TrendingUp, roles: ["ADMIN", "HR", "MANAGER"] },
+  { group: "Pay", href: "/payroll/holds", label: "Salary holds", icon: PauseCircle, roles: ["ADMIN", "HR"] },
+  { group: "Pay", href: "/leave/encashment", label: "Leave encashment", icon: Coins, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { group: "Pay", href: "/benefits", label: "Insurance & benefits", icon: HeartPulse, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { group: "Pay", href: "/canteen", label: "Canteen", icon: UtensilsCrossed, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { group: "Pay", href: "/tax", label: "Tax declaration", icon: Calculator, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { group: "Pay", href: "/tax/register", label: "TDS register", icon: FileSpreadsheet, roles: ["ADMIN", "HR"] },
+  { group: "Pay", href: "/tax/form16", label: "Form 16", icon: FileText, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   { group: "Pay", href: "/invoices", label: "Invoices & Tally", icon: Receipt, roles: ["ADMIN", "HR", "MANAGER"] },
   { group: "People", href: "/employees", label: "Employees", icon: Users, roles: ["ADMIN", "HR", "MANAGER"] },
   { group: "People", href: "/documents", label: "Documents", icon: Files, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
@@ -73,6 +83,7 @@ const NAV = [
   { group: "People", href: "/tasks", label: "HR & Admin tasks", icon: MessagesSquare, roles: ["ADMIN", "HR"] },
   { group: "Control", href: "/reports", label: "Reports", icon: FileBarChart, roles: ["ADMIN", "HR", "MANAGER"] },
   { group: "Control", href: "/compliance", label: "Statutory rules", icon: Scale, roles: ["ADMIN", "HR"] },
+  { group: "Control", href: "/compliance/filings", label: "PF, ESI & PT returns", icon: FileUp, roles: ["ADMIN", "HR"] },
   { group: "Control", href: "/settings", label: "Settings", icon: Settings, roles: ["ADMIN", "HR"] },
 ];
 

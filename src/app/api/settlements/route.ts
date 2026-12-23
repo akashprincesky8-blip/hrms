@@ -1,3 +1,4 @@
+import type { Prisma } from "@prisma/client";
 import PDFDocument from "pdfkit";
 import { z } from "zod";
 import { db } from "@/lib/db";
@@ -11,12 +12,21 @@ import {
 } from "@/lib/settlement-gratuity";
 import { dateOnlySchema } from "@/lib/validation";
 import { closeSeparationForSettlement, settlementPrefill } from "@/lib/handlers/separation";
+import {
+  OVERRIDABLE_FIELDS, computeFnf, fnfPreview, lockBalanceRow, missingOverrideReasons, settleReservedDays, type OverridableField,
+} from "@/lib/encashment";
+import { permissionScope, requirePermission } from "@/lib/permissions";
+import { allOf, scopedEmployeeWhere } from "@/lib/plant-scope";
 
 const text = z.string().trim().min(1).max(500);
 const money = z.number().nonnegative().max(99999999).multipleOf(0.01);
 // 'compute' is a read-only preview: it never writes an exit case. The reviewer
 // still enters the approved amount, and it may not exceed the statutory figure.
 const computeSchema = z.object({ action: z.literal("compute"), code: text });
+// A figure that differs from the computed one needs its reason (stored in the breakdown).
+const reason = z.string().trim().min(3).max(500);
+const reasons = z.object(Object.fromEntries(OVERRIDABLE_FIELDS.map((f) => [f, reason.optional()])) as Record<OverridableField, z.ZodOptional<typeof reason>>);
+const FIELD_LABELS: Record<OverridableField, string> = { salary: "unpaid salary", leave: "leave encashment", notice: "notice recovery", noticePay: "notice pay", gratuity: "gratuity" };
 const action = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("prepare"),
@@ -35,6 +45,10 @@ const action = z.discriminatedUnion("action", [
     notice: money,
     deductions: money,
     gratuityBasis: text,
+    // Added with computed F&F; optional so earlier clients keep working.
+    salary: money.default(0),
+    noticePay: money.default(0),
+    reasons: reasons.optional(),
   }),
   z.object({
     action: z.literal("review"),
@@ -67,8 +81,23 @@ const employee = {
   },
 };
 
+type Session = Awaited<ReturnType<typeof requireAuth>>;
+
+/** Employees whose settlements the session may see or act on: prepare or approve scope, narrowed by plant. */
+async function settlementEmployees(session: Session, permission?: "settlements.prepare" | "settlements.approve") {
+  if (permission) return scopedEmployeeWhere(session, await requirePermission(session, permission, "PLANT"));
+  const [prepare, approve] = await Promise.all([permissionScope(session, "settlements.prepare"), permissionScope(session, "settlements.approve")]);
+  if (prepare === "NONE" && approve === "NONE") await requirePermission(session, "settlements.prepare", "PLANT");
+  const parts = await Promise.all([prepare, approve].filter((s) => s !== "NONE").map((s) => scopedEmployeeWhere(session, s)));
+  // An empty fragment means "everyone in the company"; it would not match inside OR.
+  if (parts.some((p) => Object.keys(p).length === 0)) return {};
+  return parts.length === 1 ? parts[0] : { OR: parts };
+}
+
 export const GET = handle(async (req) => {
-  const { companyId, sub, role } = await requireAuth(["ADMIN", "HR"]);
+  const session = await requireAuth(["ADMIN", "HR"]);
+  const { companyId, sub, role } = session;
+  const scope = await settlementEmployees(session);
   const params = new URL(req.url).searchParams,
     id = params.get("id");
   // ?prefill=CODE: last day, notice and waiver from the relieved separation,
@@ -76,7 +105,7 @@ export const GET = handle(async (req) => {
   const prefillCode = params.get("prefill")?.trim();
   if (prefillCode) {
     const e = await db.employee.findFirst({
-      where: { companyId, employeeCode: prefillCode.toUpperCase() },
+      where: { companyId, employeeCode: prefillCode.toUpperCase(), AND: [scope] },
       select: { id: true, employeeCode: true, firstName: true, lastName: true, status: true, dateOfLeaving: true },
     });
     if (!e) return jsonError("Employee not found", 404);
@@ -87,7 +116,7 @@ export const GET = handle(async (req) => {
     });
   }
   const rows = await db.exitCase.findMany({
-    where: { employee: { companyId }, ...(id ? { id } : {}) },
+    where: { employee: allOf({ companyId }, scope), ...(id ? { id } : {}) },
     include: { employee },
     orderBy: { createdAt: "desc" },
   });
@@ -113,8 +142,8 @@ export const GET = handle(async (req) => {
     )
     .text(`Last day: ${r.lastDay.toISOString().slice(0, 10)} | ${r.status}`)
     .moveDown();
-  for (const [key, value] of Object.entries(
-    (handover ? r.handover : r.breakdown) as Record<string, string | number>,
+  for (const [key, value] of flatten(
+    (handover ? r.handover : r.breakdown) as Record<string, unknown>,
   ))
     doc.text(`${key}: ${value}`).moveDown(0.5);
   if (!handover)
@@ -151,13 +180,21 @@ export const POST = handle(async (req) => {
   if (!parsed.success)
     return jsonError("Check clearance references and all settlement amounts");
   const d = parsed.data;
-  const { companyId, sub, employeeId } = await requireAuth(
+  const session = await requireAuth(
     d.action === "prepare" || d.action === "compute"
       ? ["ADMIN", "HR"]
       : ["ADMIN"],
   );
-  if (d.action === "compute")
-    return Response.json(await gratuityPreview(companyId, d.code));
+  const { companyId, sub, employeeId } = session;
+  const scope = await settlementEmployees(
+    session,
+    d.action === "prepare" || d.action === "compute" ? "settlements.prepare" : "settlements.approve",
+  );
+  if (d.action === "compute") {
+    if (!(await db.employee.count({ where: { companyId, employeeCode: d.code, AND: [scope] } })))
+      return jsonError("Employee not found", 404);
+    return Response.json(await fnfPreview(companyId, d.code));
+  }
   const today = dateOnlyInTimeZone(
     new Date(),
     (await getCompanySettings(companyId)).timezone,
@@ -173,6 +210,7 @@ export const POST = handle(async (req) => {
             employeeCode: d.code,
             status: "EXITED",
             dateOfLeaving: { lte: today },
+            AND: [scope],
           },
         });
         if (!e?.dateOfLeaving || e.id === employeeId)
@@ -238,8 +276,28 @@ export const POST = handle(async (req) => {
         // a reviewer may pay less (or nothing) but never more than the Act allows.
         const gratuity = await gratuityPreview(companyId, e.employeeCode, tx);
         assertGratuityAmount(d.gratuity, gratuity.amount);
+        // Notice served, waived and short, from the relieved separation (if any).
+        const separation = await settlementPrefill(tx, companyId, e.id);
+        // Computed figures; HR may enter different ones, each with a reason.
+        const computed = await computeFnf(tx, { companyId, employeeId: e.id, lastDay, separation, gratuity });
+        const overrideReasons = { ...d.reasons, gratuity: d.reasons?.gratuity ?? d.gratuityBasis };
+        const entered = { salary: d.salary, leave: d.leave, notice: d.notice, noticePay: d.noticePay, gratuity: d.gratuity };
+        const missing = missingOverrideReasons(computed, entered, overrideReasons);
+        if (missing.length)
+          throw new ApiError(
+            409,
+            `Give a reason for changing the computed ${missing.map((f) => `${FIELD_LABELS[f]} (computed INR ${computed.fields[f].amount!.toFixed(2)})`).join(", ")}`,
+          );
+        const overrides = Object.fromEntries(
+          OVERRIDABLE_FIELDS.filter((f) => {
+            const amount = computed.fields[f].amount;
+            return amount != null && Math.round(entered[f] * 100) !== Math.round(amount * 100);
+          }).map((f) => [f, overrideReasons[f]!]),
+        );
         const net =
           ([
+            d.salary,
+            d.noticePay,
             d.arrears,
             d.leave,
             d.overtime,
@@ -258,10 +316,10 @@ export const POST = handle(async (req) => {
           access: d.access,
           clearance: d.clearance,
         };
-        // Notice served, waived and short, from the relieved separation (if any).
-        const separation = await settlementPrefill(tx, companyId, e.id);
         const breakdown = {
           lastPaidSlip: slip.id,
+          ...(d.salary ? { salary: d.salary } : {}),
+          ...(d.noticePay ? { noticePay: d.noticePay } : {}),
           arrears: d.arrears,
           leave: d.leave,
           overtime: d.overtime,
@@ -283,6 +341,12 @@ export const POST = handle(async (req) => {
             : {}),
           // Negative net: the employee owes this amount back to the company.
           ...(net < 0 ? { recoverableFromEmployee: -net } : {}),
+          // What the system computed (null = not computed) and why HR changed it.
+          computed: Object.fromEntries(OVERRIDABLE_FIELDS.map((f) => [f, computed.fields[f].amount])),
+          ...(Object.keys(overrides).length ? { overrideReasons: overrides } : {}),
+          ...(computed.heldSalaries.rows.length
+            ? { heldSalaryToRelease: computed.heldSalaries.total, heldSalaryMonths: computed.heldSalaries.rows.map((h) => h.month).join(", ") }
+            : {}),
         };
         id = (
           await tx.exitCase.create({
@@ -296,7 +360,22 @@ export const POST = handle(async (req) => {
             },
           })
         ).id;
-        meta = { net, recoverableFromEmployee: net < 0 };
+        meta = { net, recoverableFromEmployee: net < 0, overrides };
+        // Encashed leave balances (when leave is paid): FNF rows reserve the days
+        // until review; approval debits the balance, rejection releases it.
+        if (d.leave > 0)
+          for (const line of computed.fields.leave.lines) {
+            const year = Number(line.basisJson.leaveYear);
+            const balance = await lockBalanceRow(tx, e.id, line.leaveTypeId, year);
+            await tx.leaveEncashment.create({
+              data: {
+                companyId, employeeId: e.id, leaveTypeId: line.leaveTypeId, context: "FNF", days: line.days,
+                ratePerDay: line.ratePerDay, amount: line.amount, basisJson: line.basisJson as Prisma.InputJsonObject,
+                exitCaseId: id, requestedById: sub, status: "PENDING",
+              },
+            });
+            await tx.leaveBalance.update({ where: { id: balance.id }, data: { pending: { increment: line.days } } });
+          }
         if (dues.length)
           await tx.advanceDue.updateMany({
             where: {
@@ -309,7 +388,7 @@ export const POST = handle(async (req) => {
       } else {
         id = d.id;
         const row = await tx.exitCase.findFirst({
-          where: { id, employee: { companyId, status: "EXITED" } },
+          where: { id, employee: allOf({ companyId, status: "EXITED" }, scope) },
           include: { employee: true },
         });
         if (
@@ -337,6 +416,11 @@ export const POST = handle(async (req) => {
               where: { settlementId: id },
               data: { settlementId: null },
             });
+          // F&F leave encashment: approval debits the reserved days, rejection releases them.
+          for (const enc of await tx.leaveEncashment.findMany({ where: { exitCaseId: id, context: "FNF", status: "PENDING" } })) {
+            await settleReservedDays(tx, enc, d.approve ? "APPROVED" : "RELEASED");
+            await tx.leaveEncashment.update({ where: { id: enc.id }, data: { status: d.approve ? "APPROVED" : "REJECTED" } });
+          }
         } else {
           if (row.status !== "APPROVED" || row.paidAt)
             throw new ApiError(409, "Check approval and payment status");
@@ -374,6 +458,10 @@ export const POST = handle(async (req) => {
               paymentRef: d.reference,
             },
           });
+          await tx.leaveEncashment.updateMany({
+            where: { exitCaseId: id, context: "FNF", status: "APPROVED" },
+            data: { status: "APPLIED" },
+          });
           // Paid or recovered: the exit is complete, so close the separation.
           await closeSeparationForSettlement(tx, {
             companyId,
@@ -400,3 +488,12 @@ export const POST = handle(async (req) => {
   );
   return Response.json({ ok: true });
 });
+
+/** Breakdown entries for the PDF; nested objects print as key.sub lines, null as "not computed". */
+function flatten(value: Record<string, unknown>, prefix = ""): [string, string | number][] {
+  return Object.entries(value).flatMap(([key, v]): [string, string | number][] =>
+    v && typeof v === "object" && !Array.isArray(v)
+      ? flatten(v as Record<string, unknown>, `${prefix}${key}.`)
+      : [[`${prefix}${key}`, v == null ? "not computed" : typeof v === "number" ? v : String(v)]],
+  );
+}

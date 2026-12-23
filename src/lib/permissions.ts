@@ -96,6 +96,16 @@ const CATALOGUE = {
   "payroll.pay": { label: "Record salary payment", group: "Payroll", scopes: ORG, defaults: ADMIN_ONLY },
   "payroll.hold": { label: "Hold or release an employee's salary", group: "Payroll", scopes: ORG, defaults: ADMIN_HR },
   "compensation.manage": { label: "Manage salary structures and revisions", group: "Payroll", scopes: ORG, defaults: ADMIN_HR },
+  "payroll.increments.propose": { label: "Propose increments and promotions", group: "Payroll", scopes: ALL, defaults: APPROVER },
+  "payroll.increments.view": { label: "View proposed increments", group: "Payroll", scopes: ALL, defaults: APPROVER },
+  "leave.encashment.request": { label: "Request leave encashment", group: "Payroll", scopes: SELF, defaults: SELF_SERVICE },
+  "leave.encashment.manage": { label: "Prepare leave encashment for others", group: "Payroll", scopes: ORG, defaults: ADMIN_HR },
+  "benefits.manage": { label: "Manage insurance and benefit plans", group: "Payroll", scopes: ON_OFF, defaults: ADMIN_HR },
+  "benefits.enrol": { label: "Enrol in benefit plans", group: "Payroll", scopes: ALL, defaults: g("COMPANY", "COMPANY", "OWN", "OWN") },
+  "canteen.record": { label: "Record canteen consumption", group: "Canteen", scopes: ORG, defaults: ADMIN_HR },
+  "tax.declare": { label: "Choose tax regime and declare investments", group: "Payroll", scopes: SELF, defaults: SELF_SERVICE },
+  "tax.verify": { label: "Verify tax declarations and view the TDS register", group: "Payroll", scopes: ORG, defaults: ADMIN_HR },
+  "tax.certificates.manage": { label: "Prepare and release Form 16", group: "Payroll", scopes: ORG, defaults: ADMIN_HR },
 
   // Separation & settlements
   "settlements.prepare": { label: "Prepare full & final settlement", group: "Separation", scopes: ORG, defaults: ADMIN_HR },
@@ -111,6 +121,7 @@ const CATALOGUE = {
   "compliance.rules.edit": { label: "Draft statutory rules", group: "Compliance", scopes: ON_OFF, defaults: ADMIN_HR },
   "compliance.rules.review": { label: "Review statutory rules", group: "Compliance", scopes: ON_OFF, defaults: ADMIN_HR },
   "compliance.rules.publish": { label: "Publish statutory rules", group: "Compliance", scopes: ON_OFF, defaults: ADMIN_ONLY },
+  "compliance.filings.manage": { label: "Generate PF, ESI and PT returns and record challans", group: "Compliance", scopes: ON_OFF, defaults: ADMIN_HR },
 
   // Approvals
   "approvals.policies.manage": { label: "Manage approval policies", group: "Approvals", scopes: ON_OFF, defaults: ADMIN_ONLY },
