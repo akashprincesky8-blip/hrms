@@ -1,4 +1,5 @@
 import { encashmentPolicySchema, fnfPolicySchema } from "@/lib/encashment";
+import { assetPolicySchema } from "@/lib/assets";
 import { ALLOWED_GST_RATES } from "@/lib/billing";
 import { z } from "zod";
 import { db } from "@/lib/db";
@@ -96,6 +97,8 @@ const payrollRulesSchema = z.object({
   fnf: fnfPolicySchema.optional(),
 });
 
+const leadDays = z.number().int().min(0).max(3650);
+
 const timezoneSchema = z.string().min(1).max(80).refine((value) => {
   try { new Intl.DateTimeFormat("en", { timeZone: value }).format(); return true; } catch { return false; }
 }, "Invalid IANA timezone");
@@ -131,6 +134,9 @@ const patchSchema = z.object({
   biometrics: biometricPolicySchema.optional(),
   attendanceLockRequired: z.boolean().optional(),
   duplicatePunchMinutes: z.number().int().min(1).max(30).optional(),
+  assetPolicy: assetPolicySchema.optional(),
+  // Expiry alert lead times in days (strict here; the reader tolerates old values).
+  alertPolicy: z.strictObject({ documents: leadDays, certificates: leadDays, skills: leadDays, licences: leadDays, default: leadDays }).partial().optional(),
 });
 
 export const PATCH = handle(async (req: Request) => {
@@ -166,6 +172,8 @@ export const PATCH = handle(async (req: Request) => {
       ...(d.biometrics ? { biometricJson: d.biometrics } : {}),
       ...(d.attendanceLockRequired !== undefined ? { attendanceLockRequired: d.attendanceLockRequired } : {}),
       ...(d.duplicatePunchMinutes !== undefined ? { duplicatePunchMinutes: d.duplicatePunchMinutes } : {}),
+      ...(d.assetPolicy ? { assetPolicyJson: d.assetPolicy } : {}),
+      ...(d.alertPolicy ? { alertPolicyJson: d.alertPolicy } : {}),
     },
     update: {
       // Merge instead of replace: a stale settings form must not wipe a key
@@ -179,6 +187,8 @@ export const PATCH = handle(async (req: Request) => {
       ...(d.biometrics ? { biometricJson: d.biometrics } : {}),
       ...(d.attendanceLockRequired !== undefined ? { attendanceLockRequired: d.attendanceLockRequired } : {}),
       ...(d.duplicatePunchMinutes !== undefined ? { duplicatePunchMinutes: d.duplicatePunchMinutes } : {}),
+      ...(d.assetPolicy ? { assetPolicyJson: d.assetPolicy } : {}),
+      ...(d.alertPolicy ? { alertPolicyJson: d.alertPolicy } : {}),
     },
   });
 

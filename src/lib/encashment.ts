@@ -7,6 +7,7 @@ import { resolveOpeningBalance, type PriorBalanceLike } from "./leave";
 import { compensation } from "./payroll-inputs";
 import { pfWages, type SalaryComponent } from "./rules";
 import { gratuityPreview } from "./settlement-gratuity";
+import { fnfAssets, type FnfAssets } from "./assets";
 
 /**
  * Leave encashment and the computed full & final (F&F) figures.
@@ -324,7 +325,9 @@ export interface FnfComputed {
   inServiceEncashments: { id: string; days: number; amount: number; status: string }[];
   heldSalaries: { rows: { id: string; month: string; reason: string; status: string; netPay: number | null }[]; total: number; working: string };
   advance: { amount: number; count: number; working: string };
-  /** salary + leave + notice pay + gratuity - notice recovery - advance, from the computed figures only. */
+  /** Unreturned assets and asset recoveries; `assets.amount` (approved recoveries) is deducted as assetRecovery. */
+  assets: FnfAssets;
+  /** salary + leave + notice pay + gratuity - notice recovery - advance - approved asset recovery, from the computed figures only. */
   proposedNet: number;
 }
 
@@ -336,7 +339,8 @@ const iso = (d: Date) => d.toISOString().slice(0, 10);
 /**
  * Computed F&F figures with their working, for the employee's recorded last
  * working day. Read-only; prepare() stores them in the breakdown and creates
- * the FNF encashment rows. Asset recovery is not computed (Stage 4).
+ * the FNF encashment rows. Asset recovery: approved recoveries only (see
+ * src/lib/assets.ts), never a value computed here.
  */
 export async function computeFnf(client: FnfClient, input: {
   companyId: string;
@@ -446,8 +450,11 @@ export async function computeFnf(client: FnfClient, input: {
   const dues = await tx.advanceDue.findMany({ where: { employeeId, runId: null, settlementId: null }, select: { amount: true } });
   const advance = dues.reduce((sum, r) => sum + Math.round(Number(r.amount) * 100), 0) / 100;
 
+  // 7. Assets: unreturned issues and APPROVED recoveries (deducted), pending ones listed.
+  const assets = await fnfAssets(tx, companyId, employeeId);
+
   const cents = (v: number | null) => Math.round((v ?? 0) * 100);
-  const proposedNet = (cents(salary.amount) + cents(leave.amount) + cents(noticePay.amount) + cents(gratuity.amount) - cents(notice.amount) - Math.round(advance * 100)) / 100;
+  const proposedNet = (cents(salary.amount) + cents(leave.amount) + cents(noticePay.amount) + cents(gratuity.amount) - cents(notice.amount) - Math.round(advance * 100) - cents(assets.amount)) / 100;
 
   return {
     lastDay: iso(lastDay),
@@ -460,6 +467,7 @@ export async function computeFnf(client: FnfClient, input: {
       working: heldRows.length ? `${heldRows.length} held salary month(s) (INR ${heldTotal.toFixed(2)}) to be released via approval (Salary hold); not included in this settlement` : "No held salary",
     },
     advance: { amount: advance, count: dues.length, working: dues.length ? `${dues.length} unscheduled advance due(s) deducted automatically` : "No outstanding advance" },
+    assets,
     proposedNet,
   };
 }

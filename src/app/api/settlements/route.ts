@@ -25,7 +25,9 @@ const money = z.number().nonnegative().max(99999999).multipleOf(0.01);
 const computeSchema = z.object({ action: z.literal("compute"), code: text });
 // A figure that differs from the computed one needs its reason (stored in the breakdown).
 const reason = z.string().trim().min(3).max(500);
-const reasons = z.object(Object.fromEntries(OVERRIDABLE_FIELDS.map((f) => [f, reason.optional()])) as Record<OverridableField, z.ZodOptional<typeof reason>>);
+const reasons = z.object(Object.fromEntries(OVERRIDABLE_FIELDS.map((f) => [f, reason.optional()])) as Record<OverridableField, z.ZodOptional<typeof reason>>)
+  // Reason when the asset recovery deducted differs from the approved recoveries.
+  .extend({ assetRecovery: reason.optional() });
 const FIELD_LABELS: Record<OverridableField, string> = { salary: "unpaid salary", leave: "leave encashment", notice: "notice recovery", noticePay: "notice pay", gratuity: "gratuity" };
 const action = z.discriminatedUnion("action", [
   z.object({
@@ -48,6 +50,8 @@ const action = z.discriminatedUnion("action", [
     // Added with computed F&F; optional so earlier clients keep working.
     salary: money.default(0),
     noticePay: money.default(0),
+    // Approved asset recoveries deducted; omitted = the approved total (computed.assets.amount).
+    assetRecovery: money.optional(),
     reasons: reasons.optional(),
   }),
   z.object({
@@ -288,12 +292,26 @@ export const POST = handle(async (req) => {
             409,
             `Give a reason for changing the computed ${missing.map((f) => `${FIELD_LABELS[f]} (computed INR ${computed.fields[f].amount!.toFixed(2)})`).join(", ")}`,
           );
-        const overrides = Object.fromEntries(
+        const overrides: Record<string, string> = Object.fromEntries(
           OVERRIDABLE_FIELDS.filter((f) => {
             const amount = computed.fields[f].amount;
             return amount != null && Math.round(entered[f] * 100) !== Math.round(amount * 100);
           }).map((f) => [f, overrideReasons[f]!]),
         );
+        // Asset recovery: only APPROVED recoveries may be deducted, never more
+        // than their total; a different figure needs a reason. Recoveries still
+        // awaiting approval must be decided (or cancelled) first.
+        const assetDue = computed.assets.amount;
+        const assetRecovery = d.assetRecovery ?? assetDue;
+        if (computed.assets.pending.length)
+          throw new ApiError(409, `Decide the ${computed.assets.pending.length} asset recovery approval(s) still pending before preparing the settlement`);
+        if (Math.round(assetRecovery * 100) > Math.round(assetDue * 100))
+          throw new ApiError(409, `The asset recovery cannot exceed the approved recoveries (INR ${assetDue.toFixed(2)})`);
+        if (Math.round(assetRecovery * 100) !== Math.round(assetDue * 100)) {
+          if (!d.reasons?.assetRecovery?.trim())
+            throw new ApiError(409, `Give a reason for changing the approved asset recovery (computed INR ${assetDue.toFixed(2)})`);
+          overrides.assetRecovery = d.reasons.assetRecovery.trim();
+        }
         const net =
           ([
             d.salary,
@@ -306,6 +324,7 @@ export const POST = handle(async (req) => {
             d.other,
             -d.notice,
             -d.deductions,
+            -assetRecovery,
           ].reduce((s, v) => s + Math.round(v * 100), 0) -
             advance) /
           100;
@@ -344,6 +363,13 @@ export const POST = handle(async (req) => {
           // What the system computed (null = not computed) and why HR changed it.
           computed: Object.fromEntries(OVERRIDABLE_FIELDS.map((f) => [f, computed.fields[f].amount])),
           ...(Object.keys(overrides).length ? { overrideReasons: overrides } : {}),
+          ...(assetDue || assetRecovery || computed.assets.recoveries.length
+            ? {
+                assetRecovery,
+                assetRecoveryApproved: assetDue,
+                assetRecoveryItems: computed.assets.recoveries.map((r) => `${r.assetTag ?? r.name}: INR ${r.amount.toFixed(2)} (${r.reason})`).join("; "),
+              }
+            : {}),
           ...(computed.heldSalaries.rows.length
             ? { heldSalaryToRelease: computed.heldSalaries.total, heldSalaryMonths: computed.heldSalaries.rows.map((h) => h.month).join(", ") }
             : {}),
@@ -360,7 +386,14 @@ export const POST = handle(async (req) => {
             },
           })
         ).id;
-        meta = { net, recoverableFromEmployee: net < 0, overrides };
+        meta = { net, recoverableFromEmployee: net < 0, overrides, ...(assetRecovery ? { assetRecovery } : {}) };
+        // Approved recoveries deducted here belong to this settlement until it
+        // is rejected (released) or paid / recovered (RECOVERED).
+        if (assetRecovery > 0)
+          await tx.assetRecovery.updateMany({
+            where: { id: { in: computed.assets.recoveries.map((r) => r.id) }, companyId, employeeId: e.id, status: "APPROVED", exitCaseId: null },
+            data: { exitCaseId: id },
+          });
         // Encashed leave balances (when leave is paid): FNF rows reserve the days
         // until review; approval debits the balance, rejection releases it.
         if (d.leave > 0)
@@ -411,11 +444,17 @@ export const POST = handle(async (req) => {
               reviewer: sub,
             },
           });
-          if (!d.approve)
+          if (!d.approve) {
             await tx.advanceDue.updateMany({
               where: { settlementId: id },
               data: { settlementId: null },
             });
+            // Approved asset recoveries return to the pool for the next settlement.
+            await tx.assetRecovery.updateMany({
+              where: { exitCaseId: id, status: "APPROVED" },
+              data: { exitCaseId: null },
+            });
+          }
           // F&F leave encashment: approval debits the reserved days, rejection releases them.
           for (const enc of await tx.leaveEncashment.findMany({ where: { exitCaseId: id, context: "FNF", status: "PENDING" } })) {
             await settleReservedDays(tx, enc, d.approve ? "APPROVED" : "RELEASED");
@@ -462,6 +501,12 @@ export const POST = handle(async (req) => {
             where: { exitCaseId: id, context: "FNF", status: "APPROVED" },
             data: { status: "APPLIED" },
           });
+          // Asset recoveries deducted in this settlement are now recovered.
+          const recovered = await tx.assetRecovery.updateMany({
+            where: { exitCaseId: id, status: "APPROVED" },
+            data: { status: "RECOVERED" },
+          });
+          if (recovered.count) meta = { assetRecoveriesRecovered: recovered.count };
           // Paid or recovered: the exit is complete, so close the separation.
           await closeSeparationForSettlement(tx, {
             companyId,

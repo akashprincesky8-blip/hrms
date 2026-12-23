@@ -8,7 +8,9 @@ import { scopedEmployeeWhere } from "@/lib/plant-scope";
  * Read-only preview; uses the same verified wages and rules as preparation.
  * The gratuity fields are unchanged; `computed` adds the proposed F&F figures
  * (unpaid salary, leave encashment, notice recovery / pay, gratuity, held
- * salaries to release, advances) with their working.
+ * salaries to release, advances) with their working, and `computed.assets`:
+ * unreturned assets, APPROVED asset recoveries (deducted as assetRecovery)
+ * and recoveries still awaiting approval.
  */
 export const GET = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR"]);
