@@ -5,18 +5,12 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
-    # Major upgrades of these need code changes (Prisma 7: prisma.config.ts
-    # and driver adapters; ESLint 10: plugins in eslint-config-next do not
-    # support it yet; Next 16: framework migration), so they are done as
-    # planned work, not as automatic PRs.
+    # Major upgrades need code changes (e.g. Prisma 7: prisma.config.ts and
+    # driver adapters; ESLint 10: plugins in eslint-config-next do not
+    # support it yet; Vitest coverage 5 needs Vitest 5), so they are done as
+    # planned work, not as automatic PRs. Minor and patch updates still come.
     ignore:
-      - dependency-name: prisma
-        update-types: ["version-update:semver-major"]
-      - dependency-name: "@prisma/client"
-        update-types: ["version-update:semver-major"]
-      - dependency-name: eslint
-        update-types: ["version-update:semver-major"]
-      - dependency-name: next
+      - dependency-name: "*"
         update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
