@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Save, Plus, Trash2, Building2, Cake, Megaphone, BadgeCheck, Sparkles, KeyRound, MapPin, Pencil, CalendarDays, LocateFixed, Factory, ListChecks, ShieldCheck, Scale, FileText } from "lucide-react";
+import { Save, Plus, Trash2, Building2, Cake, Megaphone, BadgeCheck, Sparkles, KeyRound, MapPin, Pencil, CalendarDays, LocateFixed, Factory, ListChecks, ShieldCheck, Scale, FileText, Timer } from "lucide-react";
 import Link from "next/link";
 import { api, patch, post, del } from "@/lib/client";
 import { ALLOWED_GST_RATES, LEGACY_GST_RATES } from "@/lib/billing";
@@ -405,6 +405,7 @@ export default function SettingsPage() {
           {isAdmin && <Link href="/settings/permissions" className="btn-secondary"><ShieldCheck size={15} /> Role permissions</Link>}
           <Link href="/compliance" className="btn-secondary"><Scale size={15} /> Statutory rules</Link>
           <Link href="/settings/letters" className="btn-secondary"><FileText size={15} /> Letter templates</Link>
+          {isAdmin && <Link href="/settings/scheduler" className="btn-secondary"><Timer size={15} /> Scheduled jobs</Link>}
         </nav>
       )}
 

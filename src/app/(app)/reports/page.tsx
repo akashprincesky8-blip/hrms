@@ -1,7 +1,8 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
-import { Download, Sparkles } from "lucide-react";
+import { Download, SlidersHorizontal, Sparkles } from "lucide-react";
 import { api, downloadCsv } from "@/lib/client";
 import { Card, Spinner, EmptyState } from "@/components/ui";
 import { currentMonth } from "@/lib/utils";
@@ -71,6 +72,9 @@ export default function ReportsPage() {
           <p className="text-sm text-slate-500">Per-employee monthly analytics with CSV export</p>
         </div>
         <div className="flex flex-wrap gap-2">
+          <Link href="/reports/builder" className="btn-secondary">
+            <SlidersHorizontal size={15} /> Report builder
+          </Link>
           <input type="month" value={month} onChange={(e) => setMonth(e.target.value)} className="input w-44" />
           <button className="btn-primary" onClick={generateInsights} disabled={aiBusy || loading || rows.length === 0}>
             <Sparkles size={15} /> {aiBusy ? "Analysing…" : "AI Insights"}

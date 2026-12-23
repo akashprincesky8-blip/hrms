@@ -494,7 +494,8 @@ export async function decideApproval(tx: Tx, input: DecideApprovalInput): Promis
     where: { id: request.id, status: "PENDING", currentLevel: request.currentLevel },
     data: finishing
       ? { status: decision, decidedAt: now, dueAt: null }
-      : { currentLevel: nextLevel!, dueAt: dueFrom(stepAt(steps, nextLevel!), now) },
+      // A new level starts a new SLA: its reminder / escalation have not been sent (src/lib/jobs/approval-sla.ts).
+      : { currentLevel: nextLevel!, dueAt: dueFrom(stepAt(steps, nextLevel!), now), remindedAt: null, escalatedAt: null },
   });
   if (claimed.count !== 1) throw new ApiError(409, "This request changed while you were deciding; reload and try again");
   const updated = await tx.approvalRequest.findUniqueOrThrow({ where: { id: request.id } });

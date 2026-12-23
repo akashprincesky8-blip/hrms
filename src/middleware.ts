@@ -21,6 +21,7 @@ const PAGE_ROLES: [prefix: string, roles: string[]][] = [
   ["/contractors", ["ADMIN", "HR"]],
   ["/recruitment", ["ADMIN", "HR", "MANAGER"]],
   ["/alerts", ["ADMIN", "HR"]],
+  ["/control-tower", ["ADMIN", "HR"]],
   ["/performance/cycles", ["ADMIN", "HR"]],
   ["/employees", ["ADMIN", "HR", "MANAGER"]],
   ["/reports", ["ADMIN", "HR", "MANAGER"]],
@@ -31,6 +32,7 @@ const PAGE_ROLES: [prefix: string, roles: string[]][] = [
   ["/settings/approvals", ["ADMIN"]],
   ["/settings/plants", ["ADMIN", "HR"]],
   ["/settings/letters", ["ADMIN", "HR"]],
+  ["/settings/scheduler", ["ADMIN"]],
   ["/settings", ["ADMIN", "HR", "MANAGER"]],
 ];
 
