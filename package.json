@@ -33,7 +33,7 @@
     "@vladmandic/face-api": "^1.7.15",
     "bcryptjs": "^2.4.3",
     "jose": "^6.3.1",
-    "lucide-react": "^0.469.0",
+    "lucide-react": "^0.577.0",
     "next": "^15.5.31",
     "pdfkit": "^0.21.0",
     "react": "^19.0.0",
