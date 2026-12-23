@@ -53,7 +53,15 @@ export default function ReportsPage() {
     setAiBusy(false);
   }
 
-  const columns = rows.length > 0 ? Object.keys(rows[0]).filter((k) => k !== "byType") : [];
+  // Union of every row's keys: one row missing a field must not hide the column.
+  const columns = [...new Set(rows.flatMap((r) => Object.keys(r)))].filter((k) => k !== "byType");
+  // The CSV gets the same columns as the table; OT minutes by day type are flattened.
+  const csvRows = () => rows.map((r) => {
+    const out: Record<string, unknown> = Object.fromEntries(columns.map((c) => [c, (r as Record<string, unknown>)[c] ?? ""]));
+    const byType = (r as { byType?: Record<string, number> }).byType;
+    if (byType) for (const [k, v] of Object.entries(byType)) out[`ot_${k.toLowerCase()}_min`] = v;
+    return out;
+  });
 
   return (
     <div className="space-y-5">
@@ -67,7 +75,7 @@ export default function ReportsPage() {
           <button className="btn-primary" onClick={generateInsights} disabled={aiBusy || loading || rows.length === 0}>
             <Sparkles size={15} /> {aiBusy ? "Analysing…" : "AI Insights"}
           </button>
-          <button className="btn-secondary" onClick={() => downloadCsv(`${type}-${month}.csv`, rows)} disabled={rows.length === 0}>
+          <button className="btn-secondary" onClick={() => downloadCsv(`${type}-${month}.csv`, csvRows())} disabled={loading || rows.length === 0}>
             <Download size={15} /> Export CSV
           </button>
         </div>

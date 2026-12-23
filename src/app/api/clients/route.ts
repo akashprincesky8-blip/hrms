@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
-import { isValidGstin } from "@/lib/billing";
+import { gstinProblem } from "@/lib/billing";
 import { writeAudit } from "@/lib/audit";
 
 /** GET: list billing clients (Tally ledger masters) for the company. */
@@ -45,7 +45,8 @@ export const POST = handle(async (req: Request) => {
   const parsed = clientSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid client data"));
   const data = parsed.data;
-  if (!isValidGstin(data.gstin)) return jsonError("GSTIN must be 15 characters (2-digit state code + PAN-based number)");
+  const gstinError = gstinProblem(data.gstin, data.state);
+  if (gstinError) return jsonError(gstinError);
 
   const exists = await db.client.findUnique({
     where: { companyId_code: { companyId: session.companyId, code: data.code } },

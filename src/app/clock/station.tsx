@@ -13,8 +13,8 @@ import {post} from '@/lib/client';
  *  - **My punch**: the signed-in employee's own phone, with the full register,
  *    sites and gate passes.
  */
-export default function Clock({name,role}:{name?:string;role?:string}){
- const [mode,setMode]=useState<'kiosk'|'self'>('kiosk');
+export default function Clock({name,role,initialMode='kiosk'}:{name?:string;role?:string;initialMode?:'kiosk'|'self'}){
+ const [mode,setMode]=useState<'kiosk'|'self'>(initialMode);
  const [sites,setSites]=useState(false),[error,setError]=useState('');
  useEffect(()=>{if('serviceWorker' in navigator)navigator.serviceWorker.register('/clock/sw.js',{scope:'/clock'}).catch(()=>setError('Offline fallback unavailable.'))},[]);
  if(mode==='kiosk')return <div className="min-h-dvh bg-slate-50">

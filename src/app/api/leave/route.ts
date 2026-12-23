@@ -50,7 +50,7 @@ export const GET = handle(async () => {
     allBalances = [...balances, ...projected].sort((a, b) => a.leaveType.code.localeCompare(b.leaveType.code));
   }
 
-  return Response.json({ leaveTypes, balances: allBalances, requests, pending: isApprover ? requests.filter((r) => r.status === "PENDING") : [], isApprover, canReverseApproved: ["ADMIN", "HR"].includes(session.role), viewerEmployeeId: session.employeeId, year });
+  return Response.json({ leaveTypes, balances: allBalances, requests, pending: isApprover ? requests.filter((r) => r.status === "PENDING" && r.employeeId !== session.employeeId) : [], isApprover, canReverseApproved: ["ADMIN", "HR"].includes(session.role), viewerEmployeeId: session.employeeId, year });
 });
 
 type LeaveTypeRow = { annualQuota: unknown; accrualPerMonth: unknown; isCarryForward: boolean; maxCarryForward: unknown };

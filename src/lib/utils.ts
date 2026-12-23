@@ -154,12 +154,14 @@ export function fmtMinutes(mins: number): string {
 }
 
 export function fmtMoney(n: number | string, currency = "INR"): string {
-  const num = typeof n === "string" ? parseFloat(n) : n;
+  const num = (typeof n === "string" ? parseFloat(n) : n) || 0;
+  // Whole rupees stay "₹96,557"; any paise show both digits ("₹96,557.80").
+  const fraction = Number.isInteger(Math.round(num * 100) / 100) ? 0 : 2;
   return new Intl.NumberFormat("en-IN", {
     style: "currency",
     currency,
-    minimumFractionDigits:0, maximumFractionDigits: 2,
-  }).format(num || 0);
+    minimumFractionDigits: fraction, maximumFractionDigits: 2,
+  }).format(num);
 }
 
 export function minutesBetween(a: Date, b: Date): number {

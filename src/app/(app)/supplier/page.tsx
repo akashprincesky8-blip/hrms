@@ -184,7 +184,7 @@ export default function SupplierPortal() {
                 {data.invoices.map((i) => (
                   <tr key={i.id}>
                     <td className="td font-medium">{i.number}</td>
-                    <td className="td">{i.month}</td>
+                    <td className="td">{String(i.month).slice(0, 7)}</td>
                     <td className="td">{new Date(i.date).toLocaleDateString("en-IN")}</td>
                     <td className="td">{fmtMoney(i.taxable)}</td>
                     <td className="td">{fmtMoney(i.gst)}</td>
@@ -199,7 +199,7 @@ export default function SupplierPortal() {
         )}
       </Card>
 
-      <p className="flex items-center gap-1 text-[11px] text-slate-400">
+      <p className="flex items-center gap-1 text-[11px] text-slate-500">
         <Wallet size={12} /> Worker wage amounts are not shown to providers. Your supplier invoice is the billing document.
       </p>
     </div>

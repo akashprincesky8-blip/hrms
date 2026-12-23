@@ -3,7 +3,7 @@ import {useState} from 'react';
 import {Card,EmptyState,Badge} from '@/components/ui';
 import {api} from '@/lib/client';
 import {useRegister,Input,Entry} from '@/components/operations';
-import {fmtDate,fmtMoney} from '@/lib/utils';
+import {fmtDate,fmtMoney,todayISO} from '@/lib/utils';
 const amounts={arrears:'Additional salary arrears',leave:'Leave encashment',overtime:'Unpaid OT',bonus:'Bonus',gratuity:'Verified gratuity payable',other:'Other payables',notice:'Notice recovery',deductions:'Other deductions'};
 type Case={id:string;employee:{employeeCode:string;firstName:string;lastName:string};lastDay:string;status:string;preparedBy:string;net:string;paymentRef?:string;note?:string;breakdown:Record<string,string|number>};
 export default function Settlements(){
@@ -20,7 +20,7 @@ export default function Settlements(){
  {data.rows.map(r=><Card key={r.id} title={`${r.employee.employeeCode} · ${r.employee.firstName} ${r.employee.lastName} · ${fmtMoney(r.net)}`} subtitle={`Last day ${fmtDate(r.lastDay)} · Advance recovery ${fmtMoney(r.breakdown.advance)}`} action={<Badge>{r.status}</Badge>}>
  <div className="mb-3 flex flex-wrap gap-3 text-sm">{['handover','settlement'].map(type=><a key={type} className="btn-secondary" href={`/api/settlements?id=${r.id}&type=${type}`} download>Download {type} PDF</a>)}{r.note} {r.paymentRef}</div>
  {data.admin&&r.preparedBy!==data.sub&&r.status==='PENDING'&&<Entry compact label="Review" submit={v=>save({action:'review',id:r.id,note:v.note,approve:v.decision==='Approve'})}><Input name="decision" label="Decision" options={['Approve','Reject']}/><Input name="note" label="Approval or rejection reason"/></Entry>}
- {data.admin&&r.status==='APPROVED'&&<Entry compact label="Record payment and close" submit={v=>save({...v,action:'pay',id:r.id})}><Input name="reference" label="Completed payment reference"/></Entry>}
+ {data.admin&&r.status==='APPROVED'&&<Entry compact label="Record payment and close" submit={v=>save({...v,action:'pay',id:r.id})}><Input name="paidOn" type="date" label="Paid on" initial={todayISO()}/><Input name="reference" label="Completed payment reference"/></Entry>}
  </Card>)}</fieldset>}</div>
 }
 

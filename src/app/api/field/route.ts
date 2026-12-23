@@ -9,11 +9,12 @@ import {assignedSite,checkAssignedSite,checkPunchGeoFence,getCompanySettings} fr
 const text=z.string().trim().min(1).max(300);
 const location=z.object({lat:z.number().min(-90).max(90),lng:z.number().min(-180).max(180),accuracy:z.number().nonnegative()});
 const event=z.discriminatedUnion('action',[
- location.extend({action:z.literal('site'),clientId:text,name:text,address:text,radius:z.number().int().min(1).max(10000)}).omit({accuracy:true}),
+ location.extend({action:z.literal('site'),clientId:text,name:text,address:text,radius:z.number({message:'Enter the radius in metres'}).int('Radius must be a whole number of metres').min(1,'Radius must be 1 to 10000 metres').max(10000,'Radius must be 1 to 10000 metres')}).omit({accuracy:true}),
  z.object({action:z.literal('assign'),code:text,siteId:text,shiftId:text,start:dateOnlySchema,end:dateOnlySchema,supervisor:text,purpose:text}),
  z.object({action:z.literal('request'),kind:z.enum(['Personal','Official','Medical','Outdoor duty','Company work','Other']),reason:text,destination:text,expected:z.string().datetime()}),
  z.object({action:z.literal('review'),id:text,decision:z.enum(['PAID','UNPAID','REJECT']),note:text}),
  z.object({action:z.literal('cancel'),id:text}),
+ z.object({action:z.literal('unassign'),id:text}),z.object({action:z.literal('deactivate-site'),id:text}),
  location.extend({action:z.literal('exit'),id:text}),location.extend({action:z.literal('return'),id:text}),
 ]);
 const person={select:{employeeCode:true,firstName:true,lastName:true,department:{select:{name:true}}}};
@@ -34,9 +35,9 @@ export const GET=handle(async req=>{
  return Response.json({admin,clients,sites,shifts,assignments,passes:passes.map(p=>({id:p.id,own:p.employeeId===employeeId,employee:p.attendance.employee,date:p.date,kind:p.kind,reason:p.reason,destination:p.destination,expectedAt:p.expectedAt,status:p.status,exitAt:p.exitAt,returnAt:p.returnAt,minutes:p.minutes,...(admin?{paid:p.paid,note:p.note,exitPoint:p.exitPoint,returnPoint:p.returnPoint,reviewer:p.reviewer}:{})}))});
 });
 export const POST=handle(async req=>{
- const parsed=event.safeParse(await req.json().catch(()=>null));if(!parsed.success)return jsonError('Check the site, dates, location and required details');
+ const parsed=event.safeParse(await req.json().catch(()=>null));if(!parsed.success){const radius=parsed.error.issues.find(i=>i.path[0]==='radius');return jsonError(radius?.message??'Check the site, dates, location and required details')}
  const d=parsed.data;
- const {companyId,sub,employeeId}=await requireAuth(['site','assign','review'].includes(d.action)?['ADMIN','HR']:undefined);
+ const {companyId,sub,employeeId}=await requireAuth(['site','assign','review','unassign','deactivate-site'].includes(d.action)?['ADMIN','HR']:undefined);
  const now=new Date(); const settings=await getCompanySettings(companyId);
  const today=dateOnlyInTimeZone(now,settings.timezone);
  const result=await db.$transaction(async tx=>{
@@ -47,13 +48,25 @@ export const POST=handle(async req=>{
  }else if(d.action==='assign'){
   const start=new Date(d.start),end=new Date(d.end);
   if(start<today||end<start||end.getTime()-start.getTime()>30*86400000)throw new ApiError(400,'Choose up to 31 days starting today or later');
-  const employee=await tx.employee.findFirst({where:{companyId,employeeCode:d.code,status:'ACTIVE',dateOfJoining:{lte:start},OR:[{dateOfLeaving:null},{dateOfLeaving:{gte:end}}]}});
+  const employee=await tx.employee.findFirst({where:{companyId,employeeCode:d.code.toUpperCase(),status:'ACTIVE',dateOfJoining:{lte:start},OR:[{dateOfLeaving:null},{dateOfLeaving:{gte:end}}]}});
   if(!employee||!await tx.workSite.count({where:{id:d.siteId,client:{companyId,isActive:true},active:true}})||!await tx.shiftType.count({where:{companyId,id:d.shiftId}}))throw new ApiError(404,'Check employee code, site and shift');
   await tx.$queryRaw`SELECT id FROM "Employee" WHERE id=${employee.id} FOR UPDATE`;
+  if(await tx.siteAssignment.count({where:{employeeId:employee.id,date:{gte:start,lte:end}}}))throw new ApiError(409,`${employee.employeeCode} is already assigned to a site on some of those dates; remove that assignment first or choose other dates`);
   if(await tx.attendanceRecord.count({where:{employeeId:employee.id,date:{gte:start,lte:end}}}))throw new ApiError(409,'Existing attendance or leave overlaps these dates');
   const rows=[];for(let date=start;date<=end;date=addCalendarDays(date,1))rows.push({employeeId:employee.id,siteId:d.siteId,shiftId:d.shiftId,date,purpose:d.purpose,supervisor:d.supervisor,assignedBy:sub});
   await tx.siteAssignment.createMany({data:rows});entity='SiteAssignment';id=employee.id;
   if(employee.userId)await tx.notification.create({data:{userId:employee.userId,title:`Site duty: ${d.start} – ${d.end}`,body:d.purpose,link:'/field',type:'ATTENDANCE'}});
+ }else if(d.action==='unassign'){
+  // Only duty that has not started can be withdrawn; worked days are history.
+  const row=await tx.siteAssignment.findFirst({where:{id:d.id,employee:{companyId},site:{client:{companyId}}},include:{attendance:{select:{id:true}}}});
+  if(!row)throw new ApiError(404,'Assignment not found');
+  if(row.date<today||row.attendance)throw new ApiError(409,'This site duty has already started and can no longer be removed');
+  await tx.siteAssignment.delete({where:{id:row.id}});entity='SiteAssignment';id=row.id;
+ }else if(d.action==='deactivate-site'){
+  const site=await tx.workSite.findFirst({where:{id:d.id,client:{companyId},active:true}});
+  if(!site)throw new ApiError(404,'Site not found');
+  if(await tx.siteAssignment.count({where:{siteId:site.id,date:{gte:today}}}))throw new ApiError(409,'Remove the upcoming assignments for this site before deactivating it');
+  await tx.workSite.update({where:{id:site.id},data:{active:false}});entity='WorkSite';id=site.id;
  }else if(d.action==='request'){
   if(!employeeId)throw new ApiError(403,'Employee required');
   const row=await tx.attendanceRecord.findFirst({where:{employeeId,companyId,checkInAt:{not:null},checkOutAt:null,date:{gte:addCalendarDays(today,-1)}}});

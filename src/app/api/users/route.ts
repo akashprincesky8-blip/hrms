@@ -87,6 +87,9 @@ export const PATCH = handle(async (req: Request) => {
       where: { id: input.userId, companyId: session.companyId },
     });
     if (!target) throw new ApiError(404, "User not found");
+    // A provider login is tied to its contractor record; turning it into a
+    // staff role would hand that outside party HRMS access.
+    if (target.role === "CONTRACTOR" && input.role) throw new ApiError(400, "Labour provider logins keep their role; manage them under Contractors");
     if (
       target.id === session.sub &&
       (input.isActive === false || (input.role && input.role !== "ADMIN"))

@@ -1,15 +1,12 @@
-// ESLint 9 flat config. eslint-config-next 15 still ships legacy configs, so
-// they are loaded through FlatCompat.
-import { dirname } from "node:path";
-import { fileURLToPath } from "node:url";
-import { FlatCompat } from "@eslint/eslintrc";
-
-const compat = new FlatCompat({ baseDirectory: dirname(fileURLToPath(import.meta.url)) });
+// ESLint 9 flat config. eslint-config-next 16 ships native flat configs.
+import nextVitals from "eslint-config-next/core-web-vitals";
+import nextTs from "eslint-config-next/typescript";
 
 const config = [
   {
     ignores: [
       ".next/**",
+      ".next-*/**",
       "coverage/**",
       "public/sw.js",
       "next-env.d.ts",
@@ -23,7 +20,19 @@ const config = [
       "public/face-models/**",
     ],
   },
-  ...compat.extends("next/core-web-vitals", "next/typescript"),
+  ...nextVitals,
+  ...nextTs,
+  {
+    // eslint-config-next 16 bundles eslint-plugin-react-hooks 7, whose React
+    // Compiler rules only matter when the compiler is enabled (it is not; see
+    // next.config.mjs). Loading data in an effect and the "latest callback"
+    // ref are the documented React 19 patterns used across these pages.
+    rules: {
+      "react-hooks/set-state-in-effect": "off",
+      "react-hooks/refs": "off",
+      "react-hooks/preserve-manual-memoization": "off",
+    },
+  },
 ];
 
 export default config;

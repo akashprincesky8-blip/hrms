@@ -15,6 +15,7 @@ export interface AiChatMessage {
 }
 
 export const AI_UNAVAILABLE = "Nypun AI is temporarily unavailable. Please try again in a moment.";
+export const AI_NOT_CONFIGURED = "Nypun AI is not set up on this server yet. Ask your administrator to add the AI credentials (see the deployment guide).";
 
 // ---------- Shared client (created once, reused across requests) ----------
 
@@ -60,8 +61,11 @@ export interface AiCompleteOptions {
 
 /** Run one chat completion; maps any failure to a friendly 503 ApiError. */
 export async function aiComplete({ system, messages, timeoutMs = 45_000 }: AiCompleteOptions): Promise<string> {
-  const client = await getClient().catch(() => {
-    throw new ApiError(503, AI_UNAVAILABLE);
+  const client = await getClient().catch((err: unknown) => {
+    // The SDK fails to load its config when no credentials exist at all:
+    // that is a setup gap, not an outage, so don't tell people to retry.
+    const missing = /config|not found|ENOENT/i.test(err instanceof Error ? err.message : String(err));
+    throw new ApiError(503, missing ? AI_NOT_CONFIGURED : AI_UNAVAILABLE);
   });
 
   // The SDK expects the instruction block as the first message; the

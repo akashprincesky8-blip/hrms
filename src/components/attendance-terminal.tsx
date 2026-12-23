@@ -50,6 +50,8 @@ interface PunchResult {
 
 interface ExtraTime {
   eligible: boolean;
+  /** Shift start date of the record checked out (the previous day for a night shift). */
+  date?: string;
   extraMinutes: number;
   requestableMinutes: number;
   minimumMinutes: number;
@@ -74,10 +76,13 @@ export default function AttendanceTerminal({
   const [extraSent, setExtraSent] = useState(false);
   const [busy, setBusy] = useState<"" | "identify" | "status" | "punch" | "extra" | "out">("");
   const [error, setError] = useState("");
-  const [now, setNow] = useState(() => new Date());
+  // Rendered only after mount: a server-rendered clock never matches the
+  // browser's (different instant, locale and timezone) and breaks hydration.
+  const [now, setNow] = useState<Date | null>(null);
   const pinRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
+    setNow(new Date());
     const timer = window.setInterval(() => setNow(new Date()), 1000);
     return () => window.clearInterval(timer);
   }, []);
@@ -108,7 +113,7 @@ export default function AttendanceTerminal({
   const finish = useCallback(async () => {
     setBusy("out");
     try {
-      await post("/api/auth/logout", {});
+      await post("/api/auth/logout?scope=terminal", {});
     } catch {
       /* the session expires on its own; never block the next worker */
     }
@@ -180,6 +185,8 @@ export default function AttendanceTerminal({
         lateMinutes: response.record?.lateMinutes ?? response.late ?? 0,
         presenceNote: response.presence?.note ?? null,
       });
+      // Keep the status badge in step with the punch just recorded.
+      loadToday().then(setToday).catch(() => undefined);
       if (moment === "OUT") {
         // A worker who stayed past closing time can ask HR for it right here.
         try {
@@ -195,11 +202,11 @@ export default function AttendanceTerminal({
   }
 
   async function sendExtra() {
-    if (!extra || extraReason.trim().length < 5) return;
+    if (!extra?.date || extraReason.trim().length < 5) return;
     setBusy("extra");
     setError("");
     try {
-      await post("/api/attendance/hour-extension", { action: "request", date: new Date().toISOString().slice(0, 10), reason: extraReason.trim() });
+      await post("/api/attendance/hour-extension", { action: "request", date: extra.date, reason: extraReason.trim() });
       setExtraSent(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not send the request");
@@ -253,9 +260,9 @@ export default function AttendanceTerminal({
         <div>
           <p className="text-xs text-indigo-200">Attendance terminal</p>
           <p className="font-mono text-2xl font-bold tabular-nums">
-            {now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: true })}
+            {now ? now.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", hour12: true }) : "\u00a0"}
           </p>
-          <p className="text-[11px] text-indigo-300">{fmtDate(now)}</p>
+          <p className="text-[11px] text-indigo-300">{now ? fmtDate(now) : "\u00a0"}</p>
         </div>
         {mode !== "pin" && (
           <button className="rounded-lg px-2 py-1 text-xs text-indigo-200 underline" onClick={() => { clear(); setMode("pin"); }}>
@@ -397,7 +404,7 @@ export default function AttendanceTerminal({
                           </button>
                         </div>
                       ) : (
-                        <p className="text-xs text-slate-600">{extra.reason ?? (extra.existing ? `Today's extra-time request is ${extra.existing.status}.` : "")}</p>
+                        <p className="text-xs text-slate-600">{extra.reason ?? (extra.existing ? `The extra-time request for this shift is ${extra.existing.status}.` : "")}</p>
                       )}
                     </>
                   )}
@@ -426,7 +433,7 @@ export default function AttendanceTerminal({
               <button className="btn-secondary" onClick={() => { clear(); setMode("kiosk"); }}>
                 <ScanFace size={15} /> Face kiosk (shared device key)
               </button>
-              <a className="btn-secondary" href="/clock">
+              <a className="btn-secondary" href="/clock?mode=self">
                 <LogIn size={15} /> My own account
               </a>
             </div>

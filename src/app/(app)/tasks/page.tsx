@@ -12,7 +12,8 @@ export default function Tasks(){
  const [closed,setClosed]=useState(false);
  const [files,setFiles]=useState<Record<string,FileRow[]>>({});
  async function loadFiles(id:string){try{const r=await api<{rows:FileRow[]}>(`/api/tasks/files?taskId=${id}`);setFiles(f=>({...f,[id]:r.rows}))}catch{setFiles(f=>({...f,[id]:[]}))}}
- const b64=(buffer:ArrayBuffer)=>btoa(String.fromCharCode(...new Uint8Array(buffer)));
+ // Encode in chunks: spreading a large file into fromCharCode overflows the call stack.
+ const b64=(buffer:ArrayBuffer)=>{const bytes=new Uint8Array(buffer);let out='';for(let i=0;i<bytes.length;i+=0x8000)out+=String.fromCharCode(...bytes.subarray(i,i+0x8000));return btoa(out)};
  const users=data?.users.map(u=>({value:u.id,label:u.email}))??[];
  const rows=data?.tasks.filter(t=>(t.status==='DONE')===closed)??[];
  return <div className="space-y-4"><h1 className="text-xl font-bold">HR & Admin tasks</h1>{feedback}
@@ -26,7 +27,7 @@ export default function Tasks(){
  {files[t.id]?.map(f=><p key={f.id} className="mt-2 flex items-center justify-between gap-2"><span className="truncate">{f.filename} · {(f.size/1024).toFixed(0)} KB</span><a className="btn-secondary" href={`/api/tasks/files?taskId=${t.id}&id=${f.id}`} download>Open</a></p>)}
  <input type="file" accept="application/pdf,image/jpeg,image/png" className="mt-2" onChange={async e=>{const file=e.currentTarget.files?.[0];if(!file)return;if(file.size>2*1024*1024){alert('Attach up to 2 MB');return}
  try{await FILES(`/api/tasks/files`,{taskId:t.id,file:{name:file.name,type:file.type,data:b64(await file.arrayBuffer())}});await loadFiles(t.id)}catch(err){alert(err instanceof Error?err.message:'Upload failed')}}}/></details>}
- {data.admin&&!closed&&<Entry compact label="Set reminder" submit={v=>save({action:'remind',id:t.id,by:v.by||undefined})}><Input name="by" type="datetime-local" label="Reminder (blank clears)"/></Entry>}
+ {data.admin&&!closed&&<Entry compact label="Set reminder" submit={v=>save({action:'remind',id:t.id,by:v.by?new Date(v.by).toISOString():undefined})}><Input name="by" type="datetime-local" optional label="Reminder (blank clears)"/></Entry>}
  {!closed&&<Entry compact label="Send" submit={v=>save({id:t.id,body:v.body,action:['Approve','Return'].includes(v.operation)?'review':v.operation==='Submit'?'submit':'comment',approve:v.operation==='Approve'})}><Input name="body" label="Message or review note"/><Input name="operation" label="Action" options={['Comment',...(data.admin&&t.status==='SUBMITTED'?['Approve','Return']:!data.admin&&t.status==='OPEN'?['Submit']:[])]}/></Entry>}
  {data.admin&&!closed&&<details className="mt-3 text-sm"><summary>Reassign</summary><Entry compact label="Reassign" submit={v=>save({...v,id:t.id,action:'reassign'})}><Input name="assignedTo" label="HR owner" options={users}/><Input name="body" label="Reason"/></Entry></details>}
  </Card>)}

@@ -141,7 +141,7 @@ export default function TerminalPinsPanel({ canManage }: { canManage: boolean })
                   <th className="py-2">Employee</th>
                   <th className="py-2">Login</th>
                   <th className="py-2">Terminal PIN</th>
-                  <th className="py-2">Last used</th>
+                  <th className="py-2" title="Last password or terminal sign-in of this account">Last sign-in</th>
                   <th className="py-2" />
                 </tr>
               </thead>
@@ -172,7 +172,8 @@ export default function TerminalPinsPanel({ canManage }: { canManage: boolean })
                             className="btn-secondary"
                             disabled={busy === row.employeeCode}
                             onClick={() => {
-                              const pin = window.prompt("New 4–8 digit PIN, or leave blank to generate one:") ?? "";
+                              const pin = window.prompt("New 4–8 digit PIN, or leave blank to generate one:");
+                              if (pin === null) return; // Cancel
                               void issue(row, pin || undefined);
                             }}
                           >
@@ -184,7 +185,7 @@ export default function TerminalPinsPanel({ canManage }: { canManage: boolean })
                             <ShieldOff size={15} />
                           </button>
                         )}
-                        {!row.hasLogin && <span className="text-xs text-slate-400">needs a login</span>}
+                        {!row.hasLogin && <a className="text-xs text-brand-600 underline" href="/employees">needs a login — create it in Employees</a>}
                       </div>
                     </td>
                   </tr>
@@ -194,7 +195,7 @@ export default function TerminalPinsPanel({ canManage }: { canManage: boolean })
           </div>
         )}
 
-        {!canManage && <p className="mt-2 text-xs text-slate-500">Only an administrator can issue or reset a PIN.</p>}
+        {!canManage && <p className="mt-2 text-xs text-slate-500">Only Admin or HR can issue or reset a PIN.</p>}
       </Card>
 
       <Card title="Forgot-PIN slip" subtitle="A worker shows the slip token from the terminal; you confirm it here and they set a new PIN themselves.">

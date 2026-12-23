@@ -63,10 +63,23 @@ body {
     visibility: visible;
   }
   .print-area {
-    position: absolute;
+    /* fixed = anchored to the page, not to the (scrolling) dialog */
+    position: fixed;
     left: 0;
     top: 0;
     width: 100%;
     padding: 16px;
+  }
+  /* A payslip printed from a dialog must not be clipped by the dialog's
+     scroll box or the page's own height. */
+  [role="dialog"] {
+    max-height: none !important;
+    overflow: visible !important;
+    box-shadow: none !important;
+  }
+  html,
+  body {
+    height: auto !important;
+    overflow: visible !important;
   }
 }

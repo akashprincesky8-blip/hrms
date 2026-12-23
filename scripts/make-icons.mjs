@@ -177,13 +177,18 @@ function drawIcon(size, { maskable = false } = {}) {
   return pngEncode(size, size, out);
 }
 
-for (const [name, opts] of [
-  ["icon-512.png", {}],
-  ["icon-192.png", {}],
-  ["maskable-512.png", { maskable: true }],
-]) {
+// Every size the manifest, iOS (apple-touch-icon) and Windows tiles ask for.
+const SIZES = [48, 72, 96, 128, 144, 152, 180, 192, 256, 384, 512];
+const outputs = [
+  ...SIZES.map((size) => [`icon-${size}.png`, size, {}]),
+  ["maskable-192.png", 192, { maskable: true }],
+  ["maskable-512.png", 512, { maskable: true }],
+  ["apple-touch-icon.png", 180, {}],
+  ["favicon-32.png", 32, {}],
+];
+for (const [name, size, opts] of outputs) {
   const file = path.join(outDir, name);
-  fs.writeFileSync(file, drawIcon(name.includes("192") ? 192 : 512, opts));
+  fs.writeFileSync(file, drawIcon(size, opts));
   console.log("saved", path.relative(root, file));
 }
 console.log("done");

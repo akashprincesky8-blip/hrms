@@ -59,6 +59,7 @@ import { GET as pinList, POST as pinSet, DELETE as pinDelete } from "../src/app/
 import { GET as attendanceList } from "../src/app/api/attendance/route";
 import { POST as checkIn, } from "../src/app/api/attendance/check-in/route";
 import { POST as logoutRoute } from "../src/app/api/auth/logout/route";
+import { PATCH as hourExtensionEligibility, POST as hourExtension } from "../src/app/api/attendance/hour-extension/route";
 import { PATCH as settingsPatch } from "../src/app/api/settings/route";
 
 const req = (method: string, path: string, data?: unknown) =>
@@ -192,6 +193,12 @@ describe("shared attendance terminal", () => {
     expect(own.status).toBe(200);
     const punched = await call(checkIn, req("POST", "/api/attendance/check-in", {}));
     expect(punched.status).toBe(200);
+    // …ask for extra time after checkout (eligibility + request), and that's all.
+    const extra = await call(hourExtensionEligibility, req("PATCH", "/api/attendance/hour-extension"));
+    expect(extra.status).toBe(200);
+    expect((await extra.json()).eligible).toBe(false);
+    const review = await call(hourExtension, req("POST", "/api/attendance/hour-extension", { action: "review", id: "x", approve: true }));
+    expect(review.status).toBe(403);
 
     // …but the session opens nothing else.
     const settings = await call(settingsPatch, req("PATCH", "/api/settings", { name: "Hacked" }));
@@ -233,6 +240,17 @@ describe("shared attendance terminal", () => {
     expect(cookies).toContain("nupurhrms_terminal=;");
   });
 
+  it("\"Done — next person\" ends only the terminal session, not an HR login in the same browser", async () => {
+    await call(pinSet, req("POST", "/api/users/pins", { employeeCode: "NYP0042", pin }));
+    await signIn();
+    asWorker();
+    const out = await call(logoutRoute, req("POST", "/api/auth/logout?scope=terminal", {}));
+    expect(out.status).toBe(200);
+    const cookies = out.headers.get("set-cookie") ?? "";
+    expect(cookies).toContain("nupurhrms_terminal=;");
+    expect(cookies).not.toContain("nupurhrms_session=");
+  });
+
   it("revoking the PIN also invalidates a session already open on the terminal", async () => {
     await call(pinSet, req("POST", "/api/users/pins", { employeeCode: "NYP0042", pin }));
     const user = await signIn();
@@ -240,8 +258,10 @@ describe("shared attendance terminal", () => {
     await call(pinDelete, req("DELETE", "/api/users/pins?employeeCode=NYP0042"));
     const stored = await shared.db.user.findUniqueOrThrow({ where: { id: "worker-user" } });
     expect(stored.pinHash).toBeNull();
-    // tokenVersion moved, so the outstanding cookie no longer verifies.
-    expect(stored.tokenVersion).toBeGreaterThan(0);
+    expect(stored.pinSetAt).toBeNull();
+    // A terminal session needs a live PIN, so the open one stops verifying;
+    // the employee's web/mobile login (tokenVersion) is left alone.
+    expect(stored.tokenVersion).toBe(0);
   });
 
   it("resets a forgotten PIN only after HR confirms the slip, once", async () => {

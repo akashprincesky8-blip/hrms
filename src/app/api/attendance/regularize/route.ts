@@ -10,14 +10,21 @@ import { notifyApprovers, writeAudit } from "@/lib/audit";
 export const GET = handle(async (req:Request) => {
   const session = await requireAuth();
   const isApprover = new URL(req.url).searchParams.get("self")!=="1" && ["ADMIN", "HR"].includes(session.role);
+  const own = { employeeId: session.employeeId ?? "" };
+  // Approvers get everyone else's pending queue plus their own requests in
+  // every status (their own are reviewed by someone else, never by them).
   const requests = await db.regularizationRequest.findMany({
     where: isApprover
-      ? { employee: { companyId: session.companyId }, status: "PENDING" }
-      : { employeeId: session.employeeId ?? "" },
+      ? { OR: [{ employee: { companyId: session.companyId }, status: "PENDING", NOT: own }, own] }
+      : own,
     include: { employee: { select: { firstName: true, lastName: true, employeeCode: true } } },
     orderBy: { createdAt: "desc" }, take: 200,
   });
-  return Response.json({ requests: isApprover ? requests : requests.map(r => ({...r, reviewNote: undefined, reviewerId:undefined})), isApprover });
+  return Response.json({ requests: requests.map(r => {
+    const mine = r.employeeId === session.employeeId;
+    const row = { ...r, own: mine, canReview: isApprover && !mine && r.status === "PENDING" };
+    return isApprover && !mine ? row : { ...row, reviewNote: undefined, reviewerId: undefined };
+  }), isApprover });
 });
 
 const createSchema = z.object({
@@ -57,6 +64,12 @@ export const POST = handle(async (req: Request) => {
 
   const request = await db.$transaction(async tx => {
     const existing = await tx.regularizationRequest.findUnique({ where: {employeeId_date: {employeeId: session.employeeId!,date}} });
+    // A decided request is history: an approved correction must not be
+    // silently reopened. Only a pending request (edit) or a rejected one
+    // (try again) can be resubmitted for the same date.
+    if (existing && existing.status !== "PENDING" && existing.status !== "REJECTED") {
+      throw new ApiError(409, `A regularization for ${input.date} was already ${existing.status.toLowerCase()}; ask HR to correct the attendance if it is still wrong`);
+    }
     const saved = await tx.regularizationRequest.upsert({
     where: { employeeId_date: { employeeId: session.employeeId!, date } },
     create: { employeeId: session.employeeId!, date, checkInAt, checkOutAt, reason: input.reason },

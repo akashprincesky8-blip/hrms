@@ -1,8 +1,9 @@
+import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import type { InvoiceStatus } from "@prisma/client";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
-import { ALLOWED_GST_RATES, clientStateCode, computeTotals, nextInvoiceNumber, isValidGstin, stateCodeFromGstin } from "@/lib/billing";
+import { ALLOWED_GST_RATES, clientStateCode, computeTotals, isValidGstin, stateCodeFromGstin } from "@/lib/billing";
 import { getBillingConfig } from "@/lib/billing-server";
 import { dateOnlySchema, paginationMeta, parsePagination } from "@/lib/validation";
 import { parseDateOnly } from "@/lib/utils";
@@ -77,13 +78,16 @@ export const POST = handle(async (req: Request) => {
   const date = parseDateOnly(input.date)!;
   const dueDate = input.dueDate ? parseDateOnly(input.dueDate) : null;
   if (dueDate && dueDate < date) return jsonError("Due date cannot be before the invoice date");
+  const gross = input.lines.reduce((sum, line) => sum + line.qty * line.rate, 0);
+  if ((input.discount ?? 0) > gross) return jsonError("Discount cannot be more than the subtotal");
 
   let invoice: Awaited<ReturnType<typeof db.invoice.create>> | null = null;
   for (let attempt = 0; attempt < 4 && !invoice; attempt++) {
     try {
       invoice = await db.$transaction(async (tx) => {
-        const existing = await tx.invoice.findMany({ where: { companyId: session.companyId }, select: { number: true } });
-        const number = nextInvoiceNumber(date, billing.invoicePrefix, existing.map((item) => item.number));
+        // Drafts get a placeholder; the GST series number is taken when the
+        // invoice is issued, so deleted drafts never leave gaps or reuse numbers.
+        const number = `DRAFT-${randomBytes(4).toString("hex").toUpperCase()}`;
         const invoice = await tx.invoice.create({
           data: {
             companyId: session.companyId, clientId: client.id, number, date, dueDate,

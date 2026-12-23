@@ -289,7 +289,8 @@ model User {
   updatedAt           DateTime             @updatedAt
 
   notifications     Notification[]
-  contractorAccount Contractor?    @relation("ContractorAccount")
+  contractorAccount Contractor?        @relation("ContractorAccount")
+  pushSubscriptions PushSubscription[]
 
   @@index([companyId, pinHash])
 }
@@ -1095,17 +1096,51 @@ model Announcement {
 }
 
 model Notification {
-  id        String   @id @default(cuid())
+  id        String    @id @default(cuid())
   userId    String
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   title     String
   body      String?
-  type      String   @default("INFO")
+  type      String    @default("INFO")
   link      String?
-  isRead    Boolean  @default(false)
-  createdAt DateTime @default(now())
+  isRead    Boolean   @default(false)
+  createdAt DateTime  @default(now())
+  /// Set once the web-push dispatcher has handled it (sent or skipped).
+  pushedAt  DateTime?
 
   @@index([userId, isRead, createdAt])
+  @@index([pushedAt, createdAt])
+}
+
+/// A browser's Web Push subscription. Endpoints are bearer capabilities: they
+/// are never returned to clients and are removed when the push service says
+/// they expired (404/410).
+model PushSubscription {
+  id         String    @id @default(cuid())
+  userId     String
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  endpoint   String    @unique
+  p256dh     String
+  auth       String
+  userAgent  String?
+  createdAt  DateTime  @default(now())
+  lastUsedAt DateTime?
+
+  @@index([userId])
+}
+
+/// Replay protection for client retries (offline queue): the first response
+/// to a key is stored and returned again for repeats.
+model IdempotencyKey {
+  id        String   @id @default(cuid())
+  key       String   @unique
+  userId    String?
+  path      String
+  status    Int?
+  body      String?
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
 }
 
 model Document {

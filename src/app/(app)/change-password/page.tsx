@@ -1,12 +1,10 @@
 "use client";
 
 import { useState } from "react";
-import { useRouter } from "next/navigation";
 import { post } from "@/lib/client";
 import { Card, Field } from "@/components/ui";
 
 export default function ChangePasswordPage() {
-  const router = useRouter();
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirm, setConfirm] = useState("");
@@ -20,8 +18,9 @@ export default function ChangePasswordPage() {
     setError(null);
     try {
       await post("/api/auth/password", { currentPassword, newPassword });
-      router.replace("/dashboard");
-      router.refresh();
+      // Full page load: while the password change was pending, the router
+      // cached every prefetched page as "redirect to /change-password".
+      window.location.replace("/dashboard");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not change password");
       setBusy(false);
@@ -32,7 +31,7 @@ export default function ChangePasswordPage() {
     <div className="mx-auto max-w-lg space-y-4">
       <div>
         <h1 className="text-xl font-bold text-slate-800">Change password</h1>
-        <p className="text-sm text-slate-500">Signing in with a temporary password? Set your own before continuing.</p>
+        <p className="text-sm text-slate-500">Set a new password. If you signed in with a temporary password, do this before continuing. Other signed-in devices are signed out.</p>
       </div>
       <Card title="Change your password" subtitle="Use at least 12 characters with upper/lowercase letters and a number.">
         <form className="space-y-4" onSubmit={submit}>

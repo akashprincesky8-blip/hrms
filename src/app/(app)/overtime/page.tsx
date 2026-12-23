@@ -15,6 +15,7 @@ interface OtLog {
   multiplier: string | number;
   status: string;
   reason: string | null;
+  own?: boolean;
   employee?: { firstName: string; lastName: string; employeeCode: string };
   shiftType?: { name: string } | null;
 }
@@ -191,12 +192,15 @@ export default function OvertimePage() {
               <tbody className="divide-y divide-slate-50">
                 {logs.map((l) => (
                   <tr key={l.id} className="hover:bg-slate-50/60">
-                    {isApprover && <td className="td font-medium">{l.employee?.firstName} {l.employee?.lastName}</td>}
+                    {isApprover && <td className="td font-medium">{l.own ? "You" : <>{l.employee?.firstName} {l.employee?.lastName}</>}</td>}
                     <td className="td">{fmtDate(l.date)}</td>
                     <td className="td"><Badge tone={l.otType === "HOLIDAY" || l.otType === "WEEK_OFF" ? "brand" : "slate"}>{l.otType}</Badge></td>
-                    <td className="td font-medium">{l.actualMinutes || l.plannedMinutes || 0}m</td>
+                    <td className="td font-medium">{l.actualMinutes ? `${l.actualMinutes}m` : l.plannedMinutes ? <span title="Requested in advance; filled in from your punches at checkout">{l.plannedMinutes}m planned</span> : "0m"}</td>
                     <td className="td">{Number(l.multiplier)}x</td>
-                    <td className="td"><Badge tone={statusTone(l.status)}>{l.status}</Badge></td>
+                    <td className="td">
+                      <Badge tone={statusTone(l.status)}>{l.status}</Badge>
+                      {l.own && isApprover && (l.status === "PENDING" || l.status === "AUTO_DRAFT") && <span className="ml-1 text-[11px] text-slate-500">waiting for review</span>}
+                    </td>
                     <td className="td max-w-[180px] truncate text-xs text-slate-500">{l.reason ?? "—"}</td>
                   </tr>
                 ))}

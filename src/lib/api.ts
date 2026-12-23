@@ -1,5 +1,7 @@
 import { getFreshSession, getPunchSession, TERMINAL_COOKIE } from "./auth";
 import { logError } from "./logger";
+import { db } from "./db";
+import { dispatchPendingPush } from "./push";
 import type { Role } from "@prisma/client";
 
 export { ApiError } from "./errors";
@@ -73,16 +75,63 @@ function originAllowed(req: Request): boolean {
   return originHost === req.headers.get("host") || (!!forwardedHost && originHost === forwardedHost);
 }
 
+const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{16,80}$/;
+
+/**
+ * Run a write once per Idempotency-Key. The offline queue retries a request
+ * whose response was lost; the repeat gets the stored first response instead
+ * of creating a second leave request or claim. Server errors (5xx) are not
+ * stored, so they can be retried.
+ */
+async function once(req: Request, key: string, run: () => Promise<Response>): Promise<Response> {
+  const path = new URL(req.url).pathname;
+  // Keys only need to outlive the offline queue's retry window.
+  if (Math.random() < 0.02) await db.idempotencyKey.deleteMany({ where: { createdAt: { lt: new Date(Date.now() - 7 * 86400000) } } });
+  try {
+    await db.idempotencyKey.create({ data: { key, path } });
+  } catch (error) {
+    if ((error as { code?: string }).code !== "P2002") throw error;
+    const seen = await db.idempotencyKey.findUnique({ where: { key } });
+    if (!seen || seen.path !== path) return Response.json({ error: "This request key was already used" }, { status: 409 });
+    if (seen.status == null) return Response.json({ error: "This request is still being processed" }, { status: 409 });
+    return new Response(seen.body, { status: seen.status, headers: { "Content-Type": "application/json", "Idempotent-Replay": "true" } });
+  }
+  let response: Response;
+  try {
+    response = await run();
+  } catch (error) {
+    await db.idempotencyKey.deleteMany({ where: { key } });
+    throw error;
+  }
+  if (response.status >= 500 || !(response.headers.get("content-type") ?? "").includes("json")) {
+    await db.idempotencyKey.deleteMany({ where: { key } });
+    return response;
+  }
+  const body = await response.clone().text();
+  await db.idempotencyKey.update({ where: { key }, data: { status: response.status, body } });
+  return response;
+}
+
 export function handle<Ctx = unknown>(fn: Handler<Ctx>) {
   return async (req: Request, ctx: Ctx): Promise<Response> => {
     try {
       if (!originAllowed(req)) return Response.json({ error: "Cross-origin request rejected" }, { status: 403 });
-      return await fn(req, ctx);
+      if (req.method === "GET" || req.method === "HEAD") return await fn(req, ctx);
+      const key = req.headers.get("idempotency-key");
+      const response = key && IDEMPOTENCY_KEY.test(key) ? await once(req, key, () => fn(req, ctx)) : await fn(req, ctx);
+      // Writes may have queued notifications: push them now that they committed.
+      if (response.status < 400) void dispatchPendingPush();
+      return response;
     } catch (err) {
       if (err instanceof Error && err.message.includes("HRMS_PAYROLL_PERIOD_LOCKED")) return Response.json({ error: "This payroll period is processing or completed" }, { status: 409 });
       if (err instanceof ApiError) return Response.json({ error: err.message }, { status: err.status });
       const prismaCode = typeof err === "object" && err !== null && "code" in err ? String((err as { code: unknown }).code) : undefined;
-      if (prismaCode === "P2002") return Response.json({ error: "That value already exists" }, { status: 409 });
+      if (prismaCode === "P2002") {
+        // Name the clashing field(s), e.g. "code" or "title", minus the tenant key.
+        const target = (err as { meta?: { target?: unknown } }).meta?.target;
+        const fields = (Array.isArray(target) ? target.map(String) : typeof target === "string" ? [target] : []).filter((f) => f !== "companyId");
+        return Response.json({ error: fields.length ? `That ${fields.join(" / ")} already exists` : "That value already exists" }, { status: 409 });
+      }
       if (prismaCode === "P2034") return Response.json({ error: "This record changed while you were editing; reload and try again" }, { status: 409 });
       if (prismaCode === "P2025") return Response.json({ error: "Record not found" }, { status: 404 });
       logError("api", err, { path: req.url });

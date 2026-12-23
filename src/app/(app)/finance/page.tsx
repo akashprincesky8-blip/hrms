@@ -16,7 +16,7 @@ export default function Finance(){
  {data&&<fieldset disabled={busy} className="min-w-0 space-y-4">
  <div className="flex flex-wrap gap-2">{(['expenses','advances','cash'] as const).filter(t=>data.admin||t!=='cash').map(t=><button key={t} onClick={()=>{setTab(t);setFilter('')}} className={tab===t?'btn-primary':'btn-secondary'}>{t==='cash'?'Petty cash':t==='expenses'?'Expense claims':'Salary advances'}</button>)}</div>
  <Card title={action==='cash'?`Separate cash ledger · balance ${fmtMoney(data.balance)}`:action==='expense'?'Submit reimbursement':'Request salary advance'}>
- <Entry key={tab} label={action==='cash'?'Submit voucher':'Send for approval'} submit={v=>save({...v,action,amount:Number(v.amount)})}>
+ <Entry key={tab} label={action==='cash'?'Submit voucher':'Send for approval'} submit={v=>save({...v,action,amount:Number(v.amount)},action==='cash'?'Petty cash voucher':action==='advance'?'Advance request':'Expense claim')}>
  {action==='cash'&&<><Input label="Voucher number" name="voucher"/><Input label="Cash movement" name="direction" options={[{value:'IN',label:'Received'},{value:'OUT',label:'Spent'}]}/></>}
  {action!=='advance'&&<><Input label="Date" type="date" name="date" initial={todayISO()}/><Input label="Category" name="category"/></>}
  <Input label="Amount (₹)" type="number" name="amount"/><Input label="Purpose" name="reason"/></Entry></Card>

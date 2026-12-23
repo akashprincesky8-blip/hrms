@@ -9,7 +9,7 @@ import PDFDocument from "pdfkit";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
 import { getBillingConfig } from "@/lib/billing-server";
-import { amountInWordsINR } from "@/lib/billing";
+import { amountInWordsINR, clientStateCode, stateCodeFromGstin } from "@/lib/billing";
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -34,14 +34,17 @@ export const GET = handle<Ctx>(async (_req, ctx) => {
 
   const billing = await getBillingConfig(session.companyId);
   const company = await db.company.findUnique({ where: { id: session.companyId }, select: { name: true } });
-  const isIntra = Number(invoice.cgst) > 0 || (!Number(invoice.igst) && (billing.companyStateCode ?? "") === "27");
+  // Same rule the invoice was computed with: supplier state vs place of supply.
+  const companyState = billing.companyStateCode ?? stateCodeFromGstin(billing.companyGstin);
+  const placeOfSupply = clientStateCode(invoice.client);
+  const isIntra = Number(invoice.igst) > 0 ? false : Number(invoice.cgst) > 0 ? true : !companyState || !placeOfSupply || companyState === placeOfSupply;
 
   const doc = new PDFDocument({ size: "A4", margin: 40 });
   const pdf = await new Promise<Buffer>((resolve) => {
     const chunks: Buffer[] = [];
     doc.on("data", (chunk: Buffer) => chunks.push(chunk));
     doc.on("end", () => resolve(Buffer.concat(chunks)));
-    drawInvoice(doc, invoice, billing, company?.name || "Nypun HRMS", isIntra);
+    drawInvoice(doc, invoice, billing, company?.name || "Nypun HRMS", isIntra, placeOfSupply);
     doc.end();
   });
 
@@ -87,6 +90,7 @@ function drawInvoice(
   billing: { companyGstin?: string; companyStateCode?: string; companyAddress?: string; companyBank?: string; termsText?: string },
   companyName: string,
   isIntra: boolean,
+  placeOfSupply: string | null,
 ) {
   const L = 40;
   const R = 555;
@@ -204,7 +208,7 @@ function drawInvoice(
   // Amount in words + tax basis note
   doc.font("Helvetica-Bold").fontSize(8.5).text("Amount in words: ", L, y, { continued: true }).font("Helvetica").text(amountInWordsINR(Number(invoice.total)));
   y = doc.y + 3;
-  doc.font("Helvetica-Oblique").fontSize(7.5).text(`Tax charged on ${isIntra ? "intra-state (CGST + SGST)" : "inter-state (IGST)"} basis.`, L, y);
+  doc.font("Helvetica-Oblique").fontSize(7.5).text(`Place of supply: ${placeOfSupply ? `${invoice.client.state ?? "State"} (${placeOfSupply})` : "not recorded"}. Tax charged on ${isIntra ? "intra-state (CGST + SGST)" : "inter-state (IGST)"} basis.`, L, y);
   y = doc.y + 8;
 
   if (billing.companyBank) {

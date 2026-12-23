@@ -35,20 +35,23 @@ type Invoice = { id: string; contractorId: string; number: string; month: string
 function SupplierInvoices({ contractorId, month }: { contractorId: string; month: string }) {
   const [list, setList] = useState<Invoice[]>([]);
   const [admin, setAdmin] = useState(false);
+  const [me, setMe] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [reload, setReload] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
-    api<{ invoices: Invoice[]; rows: { id: string; name: string; paid: boolean }[]; admin: boolean }>(`/api/contractors/invoices?${new URLSearchParams({ month, id: contractorId })}`, { signal: controller.signal })
-      .then((data) => { if (!controller.signal.aborted) { setList(data.invoices); setAdmin(data.admin); } })
+    api<{ invoices: Invoice[]; rows: { id: string; name: string; paid: boolean }[]; admin: boolean; sub: string }>(`/api/contractors/invoices?${new URLSearchParams({ month, id: contractorId })}`, { signal: controller.signal })
+      .then((data) => { if (!controller.signal.aborted) { setList(data.invoices); setAdmin(data.admin); setMe(data.sub); } })
       .catch((e) => { if (!controller.signal.aborted) setError(e.message); });
     return () => controller.abort();
   }, [contractorId, month, reload]);
   async function act(payload: object) {
     setError(""); setNotice("");
-    try { await post("/api/contractors/invoices", payload); setNotice("Invoice updated."); setReload((n) => n + 1); }
-    catch (e) { setError(e instanceof Error ? e.message : "Update failed"); }
+    const action = (payload as { action?: string }).action;
+    const done = action === "create" ? "Invoice recorded — waiting for an administrator's review." : action === "review" ? "Invoice approved." : action === "pay" ? "Payment recorded." : "Invoice updated.";
+    try { await post("/api/contractors/invoices", payload); setNotice(done); setReload((n) => n + 1); return true; }
+    catch (e) { setError(e instanceof Error ? e.message : "Update failed"); return false; }
   }
   const digits = (v: string) => Number(v).toLocaleString("en-IN", { maximumFractionDigits: 2 });
   return <Card title="Supplier invoices" subtitle="Separate from employee pay. GST needs a verified intra-state GSTIN, licence and paid employee payroll. No payment is sent from here.">
@@ -59,7 +62,7 @@ function SupplierInvoices({ contractorId, month }: { contractorId: string; month
       {!list.length && <tr><td className="td text-slate-500" colSpan={8}>No supplier invoices recorded for this provider.</td></tr>}
     </tbody></table></div>
     <details className="mt-3 text-sm"><summary className="cursor-pointer font-medium">Record a provider invoice</summary>
-      <form className="mt-2 grid items-end gap-2 sm:grid-cols-3" onSubmit={async (e) => { e.preventDefault(); const fd = new FormData(e.currentTarget); await act({ action: "create", contractorId, month, number: fd.get("number"), date: fd.get("date"), taxable: Number(fd.get("taxable")), gst: Number(fd.get("gst")), other: Number(fd.get("other") || 0) }); (e.target as HTMLFormElement).reset(); }}>
+      <form className="mt-2 grid items-end gap-2 sm:grid-cols-3" onSubmit={async (e) => { e.preventDefault(); const form = e.currentTarget; const fd = new FormData(form); if (await act({ action: "create", contractorId, month, number: fd.get("number"), date: fd.get("date"), taxable: Number(fd.get("taxable")), gst: Number(fd.get("gst")), other: Number(fd.get("other") || 0) })) form.reset(); }}>
         <Field label="Provider invoice number"><input name="number" required maxLength={60} className="input" /></Field>
         <Field label="Invoice date"><input name="date" required type="date" className="input" /></Field>
         <Field label="Taxable value (₹)"><input name="taxable" required type="number" step="0.01" min="0" className="input" /></Field>
@@ -67,11 +70,13 @@ function SupplierInvoices({ contractorId, month }: { contractorId: string; month
         <Field label="Other charges (₹)"><input name="other" defaultValue="0" type="number" step="0.01" min="0" className="input" /></Field>
         <button className="btn-primary">Record invoice</button>
       </form></details>
-    {list.some((r) => r.status !== "PAID") && <div className="mt-3 grid gap-2">{list.filter((r) => r.status !== "PAID").map((r) => <form key={r.id} className="flex flex-wrap items-end gap-2 rounded-lg bg-slate-50 p-2 text-sm" onSubmit={async (e) => { e.preventDefault(); const fd = new FormData(e.currentTarget); const note = String(fd.get("note") || ""); if (r.status === "PENDING") { if (!admin) return setError("Only an administrator can review this invoice"); await act({ action: "review", id: r.id, approve: true, note: note || "Verified" }); } else await act({ action: "pay", id: r.id, reference: String(fd.get("reference")), paidOn: String(fd.get("paidOn")) }); }}>
+    {(() => { const actionable = list.filter((r) => admin && (r.status === "APPROVED" || (r.status === "PENDING" && r.preparedBy !== me))); const waiting = list.filter((r) => r.status === "PENDING" && !actionable.includes(r)); return <>
+    {waiting.length > 0 && <p className="mt-3 text-xs text-slate-500">{waiting.map((r) => r.number).join(", ")} — waiting for review by an administrator other than the one who recorded it.</p>}
+    {actionable.length > 0 && <div className="mt-3 grid gap-2">{actionable.map((r) => <form key={r.id} className="flex flex-wrap items-end gap-2 rounded-lg bg-slate-50 p-2 text-sm" onSubmit={async (e) => { e.preventDefault(); const fd = new FormData(e.currentTarget); const note = String(fd.get("note") || ""); if (r.status === "PENDING") { if (!admin) return setError("Only an administrator can review this invoice"); await act({ action: "review", id: r.id, approve: true, note: note || "Verified" }); } else await act({ action: "pay", id: r.id, reference: String(fd.get("reference")), paidOn: String(fd.get("paidOn")) }); }}>
       <span className="font-medium">{r.number} · {r.status}</span>
       {r.status === "PENDING" ? <Field label="Review note"><input name="note" className="input" minLength={3} required /></Field> : <><Field label="Bank reference"><input name="reference" required minLength={3} className="input" /></Field><Field label="Paid on"><input name="paidOn" type="date" required className="input" /></Field></>}
       <button className="btn-secondary">{r.status === "PENDING" ? "Approve invoice" : "Record payment"}</button>
-    </form>)}</div>}
+    </form>)}</div>}</>; })()}
   </Card>;
 }
 
@@ -126,6 +131,7 @@ export default function Contractors() {
       setId(result.id);
       setReload((n) => n + 1);
       setMessage("Contractor records updated.");
+      window.dispatchEvent(new Event("hrms:contractors-changed"));
     } catch (e) {
       setError(e instanceof Error ? e.message : "Update failed");
     } finally {

@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Save, Plus, Trash2, Building2, Cake, Megaphone, BadgeCheck, Sparkles, KeyRound, MapPin, Pencil, CalendarDays, LocateFixed } from "lucide-react";
 import { api, patch, post, del } from "@/lib/client";
+import { ALLOWED_GST_RATES, LEGACY_GST_RATES } from "@/lib/billing";
 import { Card, Spinner, Field, Modal, EmptyState } from "@/components/ui";
 import BiometricsPanel from "@/components/biometrics-panel";
 import TerminalPinsPanel from "@/components/terminal-pins-panel";
@@ -62,7 +63,11 @@ export default function SettingsPage() {
   const [billing, setBilling] = useState<Billing>({});
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [msg, setMsg] = useState<string | null>(null);
+  const [msg, setMsgState] = useState<string | null>(null);
+  const [err, setErrState] = useState<string | null>(null);
+  // One banner at a time: green for success, red for errors.
+  const setMsg = (text: string | null) => { setMsgState(text); setErrState(null); };
+  const setErr = (text: string | null) => { setErrState(text); setMsgState(null); };
   const [resetLogin, setResetLogin] = useState<{ email: string; password: string } | null>(null);
 
   // Org data
@@ -85,8 +90,10 @@ export default function SettingsPage() {
   // New-item modals
   const [orgModal, setOrgModal] = useState<"DEPARTMENT" | "DESIGNATION" | null>(null);
   const [orgForm, setOrgForm] = useState({ name: "", code: "", level: 1 });
+  const [orgEditId, setOrgEditId] = useState<string | null>(null);
   const [holidayOpen, setHolidayOpen] = useState(false);
   const [holidayForm, setHolidayForm] = useState({ name: "", date: "", isPaid: true });
+  const [holidayEditId, setHolidayEditId] = useState<string | null>(null);
   const [announceOpen, setAnnounceOpen] = useState(false);
   const [announceForm, setAnnounceForm] = useState({ title: "", body: "" });
   const [modalMsg, setModalMsg] = useState<string | null>(null);
@@ -135,7 +142,7 @@ export default function SettingsPage() {
       }
       setMsg(null);
     } catch (e) {
-      setMsg(e instanceof Error ? e.message : "Failed to load");
+      setErr(e instanceof Error ? e.message : "Failed to load");
     }
     setLoading(false);
   }, []);
@@ -151,7 +158,7 @@ export default function SettingsPage() {
       await patch("/api/settings", { name: companyName, timezone, enforceGeoFence, weekOffDay, otRules: ot, lateRules: late, payrollRules: payroll, billing });
       setMsg("Settings saved. Rule engines apply to all new punches immediately.");
     } catch (e) {
-      setMsg(e instanceof Error ? e.message : "Failed to save");
+      setErr(e instanceof Error ? e.message : "Failed to save");
     }
     setSaving(false);
   }
@@ -160,9 +167,12 @@ export default function SettingsPage() {
     if (!orgModal) return;
     setModalMsg(null);
     try {
-      await post("/api/departments", orgModal === "DEPARTMENT"
+      const body = orgModal === "DEPARTMENT"
         ? { kind: "DEPARTMENT", name: orgForm.name, code: orgForm.code || orgForm.name.slice(0, 5).toUpperCase() }
-        : { kind: "DESIGNATION", name: orgForm.name, level: orgForm.level });
+        : { kind: "DESIGNATION", name: orgForm.name, level: orgForm.level };
+      if (orgEditId) await patch("/api/departments", { ...body, id: orgEditId });
+      else await post("/api/departments", body);
+      setOrgEditId(null);
       setOrgModal(null);
       setOrgForm({ name: "", code: "", level: 1 });
       const org = await api<{ departments: Dept[]; designations: Designation[] }>("/api/departments");
@@ -173,21 +183,43 @@ export default function SettingsPage() {
     }
   }
 
+  function openOrg(kind: "DEPARTMENT" | "DESIGNATION", item?: { id: string; name: string; code?: string; level?: number }) {
+    setModalMsg(null);
+    setOrgEditId(item?.id ?? null);
+    setOrgForm({ name: item?.name ?? "", code: item?.code ?? "", level: item?.level ?? 1 });
+    setOrgModal(kind);
+  }
+
+  async function removeOrg(kind: "DEPARTMENT" | "DESIGNATION", id: string, name: string) {
+    if (!window.confirm(`Delete ${kind === "DEPARTMENT" ? "department" : "designation"} "${name}"?`)) return;
+    try {
+      await del(`/api/departments?kind=${kind}&id=${id}`);
+      const org = await api<{ departments: Dept[]; designations: Designation[] }>("/api/departments");
+      setDepartments(org.departments);
+      setDesignations(org.designations);
+      setMsg(`${name} deleted`);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Failed to delete");
+    }
+  }
+
   async function loadHolidays(year: number) {
     try {
       const hol = await api<{ holidays: Holiday[]; year: number }>(`/api/holidays?year=${year}`);
       setHolidays(hol.holidays);
       setHolidayYear(hol.year);
     } catch (e) {
-      setMsg(e instanceof Error ? e.message : "Failed to load holidays");
+      setErr(e instanceof Error ? e.message : "Failed to load holidays");
     }
   }
 
   async function createHoliday() {
     setModalMsg(null);
     try {
-      await post("/api/holidays", holidayForm);
+      if (holidayEditId) await patch("/api/holidays", { ...holidayForm, id: holidayEditId });
+      else await post("/api/holidays", holidayForm);
       setHolidayOpen(false);
+      setHolidayEditId(null);
       setHolidayForm({ name: "", date: "", isPaid: true });
       // Show the year the new holiday falls in (next year's holidays are
       // usually added in December).
@@ -217,7 +249,7 @@ export default function SettingsPage() {
       if (kind === "holiday") setHolidays((h) => h.filter((x) => x.id !== id));
       else setAnnouncements((a) => a.filter((x) => x.id !== id));
     } catch (e) {
-      setMsg(e instanceof Error ? e.message : "Failed to remove");
+      setErr(e instanceof Error ? e.message : "Failed to remove");
     }
   }
 
@@ -272,7 +304,7 @@ export default function SettingsPage() {
       await del(`/api/locations?id=${l.id}`);
       setLocations((all) => all.filter((x) => x.id !== l.id));
     } catch (e) {
-      setMsg(e instanceof Error ? e.message : "Failed to delete");
+      setErr(e instanceof Error ? e.message : "Failed to delete");
     }
   }
 
@@ -304,7 +336,7 @@ export default function SettingsPage() {
       await del(`/api/leave/types?id=${t.id}`);
       setLeaveTypes((all) => all.filter((x) => x.id !== t.id));
     } catch (e) {
-      setMsg(e instanceof Error ? e.message : "Failed to delete");
+      setErr(e instanceof Error ? e.message : "Failed to delete");
     }
   }
 
@@ -331,7 +363,7 @@ export default function SettingsPage() {
       setUsers((current) => current.map((user) => user.id === userId ? { ...user, ...result.user } : user));
       if (result.temporaryPassword) setResetLogin({ email: result.user.email, password: result.temporaryPassword });
     } catch (error) {
-      setMsg(error instanceof Error ? error.message : "Could not update user");
+      setErr(error instanceof Error ? error.message : "Could not update user");
     }
   }
 
@@ -356,6 +388,7 @@ export default function SettingsPage() {
       </div>
 
       {msg && <p className="rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{msg}</p>}
+      {err && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{err}</p>}
 
       <Card title="Company">
         <div className="grid gap-3 sm:grid-cols-2">
@@ -387,8 +420,8 @@ export default function SettingsPage() {
           subtitle="Used across employees, filters and reporting"
           action={
             <div className="flex gap-2">
-              <button className="btn-secondary !px-3 !py-1.5" onClick={() => { setOrgForm({ name: "", code: "", level: 1 }); setOrgModal("DESIGNATION"); }}><BadgeCheck size={14} /> Add designation</button>
-              <button className="btn-primary !px-3 !py-1.5" onClick={() => { setOrgForm({ name: "", code: "", level: 1 }); setOrgModal("DEPARTMENT"); }}><Plus size={14} /> Add department</button>
+              <button className="btn-secondary !px-3 !py-1.5" onClick={() => openOrg("DESIGNATION")}><BadgeCheck size={14} /> Add designation</button>
+              <button className="btn-primary !px-3 !py-1.5" onClick={() => openOrg("DEPARTMENT")}><Plus size={14} /> Add department</button>
             </div>
           }
         >
@@ -404,6 +437,8 @@ export default function SettingsPage() {
                       <Building2 size={12} className="text-brand-500" />
                       <b>{d.name}</b>
                       <span className="text-slate-400">{d._count.employees} · {d.code}</span>
+                      <button onClick={() => openOrg("DEPARTMENT", { id: d.id, name: d.name, code: d.code })} className="rounded p-0.5 text-slate-400 hover:text-slate-700" aria-label={`Edit ${d.name}`}><Pencil size={12} /></button>
+                      <button onClick={() => removeOrg("DEPARTMENT", d.id, d.name)} className="rounded p-0.5 text-slate-400 hover:text-red-600" aria-label={`Delete ${d.name}`}><Trash2 size={12} /></button>
                     </span>
                   ))}
                 </div>
@@ -419,6 +454,8 @@ export default function SettingsPage() {
                     <span key={d.id} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1 text-xs">
                       <b>{d.title}</b>
                       <span className="text-slate-400">L{d.level}</span>
+                      <button onClick={() => openOrg("DESIGNATION", { id: d.id, name: d.title, level: d.level })} className="rounded p-0.5 text-slate-400 hover:text-slate-700" aria-label={`Edit ${d.title}`}><Pencil size={12} /></button>
+                      <button onClick={() => removeOrg("DESIGNATION", d.id, d.title)} className="rounded p-0.5 text-slate-400 hover:text-red-600" aria-label={`Delete ${d.title}`}><Trash2 size={12} /></button>
                     </span>
                   ))}
                 </div>
@@ -451,7 +488,7 @@ export default function SettingsPage() {
                   <div className="min-w-0">
                     <p className="text-sm font-medium text-slate-700">{l.name}</p>
                     {l.address && <p className="truncate text-[11px] text-slate-500">{l.address}</p>}
-                    <p className="text-[11px] text-slate-400">
+                    <p className="text-[11px] text-slate-500">
                       {l.hasGeoFence ? `${l.geoLat?.toFixed(4)}, ${l.geoLng?.toFixed(4)} · ${l.geoFenceRadiusM} m radius` : "No coordinates — geo-fence not applied"} · {l.employeeCount} employee{l.employeeCount === 1 ? "" : "s"}
                     </p>
                   </div>
@@ -507,7 +544,7 @@ export default function SettingsPage() {
               </table>
             </div>
           )}
-          <p className="mt-2 text-[11px] text-slate-400">Changes apply to balances opened after the change; existing balances keep their values.</p>
+          <p className="mt-2 text-[11px] text-slate-500">Changes apply to balances opened after the change; existing balances keep their values.</p>
         </Card>
       )}
 
@@ -521,7 +558,7 @@ export default function SettingsPage() {
               <select className="input !w-24 !py-1.5" aria-label="Holiday year" value={holidayYear} onChange={(e) => loadHolidays(Number(e.target.value))}>
                 {[holidayYear - 1, holidayYear, holidayYear + 1].map((y) => <option key={y} value={y}>{y}</option>)}
               </select>
-              <button className="btn-primary !px-3 !py-1.5" onClick={() => { setHolidayForm({ name: "", date: "", isPaid: true }); setHolidayOpen(true); }}>
+              <button className="btn-primary !px-3 !py-1.5" onClick={() => { setModalMsg(null); setHolidayEditId(null); setHolidayForm({ name: "", date: "", isPaid: true }); setHolidayOpen(true); }}>
                 <Cake size={14} /> Add holiday
               </button>
             </div>
@@ -535,11 +572,16 @@ export default function SettingsPage() {
                 <div key={h.id} className="flex items-center justify-between rounded-lg border border-slate-100 bg-slate-50 px-3 py-2">
                   <div>
                     <p className="text-sm font-medium text-slate-700">{h.name}</p>
-                    <p className="text-[11px] text-slate-400">{fmtDate(h.date)} · {h.isPaid ? "paid" : "unpaid"}{h.region ? ` · ${h.region}` : ""}</p>
+                    <p className="text-[11px] text-slate-500">{fmtDate(h.date)} · {h.isPaid ? "paid" : "unpaid"}{h.region ? ` · ${h.region}` : ""}</p>
                   </div>
-                  <button onClick={() => remove("holiday", h.id)} className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600" aria-label={`Remove ${h.name}`}>
-                    <Trash2 size={14} />
-                  </button>
+                  <div className="flex gap-0.5">
+                    <button onClick={() => { setModalMsg(null); setHolidayEditId(h.id); setHolidayForm({ name: h.name, date: String(h.date).slice(0, 10), isPaid: h.isPaid }); setHolidayOpen(true); }} className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700" aria-label={`Edit ${h.name}`}>
+                      <Pencil size={14} />
+                    </button>
+                    <button onClick={() => remove("holiday", h.id)} className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600" aria-label={`Remove ${h.name}`}>
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -566,7 +608,7 @@ export default function SettingsPage() {
             </p>
           </div>
         </Card>
-        <TerminalPinsPanel canManage={isAdmin} />
+        <TerminalPinsPanel canManage={isEditor} />
       </> : <>
 
       <Card title="Overtime engine" subtitle="Applies to every punch beyond the shift — the manufacturing-grade OT engine">
@@ -683,7 +725,7 @@ export default function SettingsPage() {
             </Field>
             <Field label="Default GST rate">
               <select className="input" value={billing.defaultGstRate ?? 18} onChange={(e) => setBilling({ ...billing, defaultGstRate: Number(e.target.value) as Billing["defaultGstRate"] })}>
-                {[0, 5, 12, 18, 28].map((r) => <option key={r} value={r}>{r}%</option>)}
+                {ALLOWED_GST_RATES.map((r) => <option key={r} value={r}>{r}%{LEGACY_GST_RATES.includes(r as 12 | 28) ? " (old slab)" : ""}</option>)}
               </select>
             </Field>
             <Field label="Invoice terms" hint="footer of the invoice PDF">
@@ -708,9 +750,14 @@ export default function SettingsPage() {
                   <p className="font-medium text-slate-700">{user.employee ? `${user.employee.firstName} ${user.employee.lastName}` : user.email}</p>
                   <p className="text-xs text-slate-400">{user.email}{user.mustChangePassword ? " · password change required" : ""}</p>
                 </div>
-                <select className="input !w-36" value={user.role} onChange={(e) => updateUser(user.id, { role: e.target.value })}>
-                  {["ADMIN", "HR", "MANAGER", "EMPLOYEE"].map((role) => <option key={role}>{role}</option>)}
-                </select>
+                {user.role === "CONTRACTOR" ? (
+                  // Provider logins are managed from Contractors → Provider logins.
+                  <span className="w-36 text-xs text-slate-500">Labour provider</span>
+                ) : (
+                  <select className="input !w-36" value={user.role} onChange={(e) => updateUser(user.id, { role: e.target.value })}>
+                    {["ADMIN", "HR", "MANAGER", "EMPLOYEE"].map((role) => <option key={role}>{role}</option>)}
+                  </select>
+                )}
                 <label className="flex items-center gap-1.5 text-xs text-slate-600"><input type="checkbox" checked={user.isActive} onChange={(e) => updateUser(user.id, { isActive: e.target.checked })} /> Active</label>
                 <button className="btn-secondary !px-2.5 !py-1.5" onClick={() => updateUser(user.id, { resetPassword: true })}>Reset password</button>
               </div>
@@ -751,8 +798,12 @@ export default function SettingsPage() {
         </Card>
       )}
 
+      </>}
+
+      {/* Modals live outside the section switch: the org-setup buttons above
+          the tabs open them from any section. */}
       {/* Dept / designation modal */}
-      <Modal open={!!orgModal} onClose={() => setOrgModal(null)} title={orgModal === "DEPARTMENT" ? "Add department" : "Add designation"}>
+      <Modal open={!!orgModal} onClose={() => setOrgModal(null)} title={`${orgEditId ? "Edit" : "Add"} ${orgModal === "DEPARTMENT" ? "department" : "designation"}`}>
         <div className="space-y-3">
           <Field label={orgModal === "DEPARTMENT" ? "Department name" : "Designation title"}>
             <input className="input" value={orgForm.name} onChange={(e) => setOrgForm({ ...orgForm, name: e.target.value })} placeholder={orgModal === "DEPARTMENT" ? "Production" : "Plant Manager"} />
@@ -769,7 +820,7 @@ export default function SettingsPage() {
           {modalMsg && <p className="text-xs text-red-600">{modalMsg}</p>}
           <div className="flex justify-end gap-2">
             <button className="btn-secondary" onClick={() => setOrgModal(null)}>Cancel</button>
-            <button className="btn-primary" onClick={createOrg} disabled={orgForm.name.length < 2}>Create</button>
+            <button className="btn-primary" onClick={createOrg} disabled={orgForm.name.length < 2}>{orgEditId ? "Save" : "Create"}</button>
           </div>
         </div>
       </Modal>
@@ -819,7 +870,7 @@ export default function SettingsPage() {
             <label className="flex items-center gap-2 text-sm text-slate-600"><input type="checkbox" checked={leaveTypeForm.isEncashable} onChange={(e) => setLeaveTypeForm({ ...leaveTypeForm, isEncashable: e.target.checked })} /> Encashable</label>
             <label className="flex items-center gap-2 text-sm text-slate-600"><input type="checkbox" checked={leaveTypeForm.requiresDocument} onChange={(e) => setLeaveTypeForm({ ...leaveTypeForm, requiresDocument: e.target.checked })} /> Needs document</label>
           </div>
-          <p className="text-[11px] text-slate-400">Unpaid leave is deducted as loss-of-pay in payroll.</p>
+          <p className="text-[11px] text-slate-500">Unpaid leave is deducted as loss-of-pay in payroll.</p>
           {modalMsg && <p className="text-xs text-red-600">{modalMsg}</p>}
           <div className="flex justify-end gap-2">
             <button className="btn-secondary" onClick={() => setLeaveTypeModal(null)}>Cancel</button>
@@ -829,7 +880,7 @@ export default function SettingsPage() {
       </Modal>
 
       {/* Holiday modal */}
-      <Modal open={holidayOpen} onClose={() => setHolidayOpen(false)} title="Add holiday">
+      <Modal open={holidayOpen} onClose={() => setHolidayOpen(false)} title={holidayEditId ? "Edit holiday" : "Add holiday"}>
         <div className="space-y-3">
           <Field label="Name"><input className="input" value={holidayForm.name} onChange={(e) => setHolidayForm({ ...holidayForm, name: e.target.value })} placeholder="Independence Day" /></Field>
           <Field label="Date"><input type="date" className="input" value={holidayForm.date} onChange={(e) => setHolidayForm({ ...holidayForm, date: e.target.value })} /></Field>
@@ -839,7 +890,7 @@ export default function SettingsPage() {
           {modalMsg && <p className="text-xs text-red-600">{modalMsg}</p>}
           <div className="flex justify-end gap-2">
             <button className="btn-secondary" onClick={() => setHolidayOpen(false)}>Cancel</button>
-            <button className="btn-primary" onClick={createHoliday} disabled={!holidayForm.name || !holidayForm.date}>Add</button>
+            <button className="btn-primary" onClick={createHoliday} disabled={!holidayForm.name || !holidayForm.date}>{holidayEditId ? "Save" : "Add"}</button>
           </div>
         </div>
       </Modal>
@@ -896,7 +947,6 @@ export default function SettingsPage() {
           </div>
         )}
       </Modal>
-      </>}
     </div>
   );
 }

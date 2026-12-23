@@ -78,7 +78,7 @@ export function AiAssistant({ role }: { role: string }) {
         onClick={() => setOpen((v) => !v)}
         aria-label={open ? "Close Nypun AI assistant" : "Open Nypun AI assistant"}
         className={cn(
-          "fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-full px-4 py-3 font-semibold text-white shadow-lg transition hover:scale-105",
+          "fixed bottom-[calc(env(safe-area-inset-bottom)+4.5rem)] right-4 z-50 flex items-center gap-2 md:bottom-5 md:right-5 rounded-full px-4 py-3 font-semibold text-white shadow-lg transition hover:scale-105",
           "bg-gradient-to-r from-brand-600 to-brand-700",
           open && "scale-95 opacity-90"
         )}
@@ -90,7 +90,7 @@ export function AiAssistant({ role }: { role: string }) {
       {/* Panel */}
       {open && (
         <div
-          className="fixed bottom-20 right-5 z-50 flex w-[min(92vw,380px)] flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl"
+          className="fixed bottom-[calc(env(safe-area-inset-bottom)+8.5rem)] right-4 z-50 flex max-h-[70dvh] w-[min(92vw,380px)] md:bottom-20 md:right-5 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl"
           style={{ height: "min(68vh, 540px)" }}
         >
           <div className="flex items-center gap-2.5 bg-gradient-to-r from-brand-700 to-brand-600 px-4 py-3 text-white">
