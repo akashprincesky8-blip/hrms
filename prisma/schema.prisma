@@ -201,28 +201,43 @@ model Company {
   invoices         Invoice[]
   tallySyncLogs    TallySyncLog[]
 
-  rolePermissions     RolePermission[]
-  approvalPolicies    ApprovalPolicy[]
-  approvalRequests    ApprovalRequest[]
-  approvalDelegations ApprovalDelegation[]
-  statutoryRules      StatutoryRule[]
-  separations         Separation[]
-  statusHistory       EmployeeStatusHistory[]
-  punchLogs           PunchLog[]
-  attendancePeriods   AttendancePeriod[]
-  attendanceFixes     AttendanceCorrection[]
-  shiftRotations      ShiftRotation[]
-  plantHolidays       PlantHoliday[]
-  salaryIncrements    SalaryIncrement[]
-  salaryHolds         SalaryHold[]
-  leaveEncashments    LeaveEncashment[]
-  statutoryFilings    StatutoryFiling[]
-  taxDeclarations     TaxDeclaration[]
-  form16s             Form16[]
-  benefitPlans        BenefitPlan[]
-  benefitEnrolments   BenefitEnrolment[]
-  canteenMeals        CanteenMeal[]
-  canteenConsumptions CanteenConsumption[]
+  rolePermissions      RolePermission[]
+  approvalPolicies     ApprovalPolicy[]
+  approvalRequests     ApprovalRequest[]
+  approvalDelegations  ApprovalDelegation[]
+  statutoryRules       StatutoryRule[]
+  separations          Separation[]
+  statusHistory        EmployeeStatusHistory[]
+  punchLogs            PunchLog[]
+  attendancePeriods    AttendancePeriod[]
+  attendanceFixes      AttendanceCorrection[]
+  shiftRotations       ShiftRotation[]
+  plantHolidays        PlantHoliday[]
+  salaryIncrements     SalaryIncrement[]
+  salaryHolds          SalaryHold[]
+  leaveEncashments     LeaveEncashment[]
+  statutoryFilings     StatutoryFiling[]
+  taxDeclarations      TaxDeclaration[]
+  form16s              Form16[]
+  benefitPlans         BenefitPlan[]
+  benefitEnrolments    BenefitEnrolment[]
+  canteenMeals         CanteenMeal[]
+  canteenConsumptions  CanteenConsumption[]
+  jobRequisitions      JobRequisition[]
+  interviews           Interview[]
+  offers               Offer[]
+  appraisalCycles      AppraisalCycle[]
+  trainingCertificates TrainingCertificate[]
+  trainingSessions     TrainingSession[]
+  assetRecoveries      AssetRecovery[]
+  disciplinaryCases    DisciplinaryCase[]
+  letterTemplates      LetterTemplate[]
+  issuedLetters        IssuedLetter[]
+  visitors             Visitor[]
+  visitorPasses        VisitorPass[]
+  vehiclePasses        VehiclePass[]
+  contractorLicences   ContractorLicence[]
+  contractorChallans   ContractorChallan[]
 }
 
 // Platform identities are separate from tenant users and have no tenant access.
@@ -289,7 +304,11 @@ model CompanySettings {
   billingJson   Json?
   biometricJson Json?
 
-  updatedAt DateTime @updatedAt
+  updatedAt       DateTime @updatedAt
+  /// Asset recovery rule: { minServiceMonths, belowServiceBasis, aboveServiceBasis, conditionFactors, maxRecoveryPercent }.
+  assetPolicyJson Json?
+  /// Expiry alert lead times in days per kind: { documents, certificates, licences }.
+  alertPolicyJson Json?
 }
 
 model User {
@@ -472,15 +491,19 @@ model Employee {
   incidentsReported SafetyIncident[]        @relation("IncidentReporter")
   expenseClaims     ExpenseClaim[]
 
-  createdAt           DateTime             @default(now())
-  updatedAt           DateTime             @updatedAt
-  salaryIncrements    SalaryIncrement[]
-  salaryHolds         SalaryHold[]
-  leaveEncashments    LeaveEncashment[]
-  taxDeclarations     TaxDeclaration[]
-  form16s             Form16[]
-  benefitEnrolments   BenefitEnrolment[]
-  canteenConsumptions CanteenConsumption[]
+  createdAt            DateTime              @default(now())
+  updatedAt            DateTime              @updatedAt
+  salaryIncrements     SalaryIncrement[]
+  salaryHolds          SalaryHold[]
+  leaveEncashments     LeaveEncashment[]
+  taxDeclarations      TaxDeclaration[]
+  form16s              Form16[]
+  benefitEnrolments    BenefitEnrolment[]
+  canteenConsumptions  CanteenConsumption[]
+  trainingCertificates TrainingCertificate[]
+  assetRecoveries      AssetRecovery[]
+  disciplinaryCases    DisciplinaryCase[]
+  issuedLetters        IssuedLetter[]
 
   @@unique([companyId, employeeCode])
   @@unique([companyId, email])
@@ -960,50 +983,86 @@ model JobOpening {
   isOpen       Boolean  @default(true)
   postedAt     DateTime @default(now())
 
-  applications JobApplication[]
+  applications  JobApplication[]
+  requisitionId String?
+  requisition   JobRequisition?  @relation(fields: [requisitionId], references: [id], onDelete: SetNull)
+  designationId String?
+  locationId    String?
+  closesOn      DateTime?        @db.Date
+  updatedAt     DateTime         @default(now()) @updatedAt
 }
 
 model JobApplication {
-  id            String     @id @default(cuid())
-  openingId     String
-  opening       JobOpening @relation(fields: [openingId], references: [id], onDelete: Cascade)
-  candidateName String
-  email         String
-  phone         String?
-  resumeUrl     String?
-  stage         String     @default("APPLIED") // APPLIED | SCREENING | INTERVIEW | OFFER | HIRED | REJECTED
-  rating        Int?
-  notes         String?
-  appliedAt     DateTime   @default(now())
+  id               String      @id @default(cuid())
+  openingId        String
+  opening          JobOpening  @relation(fields: [openingId], references: [id], onDelete: Cascade)
+  candidateName    String
+  email            String
+  phone            String?
+  resumeUrl        String?
+  stage            String      @default("APPLIED") // APPLIED | SCREENING | INTERVIEW | OFFER | HIRED | REJECTED
+  rating           Int?
+  notes            String?
+  appliedAt        DateTime    @default(now())
+  companyId        String?
+  source           String?
+  currentCtc       Decimal?    @db.Decimal(14, 2)
+  expectedCtc      Decimal?    @db.Decimal(14, 2)
+  noticeDays       Int?
+  resumeDocumentId String?
+  rejectReason     String?
+  employeeId       String?
+  updatedAt        DateTime    @default(now()) @updatedAt
+  interviews       Interview[]
+  offers           Offer[]
 }
 
 // ---------- Performance (module: roadmap phase 2) ----------
 
 model Goal {
-  id         String    @id @default(cuid())
-  employeeId String
-  title      String
-  kra        String? // key result area
-  weightage  Int       @default(20) // percent
-  target     String?
-  progress   Int       @default(0) // percent
-  dueDate    DateTime?
-  createdAt  DateTime  @default(now())
+  id           String    @id @default(cuid())
+  employeeId   String
+  title        String
+  kra          String? // key result area
+  weightage    Int       @default(20) // percent
+  target       String?
+  progress     Int       @default(0) // percent
+  dueDate      DateTime?
+  createdAt    DateTime  @default(now())
+  companyId    String?
+  cycleId      String?
+  appraisalId  String?
+  selfScore    Decimal?  @db.Decimal(5, 2)
+  managerScore Decimal?  @db.Decimal(5, 2)
+  status       String    @default("ACTIVE")
+  updatedAt    DateTime  @default(now()) @updatedAt
 }
 
 model Appraisal {
-  id            String   @id @default(cuid())
-  employeeId    String
-  cycleName     String
-  periodFrom    DateTime @db.Date
-  periodTo      DateTime @db.Date
-  selfRating    Decimal? @db.Decimal(4, 2)
-  managerRating Decimal? @db.Decimal(4, 2)
-  finalRating   Decimal? @db.Decimal(4, 2)
-  strengths     String?
-  improvements  String?
-  status        String   @default("DRAFT")
-  createdAt     DateTime @default(now())
+  id                      String    @id @default(cuid())
+  employeeId              String
+  cycleName               String
+  periodFrom              DateTime  @db.Date
+  periodTo                DateTime  @db.Date
+  selfRating              Decimal?  @db.Decimal(4, 2)
+  managerRating           Decimal?  @db.Decimal(4, 2)
+  finalRating             Decimal?  @db.Decimal(4, 2)
+  strengths               String?
+  improvements            String?
+  status                  String    @default("DRAFT")
+  createdAt               DateTime  @default(now())
+  companyId               String?
+  cycleId                 String?
+  managerUserId           String?
+  goalScore               Decimal?  @db.Decimal(5, 2)
+  competencyScore         Decimal?  @db.Decimal(5, 2)
+  scoreJson               Json?
+  recommendedIncrementPct Decimal?  @db.Decimal(6, 2)
+  incrementId             String?
+  approvalRequestId       String?
+  submittedAt             DateTime?
+  reviewedAt              DateTime?
+  updatedAt               DateTime  @default(now()) @updatedAt
 }
 
 // ---------- Skills & training (module: roadmap phase 2) ----------
@@ -1046,18 +1105,29 @@ model TrainingProgram {
   isMandatory Boolean  @default(false) // e.g. safety induction for the plant
   createdAt   DateTime @default(now())
 
-  assignments TrainingAssignment[]
+  assignments    TrainingAssignment[]
+  validityMonths Int?
+  skillId        String?
+  provider       String?
+  locationId     String?
+  isActive       Boolean              @default(true)
 }
 
 model TrainingAssignment {
-  id          String          @id @default(cuid())
-  programId   String
-  program     TrainingProgram @relation(fields: [programId], references: [id], onDelete: Cascade)
-  employeeId  String
-  employee    Employee        @relation(fields: [employeeId], references: [id], onDelete: Cascade)
-  dueDate     DateTime?
-  completedAt DateTime?
-  score       Decimal?        @db.Decimal(5, 2)
+  id                String          @id @default(cuid())
+  programId         String
+  program           TrainingProgram @relation(fields: [programId], references: [id], onDelete: Cascade)
+  employeeId        String
+  employee          Employee        @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  dueDate           DateTime?
+  completedAt       DateTime?
+  score             Decimal?        @db.Decimal(5, 2)
+  sessionId         String?
+  status            String          @default("ASSIGNED")
+  nominatedById     String?
+  approvalRequestId String?
+  attended          Boolean?
+  updatedAt         DateTime        @default(now()) @updatedAt
 
   @@unique([programId, employeeId])
 }
@@ -1093,18 +1163,33 @@ model Asset {
   isAssigned   Boolean   @default(false)
   createdAt    DateTime  @default(now())
 
-  assignments AssetAssignment[]
+  assignments        AssetAssignment[]
+  locationId         String?
+  assetTag           String?
+  purchaseCost       Decimal?          @db.Decimal(12, 2)
+  depreciationMethod String            @default("NONE")
+  usefulLifeMonths   Int?
+  salvageValue       Decimal?          @db.Decimal(12, 2)
+  status             String            @default("IN_STOCK")
+  condition          String?
+  updatedAt          DateTime          @default(now()) @updatedAt
 }
 
 model AssetAssignment {
-  id         String    @id @default(cuid())
-  assetId    String
-  asset      Asset     @relation(fields: [assetId], references: [id], onDelete: Cascade)
-  employeeId String
-  employee   Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
-  assignedAt DateTime  @default(now())
-  returnedAt DateTime?
-  condition  String?
+  id                 String    @id @default(cuid())
+  assetId            String
+  asset              Asset     @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  employeeId         String
+  employee           Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  assignedAt         DateTime  @default(now())
+  returnedAt         DateTime?
+  condition          String?
+  issuedById         String?
+  conditionAtIssue   String?
+  conditionAtReturn  String?
+  returnAcceptedById String?
+  acknowledgedAt     DateTime?
+  dueBackOn          DateTime? @db.Date
 }
 
 // ---------- Manufacturing suite (module: roadmap phase 3) ----------
@@ -1112,20 +1197,22 @@ model AssetAssignment {
 model Contractor {
   invoices       SupplierInvoice[]
   workers        ContractorWorker[]
-  id             String             @id @default(cuid())
+  id             String              @id @default(cuid())
   companyId      String
-  company        Company            @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  company        Company             @relation(fields: [companyId], references: [id], onDelete: Cascade)
   name           String
   licenseNo      String? // contract labour licence
   contactPerson  String?
   phone          String?
   complianceJson Json? // licence expiry, contract-labour compliance docs
-  isActive       Boolean            @default(true)
+  isActive       Boolean             @default(true)
   // Supplier-portal login. One provider = one user account, created by HR;
   // the contractor only ever sees its own workers.
-  userId         String?            @unique
-  user           User?              @relation("ContractorAccount", fields: [userId], references: [id], onDelete: SetNull)
-  createdAt      DateTime           @default(now())
+  userId         String?             @unique
+  user           User?               @relation("ContractorAccount", fields: [userId], references: [id], onDelete: SetNull)
+  createdAt      DateTime            @default(now())
+  licences       ContractorLicence[]
+  challans       ContractorChallan[]
 
   @@index([companyId, isActive])
 }
@@ -2464,4 +2551,496 @@ model CanteenConsumption {
 
   @@unique([employeeId, date, mealCode])
   @@index([companyId, date])
+}
+
+// ---------- Stage 4: industrial operations ----------
+
+enum RequisitionReason {
+  REPLACEMENT
+  NEW_POSITION
+  EXPANSION
+  TEMPORARY
+  OTHER
+}
+
+enum RequisitionStatus {
+  DRAFT
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+  FILLED
+  CLOSED
+}
+
+/// Manpower requisition: a position may be opened only against an approved one.
+model JobRequisition {
+  id                 String            @id @default(cuid())
+  companyId          String
+  company            Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  title              String
+  departmentId       String?
+  designationId      String?
+  locationId         String?
+  employmentType     EmploymentType    @default(PERMANENT)
+  headcount          Int               @default(1)
+  reason             RequisitionReason
+  reasonNote         String
+  replacesEmployeeId String?
+  budgetMonthlyMin   Decimal?          @db.Decimal(12, 2)
+  budgetMonthlyMax   Decimal?          @db.Decimal(12, 2)
+  neededBy           DateTime?         @db.Date
+  status             RequisitionStatus @default(DRAFT)
+  approvalRequestId  String?
+  requestedById      String
+  filledCount        Int               @default(0)
+  createdAt          DateTime          @default(now())
+  updatedAt          DateTime          @updatedAt
+  openings           JobOpening[]
+
+  @@index([companyId, status])
+}
+
+enum InterviewResult {
+  PENDING
+  PASS
+  FAIL
+  HOLD
+  NO_SHOW
+}
+
+model Interview {
+  id                String          @id @default(cuid())
+  companyId         String
+  company           Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  applicationId     String
+  application       JobApplication  @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  round             Int             @default(1)
+  mode              String          @default("IN_PERSON")
+  scheduledAt       DateTime
+  interviewerUserId String?
+  rating            Int?
+  feedback          String?
+  result            InterviewResult @default(PENDING)
+  createdById       String
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  @@index([applicationId])
+  @@index([companyId, scheduledAt])
+}
+
+enum OfferStatus {
+  DRAFT
+  PENDING
+  APPROVED
+  REJECTED
+  SENT
+  ACCEPTED
+  DECLINED
+  WITHDRAWN
+  EXPIRED
+  CONVERTED
+}
+
+model Offer {
+  id                String         @id @default(cuid())
+  companyId         String
+  company           Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  applicationId     String
+  application       JobApplication @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  designationId     String?
+  departmentId      String?
+  locationId        String?
+  structureId       String?
+  basicMonthly      Decimal        @db.Decimal(12, 2)
+  ctcAnnual         Decimal        @db.Decimal(14, 2)
+  joiningDate       DateTime       @db.Date
+  expiresOn         DateTime       @db.Date
+  status            OfferStatus    @default(DRAFT)
+  approvalRequestId String?
+  letterId          String?
+  employeeId        String?
+  decidedAt         DateTime?
+  declineReason     String?
+  createdById       String
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+
+  @@index([companyId, status])
+  @@index([applicationId])
+}
+
+enum CycleStatus {
+  DRAFT
+  OPEN
+  REVIEW
+  CALIBRATION
+  CLOSED
+}
+
+/// Appraisal cycle with configurable weightage and rating slabs.
+model AppraisalCycle {
+  id               String      @id @default(cuid())
+  companyId        String
+  company          Company     @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name             String
+  periodFrom       DateTime    @db.Date
+  periodTo         DateTime    @db.Date
+  status           CycleStatus @default(DRAFT)
+  /// { goals: 70, competencies: 30, ... } — must total 100.
+  weightageJson    Json
+  /// [{ min, max, label, incrementPercent }] on the final score.
+  slabsJson        Json
+  selfReviewDue    DateTime?   @db.Date
+  managerReviewDue DateTime?   @db.Date
+  createdById      String
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
+
+  @@unique([companyId, name])
+}
+
+/// One issued certificate; retraining creates a new row (history kept).
+model TrainingCertificate {
+  id            String    @id @default(cuid())
+  companyId     String
+  company       Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  employeeId    String
+  employee      Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  programId     String
+  assignmentId  String?
+  sessionId     String?
+  certificateNo String?
+  certifiedOn   DateTime  @db.Date
+  expiresOn     DateTime? @db.Date
+  score         Decimal?  @db.Decimal(5, 2)
+  documentId    String?
+  issuedById    String
+  supersededAt  DateTime?
+  alertedAt     DateTime?
+  createdAt     DateTime  @default(now())
+
+  @@index([companyId, expiresOn])
+  @@index([employeeId, programId])
+}
+
+model TrainingSession {
+  id          String   @id @default(cuid())
+  companyId   String
+  company     Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  programId   String
+  locationId  String?
+  startsAt    DateTime
+  endsAt      DateTime
+  venue       String?
+  trainer     String?
+  capacity    Int      @default(30)
+  status      String   @default("SCHEDULED")
+  createdById String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([companyId, startsAt])
+}
+
+enum AssetRecoveryStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  RECOVERED
+  WAIVED
+  CANCELLED
+}
+
+/// A proposed recovery for a lost, damaged or unreturned asset. Never a
+/// full-value automatic deduction: book value after depreciation, condition
+/// and the minimum-service rule are computed, then approved.
+model AssetRecovery {
+  id                String              @id @default(cuid())
+  companyId         String
+  company           Company             @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  assetId           String
+  assignmentId      String?
+  employeeId        String
+  employee          Employee            @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  exitCaseId        String?
+  reason            String
+  serviceMonths     Int
+  bookValue         Decimal             @db.Decimal(12, 2)
+  conditionFactor   Decimal             @db.Decimal(5, 2)
+  proposedAmount    Decimal             @db.Decimal(12, 2)
+  approvedAmount    Decimal?            @db.Decimal(12, 2)
+  /// The asset policy and inputs used for the figure.
+  workingJson       Json
+  note              String?
+  status            AssetRecoveryStatus @default(PENDING)
+  approvalRequestId String?
+  requestedById     String
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+
+  @@index([companyId, status])
+  @@index([employeeId, status])
+}
+
+enum DisciplinaryStatus {
+  OPEN
+  SHOW_CAUSE
+  ENQUIRY
+  DECISION_PENDING
+  DECIDED
+  APPEALED
+  CLOSED
+  WITHDRAWN
+}
+
+enum DisciplinaryAction {
+  NONE
+  VERBAL_WARNING
+  WRITTEN_WARNING
+  FINE
+  SUSPENSION
+  DEMOTION
+  TERMINATION
+}
+
+model DisciplinaryCase {
+  id                String               @id @default(cuid())
+  companyId         String
+  company           Company              @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  employeeId        String
+  employee          Employee             @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  caseNo            String
+  category          String
+  severity          String               @default("MINOR")
+  incidentDate      DateTime             @db.Date
+  description       String
+  witnessesJson     Json?
+  status            DisciplinaryStatus   @default(OPEN)
+  proposedAction    DisciplinaryAction?
+  action            DisciplinaryAction?
+  actionFrom        DateTime?            @db.Date
+  actionTo          DateTime?            @db.Date
+  fineAmount        Decimal?             @db.Decimal(10, 2)
+  decisionNote      String?
+  approvalRequestId String?
+  createdById       String
+  decidedById       String?
+  decidedAt         DateTime?
+  createdAt         DateTime             @default(now())
+  updatedAt         DateTime             @updatedAt
+  events            DisciplinaryEvent[]
+  appeals           DisciplinaryAppeal[]
+
+  @@unique([companyId, caseNo])
+  @@index([employeeId, status])
+}
+
+model DisciplinaryEvent {
+  id         String           @id @default(cuid())
+  caseId     String
+  case       DisciplinaryCase @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  kind       String
+  on         DateTime         @db.Date
+  note       String?
+  letterId   String?
+  documentId String?
+  byUserId   String
+  createdAt  DateTime         @default(now())
+
+  @@index([caseId])
+}
+
+model DisciplinaryAppeal {
+  id          String              @id @default(cuid())
+  caseId      String
+  case        DisciplinaryCase    @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  filedOn     DateTime            @db.Date
+  grounds     String
+  status      String              @default("PENDING")
+  decision    String?
+  newAction   DisciplinaryAction?
+  decidedById String?
+  decidedOn   DateTime?           @db.Date
+  createdAt   DateTime            @default(now())
+
+  @@index([caseId])
+}
+
+/// Company letter templates with {{placeholders}}.
+model LetterTemplate {
+  id          String   @id @default(cuid())
+  companyId   String
+  company     Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  kind        String
+  name        String
+  subject     String
+  body        String
+  isActive    Boolean  @default(true)
+  version     Int      @default(1)
+  createdById String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([companyId, kind, name])
+}
+
+/// A rendered letter as issued (immutable copy of what was sent).
+model IssuedLetter {
+  id         String    @id @default(cuid())
+  companyId  String
+  company    Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  templateId String?
+  kind       String
+  refNo      String
+  subject    String
+  body       String
+  employeeId String?
+  employee   Employee? @relation(fields: [employeeId], references: [id], onDelete: SetNull)
+  recipient  String?
+  entityType String?
+  entityId   String?
+  issuedOn   DateTime  @db.Date
+  issuedById String
+  createdAt  DateTime  @default(now())
+
+  @@unique([companyId, refNo])
+  @@index([entityType, entityId])
+}
+
+enum GatePassStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CHECKED_IN
+  CHECKED_OUT
+  CANCELLED
+  EXPIRED
+}
+
+model Visitor {
+  id              String        @id @default(cuid())
+  companyId       String
+  company         Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name            String
+  phone           String
+  organisation    String?
+  idType          String?
+  /// Last 4 characters only; the full number is never stored.
+  idNumberLast4   String?
+  photoDocumentId String?
+  blacklisted     Boolean       @default(false)
+  createdAt       DateTime      @default(now())
+  passes          VisitorPass[]
+
+  @@index([companyId, phone])
+}
+
+model VisitorPass {
+  id                String         @id @default(cuid())
+  companyId         String
+  company           Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  locationId        String
+  visitorId         String
+  visitor           Visitor        @relation(fields: [visitorId], references: [id], onDelete: Restrict)
+  hostEmployeeId    String
+  passNo            String
+  purpose           String
+  expectedAt        DateTime
+  validTo           DateTime
+  status            GatePassStatus @default(PENDING)
+  approvalRequestId String?
+  safetyBriefed     Boolean        @default(false)
+  itemsJson         Json?
+  checkInAt         DateTime?
+  checkOutAt        DateTime?
+  checkedInById     String?
+  checkedOutById    String?
+  createdById       String
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+
+  @@unique([companyId, passNo])
+  @@index([companyId, locationId, status])
+}
+
+model VehiclePass {
+  id                String         @id @default(cuid())
+  companyId         String
+  company           Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  locationId        String
+  passNo            String
+  vehicleNo         String
+  vehicleType       String
+  driverName        String
+  driverPhone       String?
+  transporter       String?
+  purpose           String
+  materialJson      Json?
+  expectedAt        DateTime
+  status            GatePassStatus @default(PENDING)
+  approvalRequestId String?
+  inAt              DateTime?
+  outAt             DateTime?
+  inWeightKg        Decimal?       @db.Decimal(12, 2)
+  outWeightKg       Decimal?       @db.Decimal(12, 2)
+  checkedInById     String?
+  checkedOutById    String?
+  createdById       String
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+
+  @@unique([companyId, passNo])
+  @@index([companyId, locationId, status])
+}
+
+/// Contractor licences and registrations (CLRA licence, PF/ESI codes, WC policy...).
+model ContractorLicence {
+  id           String     @id @default(cuid())
+  companyId    String
+  company      Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  contractorId String
+  contractor   Contractor @relation(fields: [contractorId], references: [id], onDelete: Cascade)
+  kind         String
+  number       String
+  locationId   String?
+  issuedOn     DateTime?  @db.Date
+  validTo      DateTime?  @db.Date
+  maxWorkers   Int?
+  documentId   String?
+  verifiedById String?
+  verifiedAt   DateTime?
+  alertedAt    DateTime?
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  @@index([companyId, validTo])
+  @@index([contractorId])
+}
+
+/// PF/ESI challans the contractor paid for its workers, per month.
+model ContractorChallan {
+  id           String     @id @default(cuid())
+  companyId    String
+  company      Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  contractorId String
+  contractor   Contractor @relation(fields: [contractorId], references: [id], onDelete: Cascade)
+  kind         String
+  month        String
+  amount       Decimal    @db.Decimal(14, 2)
+  workerCount  Int
+  challanRef   String
+  paidOn       DateTime   @db.Date
+  documentId   String?
+  status       String     @default("SUBMITTED")
+  verifiedById String?
+  verifiedAt   DateTime?
+  remarks      String?
+  createdById  String
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  @@unique([contractorId, kind, month])
+  @@index([companyId, month])
 }
