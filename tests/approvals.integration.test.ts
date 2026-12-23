@@ -208,7 +208,7 @@ describe("approval engine (database)", () => {
     const made = await createDelegation(json("POST", "/api/approvals/delegations", { toUserId: "u-del", startsOn: today, endsOn: later, reason: "On leave" }), undefined);
     expect(made.status).toBe(201);
     const delegationId = (await made.json()).delegation.id as string;
-    expect((await createDelegation(json("POST", "/api/approvals/delegations", { toUserId: "u-head", module: "OFFER", startsOn: today, endsOn: today }), undefined)).status).toBe(409);
+    expect((await createDelegation(json("POST", "/api/approvals/delegations", { toUserId: "u-head", module: "OFFER", startsOn: later, endsOn: later }), undefined)).status).toBe(409);
     expect(await db.notification.count({ where: { userId: "u-del", title: "Approvals delegated to you" } })).toBe(1);
 
     const { id } = await start("delegated");
