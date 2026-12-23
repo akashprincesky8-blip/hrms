@@ -200,6 +200,14 @@ model Company {
   clients          Client[]
   invoices         Invoice[]
   tallySyncLogs    TallySyncLog[]
+
+  rolePermissions     RolePermission[]
+  approvalPolicies    ApprovalPolicy[]
+  approvalRequests    ApprovalRequest[]
+  approvalDelegations ApprovalDelegation[]
+  statutoryRules      StatutoryRule[]
+  separations         Separation[]
+  statusHistory       EmployeeStatusHistory[]
 }
 
 // Platform identities are separate from tenant users and have no tenant access.
@@ -291,6 +299,8 @@ model User {
   notifications     Notification[]
   contractorAccount Contractor?        @relation("ContractorAccount")
   pushSubscriptions PushSubscription[]
+  /// Plants this user may see. No rows = every plant of the company.
+  plantAccess       UserPlantAccess[]
 
   @@index([companyId, pinHash])
 }
@@ -307,6 +317,9 @@ model Department {
   parentDepartmentId String?
   parentDepartment   Department?    @relation("DeptTree", fields: [parentDepartmentId], references: [id], onDelete: SetNull)
   subDepartments     Department[]   @relation("DeptTree")
+  /// Plant this department belongs to; null = company-wide department.
+  locationId         String?
+  location           Location?      @relation(fields: [locationId], references: [id], onDelete: SetNull)
   employees          Employee[]
   announcements      Announcement[]
 
@@ -325,19 +338,35 @@ model Designation {
 }
 
 model Location {
-  id              String           @id @default(cuid())
-  companyId       String
-  company         Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  name            String
-  address         String?
-  geoLat          Float?
-  geoLng          Float?
+  id                    String            @id @default(cuid())
+  companyId             String
+  company               Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name                  String
+  address               String?
+  geoLat                Float?
+  geoLng                Float?
   // Geo-fence radius for mobile punch-in validation (meters). Factory
   // gates, offices and retail stores can each have their own fence.
-  geoFenceRadiusM Int              @default(200)
-  employees       Employee[]
-  safetyIncidents SafetyIncident[]
-  devices         PunchDevice[]
+  geoFenceRadiusM       Int               @default(200)
+  // Plant master: a Location is a plant, office, warehouse or site.
+  code                  String?
+  kind                  PlantKind         @default(PLANT)
+  /// Indian state or UT code (e.g. "MH"); drives state-wise statutory rules.
+  state                 String?
+  headEmployeeId        String?
+  pfEstablishmentCode   String?
+  esiEmployerCode       String?
+  factoryLicenceNo      String?
+  factoryLicenceValidTo DateTime?         @db.Date
+  ptRegistrationNo      String?
+  lwfRegistrationNo     String?
+  isActive              Boolean           @default(true)
+  employees             Employee[]
+  safetyIncidents       SafetyIncident[]
+  devices               PunchDevice[]
+  departments           Department[]
+  shiftTypes            ShiftType[]
+  userAccess            UserPlantAccess[]
 
   @@unique([companyId, name])
 }
@@ -349,12 +378,14 @@ model Employee {
   settlements     ExitCase[]
   siteAssignments SiteAssignment[]
   advances        SalaryAdvance[]
-  id              String                 @id @default(cuid())
+  separations     Separation[]
+  statusHistory   EmployeeStatusHistory[]
+  id              String                  @id @default(cuid())
   companyId       String
-  company         Company                @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  company         Company                 @relation(fields: [companyId], references: [id], onDelete: Cascade)
   employeeCode    String
-  user            User?                  @relation("UserEmployee", fields: [userId], references: [id], onDelete: SetNull)
-  userId          String?                @unique
+  user            User?                   @relation("UserEmployee", fields: [userId], references: [id], onDelete: SetNull)
+  userId          String?                 @unique
   firstName       String
   lastName        String
   email           String
@@ -362,7 +393,7 @@ model Employee {
   gender          Gender?
   dateOfBirth     DateTime?
   dateOfJoining   DateTime
-  dateOfLeaving   DateTime?              @db.Date
+  dateOfLeaving   DateTime?               @db.Date
   photoUrl        String?
   address         String?
 
@@ -376,10 +407,14 @@ model Employee {
   manager       Employee?    @relation("EmpManager", fields: [managerId], references: [id], onDelete: SetNull)
   reports       Employee[]   @relation("EmpManager")
 
-  employmentType EmploymentType @default(PERMANENT)
-  status         EmployeeStatus @default(ACTIVE)
-  defaultShiftId String?
-  defaultShift   ShiftType?     @relation(fields: [defaultShiftId], references: [id], onDelete: SetNull)
+  employmentType   EmploymentType @default(PERMANENT)
+  status           EmployeeStatus @default(ACTIVE)
+  /// Contractual notice period; null = company default.
+  noticePeriodDays Int?
+  probationEndsOn  DateTime?      @db.Date
+  confirmedOn      DateTime?      @db.Date
+  defaultShiftId   String?
+  defaultShift     ShiftType?     @relation(fields: [defaultShiftId], references: [id], onDelete: SetNull)
 
   // Compensation
   baseSalary       Decimal            @default(0) @db.Decimal(12, 2) // monthly gross baseline
@@ -440,6 +475,9 @@ model ShiftType {
   // OT multipliers live only in the company OT rules (src/lib/rules.ts);
   // there is intentionally no per-shift multiplier column.
   color           String           @default("#4F46E5")
+  /// Plant this shift belongs to; null = all plants.
+  locationId      String?
+  location        Location?        @relation(fields: [locationId], references: [id], onDelete: SetNull)
 
   assignments  ShiftAssignment[]
   employees    Employee[]
@@ -1585,4 +1623,262 @@ model HourExtensionRequest {
 
   @@unique([employeeId, date])
   @@index([companyId, status], map: "HourExtensionRequest_company_status_idx")
+}
+
+// ---------- Foundation: plants, permissions, approvals, rules, separation ----------
+
+enum PlantKind {
+  PLANT
+  OFFICE
+  WAREHOUSE
+  SITE
+}
+
+model UserPlantAccess {
+  id         String   @id @default(cuid())
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  locationId String
+  location   Location @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  createdAt  DateTime @default(now())
+
+  @@unique([userId, locationId])
+  @@index([locationId])
+}
+
+enum PermissionScope {
+  NONE
+  OWN
+  TEAM
+  PLANT
+  COMPANY
+}
+
+/// Company override of a role's default grant (src/lib/permissions.ts holds
+/// the catalogue and defaults). No row = the default applies.
+model RolePermission {
+  id          String          @id @default(cuid())
+  companyId   String
+  company     Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  role        Role
+  permission  String
+  scope       PermissionScope
+  updatedById String?
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+
+  @@unique([companyId, role, permission])
+}
+
+enum ApproverType {
+  REPORTING_MANAGER
+  SKIP_LEVEL_MANAGER
+  DEPARTMENT_HEAD
+  PLANT_HEAD
+  ROLE
+  USER
+}
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+}
+
+/// Configurable approval chain for one module. The first active policy (by
+/// priority) whose conditions match the request is used.
+model ApprovalPolicy {
+  id           String               @id @default(cuid())
+  companyId    String
+  company      Company              @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  module       String
+  name         String
+  priority     Int                  @default(100)
+  minAmount    Decimal?             @db.Decimal(14, 2)
+  maxAmount    Decimal?             @db.Decimal(14, 2)
+  minDays      Decimal?             @db.Decimal(7, 2)
+  maxDays      Decimal?             @db.Decimal(7, 2)
+  locationId   String?
+  departmentId String?
+  isActive     Boolean              @default(true)
+  createdById  String?
+  createdAt    DateTime             @default(now())
+  updatedAt    DateTime             @updatedAt
+  steps        ApprovalPolicyStep[]
+  requests     ApprovalRequest[]
+
+  @@index([companyId, module, isActive])
+}
+
+model ApprovalPolicyStep {
+  id           String         @id @default(cuid())
+  policyId     String
+  policy       ApprovalPolicy @relation(fields: [policyId], references: [id], onDelete: Cascade)
+  level        Int
+  approverType ApproverType
+  role         Role?
+  userId       String?
+  slaHours     Int?
+
+  @@unique([policyId, level])
+}
+
+model ApprovalRequest {
+  id                String           @id @default(cuid())
+  companyId         String
+  company           Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  module            String
+  entityType        String
+  entityId          String
+  title             String
+  requesterUserId   String?
+  subjectEmployeeId String?
+  policyId          String?
+  policy            ApprovalPolicy?  @relation(fields: [policyId], references: [id], onDelete: SetNull)
+  /// Resolved chain at submission: [{ level, approverType, role, userIds, slaHours }].
+  stepsJson         Json
+  currentLevel      Int              @default(1)
+  status            ApprovalStatus   @default(PENDING)
+  amount            Decimal?         @db.Decimal(14, 2)
+  days              Decimal?         @db.Decimal(7, 2)
+  locationId        String?
+  dueAt             DateTime?
+  decidedAt         DateTime?
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+  actions           ApprovalAction[]
+
+  @@index([companyId, status])
+  @@index([companyId, entityType, entityId])
+}
+
+model ApprovalAction {
+  id          String          @id @default(cuid())
+  requestId   String
+  request     ApprovalRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  level       Int
+  actorUserId String
+  onBehalfOf  String?
+  decision    String
+  comment     String?
+  createdAt   DateTime        @default(now())
+
+  @@index([requestId])
+}
+
+model ApprovalDelegation {
+  id         String   @id @default(cuid())
+  companyId  String
+  company    Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  fromUserId String
+  toUserId   String
+  module     String?
+  startsOn   DateTime @db.Date
+  endsOn     DateTime @db.Date
+  reason     String?
+  createdAt  DateTime @default(now())
+
+  @@index([companyId, fromUserId])
+}
+
+enum RuleStatus {
+  DRAFT
+  REVIEWED
+  PUBLISHED
+  RETIRED
+}
+
+/// Effective-dated statutory or policy rule (PF, ESI, PT, LWF, minimum wage,
+/// bonus, gratuity...). Entered from the government notification named in
+/// sourceRef; payroll reads only PUBLISHED rows. Published rows are immutable.
+model StatutoryRule {
+  id            String     @id @default(cuid())
+  companyId     String
+  company       Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  kind          String
+  state         String?
+  effectiveFrom DateTime   @db.Date
+  effectiveTo   DateTime?  @db.Date
+  payloadJson   Json
+  sourceRef     String
+  notes         String?
+  status        RuleStatus @default(DRAFT)
+  version       Int        @default(1)
+  supersedesId  String?
+  createdById   String
+  reviewedById  String?
+  reviewedAt    DateTime?
+  publishedById String?
+  publishedAt   DateTime?
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+
+  @@index([companyId, kind, state, status, effectiveFrom])
+}
+
+enum SeparationType {
+  RESIGNATION
+  TERMINATION
+  RETIREMENT
+  ABSCONDING
+  END_OF_CONTRACT
+  DEATH
+  MUTUAL
+}
+
+enum SeparationStage {
+  REQUESTED
+  NOTICE
+  RELIEVED
+  CLOSED
+  WITHDRAWN
+}
+
+/// Exit workflow before and around EXITED. Employee.status stays ACTIVE
+/// during notice; the displayed lifecycle status (Live, Notice, Resigned,
+/// Relieved, Left, Absconding, Terminated, Retired) is derived from it.
+model Separation {
+  id                String          @id @default(cuid())
+  companyId         String
+  company           Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  employeeId        String
+  employee          Employee        @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  type              SeparationType
+  stage             SeparationStage @default(REQUESTED)
+  reason            String
+  requestedOn       DateTime        @db.Date
+  noticeDays        Int             @default(0)
+  noticeStart       DateTime?       @db.Date
+  expectedLastDay   DateTime?       @db.Date
+  actualLastDay     DateTime?       @db.Date
+  noticeWaivedDays  Int             @default(0)
+  absentSince       DateTime?       @db.Date
+  /// Absconding steps: [{ step, on, by, ref }] — notices sent before any exit.
+  stepsJson         Json?
+  approvalRequestId String?
+  createdById       String
+  decidedById       String?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  @@index([companyId, stage])
+  @@index([employeeId])
+}
+
+model EmployeeStatusHistory {
+  id          String          @id @default(cuid())
+  companyId   String
+  company     Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  employeeId  String
+  employee    Employee        @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  fromStatus  EmployeeStatus?
+  toStatus    EmployeeStatus
+  lifecycle   String
+  effectiveOn DateTime        @db.Date
+  reason      String?
+  changedById String?
+  createdAt   DateTime        @default(now())
+
+  @@index([employeeId, createdAt])
 }
