@@ -22,14 +22,33 @@ export function resolveTerms(value:unknown,base:PayrollRules,basic:number,compon
 }
 const round=(v:number)=>Math.round(v*100)/100;
 /**
+ * Statutory employer terms that replace the schedule's own (from published
+ * StatutoryRule rows). Each field is optional; omitted ones keep the schedule.
+ */
+export interface EmployerOverrides {
+ pf?:{employerRate:number;wageCeiling:number;ceilingApplies:boolean};
+ esi?:{employerRate:number;grossCeiling:number;continuing:boolean};
+ /** A published PT rule applies, so the schedule's PT slabs are not used. */
+ ptFromRule?:boolean;
+ /** Employer LWF this month under a published LWF rule (replaces welfareEmployer). */
+ welfareEmployer?:number;
+ /** One-off earnings outside wages (leave encashment): part of employer cost only. */
+ nonWage?:number;
+}
+/**
  * Employer cost of one month. `pfBase`/`earnedPfBase` are PF wages (basic +
  * DA); `otPay` is excluded from the ESI coverage test but still contributes.
+ * Without `o` the result is the schedule-only calculation.
  */
-export function employerCosts(t:Terms,pfBase:number,gross:number,earnedPfBase:number,earnedGross:number,otPay=0){
- if(earnedGross>t.ptAnnualSlabs[t.ptAnnualSlabs.length-1].to)throw new ApiError(409,'PT schedule does not cover the earned wage');
- const pf=(w:number)=>round(Math.min(t.pfWageCeiling,w)*t.pfEmployerRate/100);
- const esi=(w:number,ot=0)=>w-ot<=t.esiGrossCeiling?round(w*t.esiEmployerRate/100):0;
- const fixed=round(t.insurance+t.mediclaim+t.food+t.transport+t.welfareEmployer+t.gratuityProvision);
+export function employerCosts(t:Terms,pfBase:number,gross:number,earnedPfBase:number,earnedGross:number,otPay=0,o:EmployerOverrides={}){
+ if(!o.ptFromRule&&earnedGross>t.ptAnnualSlabs[t.ptAnnualSlabs.length-1].to)throw new ApiError(409,'PT schedule does not cover the earned wage');
+ const pfRate=o.pf?o.pf.employerRate:t.pfEmployerRate,pfCeiling=o.pf?o.pf.wageCeiling:t.pfWageCeiling;
+ const pf=(w:number)=>round((o.pf&&!o.pf.ceilingApplies?w:Math.min(pfCeiling,w))*pfRate/100);
+ const esiRate=o.esi?o.esi.employerRate:t.esiEmployerRate,esiCeiling=o.esi?o.esi.grossCeiling:t.esiGrossCeiling;
+ const esi=(w:number,ot=0,continuing=false)=>continuing||w-ot<=esiCeiling?round(w*esiRate/100):0;
+ const welfare=o.welfareEmployer??t.welfareEmployer;
+ const fixed=round(t.insurance+t.mediclaim+t.food+t.transport+welfare+t.gratuityProvision);
  const monthly=round(gross+pf(pfBase)+esi(gross)+fixed);
- return {monthly,annual:round(monthly*12),pf:pf(earnedPfBase),esi:esi(earnedGross,otPay),fixed,employerCost:round(earnedGross+pf(earnedPfBase)+esi(earnedGross,otPay)+fixed)};
+ const earnedEsi=esi(earnedGross,otPay,o.esi?.continuing??false);
+ return {monthly,annual:round(monthly*12),pf:pf(earnedPfBase),esi:earnedEsi,fixed,employerCost:round(earnedGross+(o.nonWage??0)+pf(earnedPfBase)+earnedEsi+fixed)};
 }

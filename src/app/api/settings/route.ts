@@ -1,3 +1,4 @@
+import { encashmentPolicySchema, fnfPolicySchema } from "@/lib/encashment";
 import { ALLOWED_GST_RATES } from "@/lib/billing";
 import { z } from "zod";
 import { db } from "@/lib/db";
@@ -90,6 +91,9 @@ const payrollRulesSchema = z.object({
   standardDeduction: z.number().min(0),
   tdsRebateLimit: z.number().min(0).optional(),
   tdsCessRate: z.number().min(0).max(100).optional(),
+  // Company policy (not statutory): leave encashment and F&F notice-pay basis.
+  encashment: encashmentPolicySchema.optional(),
+  fnf: fnfPolicySchema.optional(),
 });
 
 const timezoneSchema = z.string().min(1).max(80).refine((value) => {

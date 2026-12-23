@@ -1,6 +1,6 @@
 /**
  * Effective-dated statutory rule master (PF, ESI, PT, LWF, minimum wages,
- * bonus, gratuity, overtime).
+ * bonus, gratuity, overtime, income-tax TDS).
  *
  * Every value here is typed in by a person from the government notification
  * cited in `sourceRef`. This module ships no legal rates and never fetches
@@ -20,7 +20,7 @@ import { addCalendarDays, parseDateOnly } from "./utils";
 
 // ---------- Kinds ----------
 
-export const RULE_KINDS = ["PF", "ESI", "PT", "LWF", "MIN_WAGE", "BONUS", "GRATUITY", "OT"] as const;
+export const RULE_KINDS = ["PF", "ESI", "PT", "LWF", "MIN_WAGE", "BONUS", "GRATUITY", "OT", "TDS"] as const;
 export type RuleKind = (typeof RULE_KINDS)[number];
 export const RULE_STATUSES = ["DRAFT", "REVIEWED", "PUBLISHED", "RETIRED"] as const;
 export type RuleStatusValue = (typeof RULE_STATUSES)[number];
@@ -39,6 +39,34 @@ const text = (max: number) => z.string({ error: "Required" }).trim().min(1, "Req
 export const GENDERS = ["ALL", "MALE", "FEMALE", "OTHER"] as const;
 export const LWF_FREQUENCIES = ["MONTHLY", "HALF_YEARLY", "YEARLY"] as const;
 export const SKILL_CATEGORIES = ["UNSKILLED", "SEMI_SKILLED", "SKILLED", "HIGHLY_SKILLED", "CLERICAL"] as const;
+export const TAX_REGIMES = ["OLD", "NEW"] as const;
+export type TaxRegimeValue = (typeof TAX_REGIMES)[number];
+/**
+ * Sections an employee can declare against. A section counts only when the
+ * published TDS rule of the regime lists it (with its limit, or no limit).
+ * HRA and LTA are salary exemptions (section 10), 24B is the home-loan
+ * interest loss under house property; the rest are Chapter VI-A deductions.
+ */
+export const TAX_SECTIONS = ["80C", "80CCD1B", "80CCD2", "80D", "80DD", "80DDB", "80E", "80EEA", "80G", "80GG", "80TTA", "80TTB", "80U", "24B", "HRA", "LTA"] as const;
+export type TaxSection = (typeof TAX_SECTIONS)[number];
+export const TAX_SECTION_LABELS: Record<TaxSection, string> = {
+  "80C": "80C (PF, PPF, life insurance, ELSS, tuition fees, home-loan principal…)",
+  "80CCD1B": "80CCD(1B) additional own NPS contribution",
+  "80CCD2": "80CCD(2) employer NPS contribution",
+  "80D": "80D health insurance premium",
+  "80DD": "80DD maintenance of a dependant with disability",
+  "80DDB": "80DDB treatment of specified diseases",
+  "80E": "80E interest on education loan",
+  "80EEA": "80EEA interest on affordable-housing loan",
+  "80G": "80G donations",
+  "80GG": "80GG rent paid (no HRA received)",
+  "80TTA": "80TTA savings-account interest",
+  "80TTB": "80TTB deposit interest (senior citizens)",
+  "80U": "80U person with disability",
+  "24B": "24(b) interest on home loan (self-occupied)",
+  HRA: "HRA exemption u/s 10(13A)",
+  LTA: "Leave travel concession u/s 10(5)",
+};
 
 // ---------- Payload schemas ----------
 
@@ -174,9 +202,63 @@ export const otPayload = z.strictObject({
   if (v.maxHoursPerDay === null && v.maxHoursPerWeek === null && v.maxHoursPerQuarter === null) ctx.addIssue({ code: "custom", path: ["maxHoursPerDay"], message: "Enter at least one overtime hours limit" });
 });
 
+const tdsSlab = z.strictObject({
+  /** Annual taxable income up to and including this amount; null = no upper limit (last slab). */
+  upto: positiveMoney.nullable(),
+  rate,
+});
+const surchargeSlab = z.strictObject({
+  /** Surcharge applies when taxable income is more than this. */
+  above: positiveMoney,
+  rate,
+});
+const sectionCap = z.strictObject({
+  section: z.enum(TAX_SECTIONS, { error: "Choose a section" }),
+  /** Most that can be claimed in the year; null = no limit. */
+  limit: money.nullable(),
+});
+/** Also accept caps written as an object ({ "80C": 150000, HRA: true }) and store them as table rows. */
+function capsAsRows(value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  return Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== false && v !== undefined)
+    .map(([section, v]) => ({ section, limit: v === true || v === null ? null : v }));
+}
+export const tdsPayload = z.strictObject({
+  regime: z.enum(TAX_REGIMES, { error: "Choose the tax regime" }),
+  slabs: z.array(tdsSlab).min(1, "Add at least one slab").max(20),
+  standardDeduction: money,
+  /** Section 87A: income at or below this gets the rebate; 0 = no rebate. */
+  rebateLimit: money,
+  /** Largest rebate; absent/null = the whole tax up to the limit. */
+  rebateMax: money.nullable().optional(),
+  /** Tax just above the rebate limit may not exceed the income above it. */
+  rebateMarginalRelief: z.boolean({ error: "Choose yes or no" }),
+  cessRate: rate,
+  surchargeSlabs: z.array(surchargeSlab).max(10).default([]),
+  sectionCaps: z.preprocess(capsAsRows, z.array(sectionCap).max(TAX_SECTIONS.length)).default([]),
+}).superRefine((v, ctx) => {
+  v.slabs.forEach((s, i) => {
+    const prev = v.slabs[i - 1];
+    if (prev && prev.upto === null) ctx.addIssue({ code: "custom", path: ["slabs", i], message: "A slab with no upper limit must be the last one" });
+    else if (prev && s.upto !== null && prev.upto !== null && s.upto <= prev.upto) ctx.addIssue({ code: "custom", path: ["slabs", i, "upto"], message: `Slabs must be in ascending order: this one must go above ${prev.upto}` });
+  });
+  if (v.slabs.length && v.slabs[v.slabs.length - 1].upto !== null) ctx.addIssue({ code: "custom", path: ["slabs", v.slabs.length - 1, "upto"], message: "The last slab must have no upper limit" });
+  v.surchargeSlabs.forEach((s, i) => {
+    const prev = v.surchargeSlabs[i - 1];
+    if (prev && s.above <= prev.above) ctx.addIssue({ code: "custom", path: ["surchargeSlabs", i, "above"], message: `Surcharge bands must be in ascending order: this one must start above ${prev.above}` });
+  });
+  const seen = new Set<string>();
+  v.sectionCaps.forEach((c, i) => {
+    if (seen.has(c.section)) ctx.addIssue({ code: "custom", path: ["sectionCaps", i, "section"], message: "Each section can be listed only once" });
+    seen.add(c.section);
+  });
+  if (v.rebateMax != null && v.rebateLimit === 0) ctx.addIssue({ code: "custom", path: ["rebateMax"], message: "Enter the rebate income limit first" });
+});
+
 export const PAYLOAD_SCHEMAS = {
   PF: pfPayload, ESI: esiPayload, PT: ptPayload, LWF: lwfPayload, MIN_WAGE: minWagePayload,
-  BONUS: bonusPayload, GRATUITY: gratuityPayload, OT: otPayload,
+  BONUS: bonusPayload, GRATUITY: gratuityPayload, OT: otPayload, TDS: tdsPayload,
 } as const;
 export type PayloadFor<K extends RuleKind> = z.output<(typeof PAYLOAD_SCHEMAS)[K]>;
 export type PfPayload = PayloadFor<"PF">;
@@ -187,6 +269,7 @@ export type MinWagePayload = PayloadFor<"MIN_WAGE">;
 export type BonusPayload = PayloadFor<"BONUS">;
 export type GratuityPayload = PayloadFor<"GRATUITY">;
 export type OtPayload = PayloadFor<"OT">;
+export type TdsPayload = PayloadFor<"TDS">;
 
 // ---------- Plain-language descriptions (drive the form) ----------
 
@@ -305,6 +388,30 @@ export const KIND_META: Record<RuleKind, { label: string; short: string; stateMo
       { key: "maxHoursPerQuarter", label: "Maximum overtime per quarter", type: "number", unit: "hours", nullable: "No quarterly limit" },
     ],
   },
+  TDS: {
+    label: "Income tax (TDS on salary)", short: "TDS", stateMode: "none",
+    summary: "Income-tax slabs, standard deduction, section 87A rebate, surcharge, cess and the deductions allowed for one regime and one financial year (1 April – 31 March), from the Finance Act. Publish one rule per regime.",
+    fields: [
+      { key: "regime", label: "Tax regime", type: "select", options: opt(TAX_REGIMES, { OLD: "Old regime", NEW: "New regime (section 115BAC)" }) },
+      { key: "slabs", label: "Tax slabs on annual taxable income", type: "table", rowLabel: "Slab", help: "In ascending order. Each slab starts where the previous one ends (the first at 0); the last slab has no upper limit.", columns: [
+        { key: "upto", label: "Income up to (inclusive)", type: "number", unit: "₹ per year", nullable: "No upper limit" },
+        { key: "rate", label: "Tax rate", type: "number", unit: "% of income in the slab" },
+      ] },
+      { key: "standardDeduction", label: "Standard deduction on salary", type: "number", unit: "₹ per year" },
+      { key: "rebateLimit", label: "Section 87A rebate: taxable income up to", type: "number", unit: "₹ per year", help: "0 if no rebate applies." },
+      { key: "rebateMax", label: "Section 87A rebate: maximum rebate", type: "number", unit: "₹", nullable: "Whole tax (no maximum)" },
+      { key: "rebateMarginalRelief", label: "Marginal relief just above the rebate limit?", type: "boolean", help: "Yes if tax on income slightly above the limit may not exceed the income above the limit." },
+      { key: "cessRate", label: "Health and education cess", type: "number", unit: "% of tax and surcharge" },
+      { key: "surchargeSlabs", label: "Surcharge bands", type: "table", rowLabel: "Band", help: "The band with the highest threshold below the income applies, with marginal relief at each threshold. Leave empty if none.", columns: [
+        { key: "above", label: "Taxable income above", type: "number", unit: "₹ per year" },
+        { key: "rate", label: "Surcharge", type: "number", unit: "% of tax" },
+      ] },
+      { key: "sectionCaps", label: "Deductions and exemptions allowed", type: "table", rowLabel: "Section", help: "Only the sections listed here reduce taxable income under this regime. Leave the list empty when none are allowed.", columns: [
+        { key: "section", label: "Section", type: "select", options: opt(TAX_SECTIONS, TAX_SECTION_LABELS) },
+        { key: "limit", label: "Most allowed in the year", type: "number", unit: "₹", nullable: "No limit" },
+      ] },
+    ],
+  },
 };
 
 /** Suggested state/UT codes for the state field (any 2–3 letter code is accepted). */
@@ -383,6 +490,19 @@ export interface NormalizedRule<K extends RuleKind = RuleKind> {
 const MIN_DATE = "1950-01-01";
 const MAX_DATE = "2100-12-31";
 
+/** 31 March closing the financial year that starts on `from`, or null when `from` is not a 1 April. */
+export function financialYearEnd(from: Date): Date | null {
+  if (from.getUTCMonth() !== 3 || from.getUTCDate() !== 1) return null;
+  return new Date(Date.UTC(from.getUTCFullYear() + 1, 2, 31));
+}
+
+/** Regime of a TDS rule row (from its stored payload), or null when it has none. */
+export function tdsRegimeOf(rule: { kind?: string | null; payloadJson?: unknown }): TaxRegimeValue | null {
+  if (rule.kind !== "TDS") return null;
+  const regime = (rule.payloadJson as { regime?: unknown } | null | undefined)?.regime;
+  return regime === "OLD" || regime === "NEW" ? regime : null;
+}
+
 /** Validate a whole rule (fields + payload + state/kind fit); throws ApiError(400). */
 export function normalizeRule(input: unknown): NormalizedRule {
   const parsed = ruleInputSchema.safeParse(input);
@@ -397,7 +517,14 @@ export function normalizeRule(input: unknown): NormalizedRule {
   if (mode === "none" && state) throw new ApiError(400, `${KIND_META[d.kind].label} is a central rule; leave the state empty`);
   if (mode === "required" && !state) throw new ApiError(400, `${KIND_META[d.kind].label} is notified state-wise; choose the state`);
   const effectiveFrom = parseDateOnly(d.effectiveFrom)!;
-  const effectiveTo = d.effectiveTo ? parseDateOnly(d.effectiveTo)! : null;
+  let effectiveTo = d.effectiveTo ? parseDateOnly(d.effectiveTo)! : null;
+  if (d.kind === "TDS") {
+    // Income-tax rates are enacted per financial year: the rule covers exactly 1 April – 31 March.
+    const fyEnd = financialYearEnd(effectiveFrom);
+    if (!fyEnd) throw new ApiError(400, "Income tax rules apply to one financial year: effective from must be 1 April");
+    if (effectiveTo && effectiveTo.getTime() !== fyEnd.getTime()) throw new ApiError(400, `Income tax rules apply to one financial year: effective to must be ${ymd(fyEnd)} (or blank)`);
+    effectiveTo = fyEnd;
+  }
   if (d.effectiveFrom < MIN_DATE || d.effectiveFrom > MAX_DATE || (d.effectiveTo && d.effectiveTo > MAX_DATE)) throw new ApiError(400, "Effective dates must be between 1950 and 2100");
   if (effectiveTo && effectiveTo < effectiveFrom) throw new ApiError(400, "Effective to cannot be before effective from");
   const payload = parsePayload(d.kind, d.payload);
@@ -448,17 +575,23 @@ export function selectRule<R extends DatedRule>(rows: R[], query: { kind: string
 
 export type ResolvedRule<K extends RuleKind> = StatutoryRule & { kind: K; payload: PayloadFor<K> };
 
-/** PUBLISHED rule for kind/state effective on `on`, with its payload parsed; null when none is published. */
-export async function ruleFor<K extends RuleKind>(db: RuleDb, query: { companyId: string; kind: K; state?: string | null; on: Date }): Promise<ResolvedRule<K> | null> {
+/**
+ * PUBLISHED rule for kind/state effective on `on`, with its payload parsed;
+ * null when none is published. TDS rules exist once per regime (OLD and NEW
+ * may both be in force), so a TDS lookup must name the regime.
+ */
+export async function ruleFor<K extends RuleKind>(db: RuleDb, query: { companyId: string; kind: K; state?: string | null; on: Date; regime?: TaxRegimeValue }): Promise<ResolvedRule<K> | null> {
   const day = calendarDate(query.on);
   const state = query.state ? query.state.trim().toUpperCase() : null;
-  const rows = await db.statutoryRule.findMany({
+  if (query.kind === "TDS" && !query.regime) throw new ApiError(500, "Income tax rules are kept per regime: name the regime to look one up");
+  const found = await db.statutoryRule.findMany({
     where: {
       companyId: query.companyId, kind: query.kind, status: "PUBLISHED",
       effectiveFrom: { lte: day }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: day } }],
       ...(state ? { AND: [{ OR: [{ state }, { state: null }] }] } : { state: null }),
     },
   });
+  const rows = query.kind === "TDS" ? found.filter((r) => tdsRegimeOf(r) === query.regime) : found;
   const rule = selectRule(rows, { kind: query.kind, state, on: day });
   if (!rule) return null;
   const payload = parsePayload(query.kind, rule.payloadJson);
@@ -519,10 +652,20 @@ export type PublishStep =
  *    ends, a later rule the candidate does not supersede) is refused.
  */
 export function planPublish(
-  candidate: Pick<StatutoryRule, "id" | "effectiveFrom" | "effectiveTo" | "supersedesId">,
-  published: Pick<StatutoryRule, "id" | "version" | "effectiveFrom" | "effectiveTo">[],
+  candidate: Pick<StatutoryRule, "id" | "effectiveFrom" | "effectiveTo" | "supersedesId"> & Partial<Pick<StatutoryRule, "kind" | "payloadJson">>,
+  published: (Pick<StatutoryRule, "id" | "version" | "effectiveFrom" | "effectiveTo"> & Partial<Pick<StatutoryRule, "kind" | "payloadJson">>)[],
 ): PublishStep[] {
   const steps: PublishStep[] = [];
+  if (candidate.kind === "TDS") {
+    // One timeline per regime: an OLD-regime rule never closes or retires a NEW-regime one.
+    const regime = tdsRegimeOf(candidate);
+    if (!regime) throw new ApiError(409, "The stored values have no tax regime; edit the draft before publishing");
+    const fyEnd = financialYearEnd(candidate.effectiveFrom);
+    if (!fyEnd || candidate.effectiveTo?.getTime() !== fyEnd.getTime()) {
+      throw new ApiError(409, "Income tax rules apply to one financial year (1 April – 31 March): edit the draft so its dates cover exactly one financial year");
+    }
+    published = published.filter((p) => tdsRegimeOf({ kind: "TDS", payloadJson: p.payloadJson }) === regime);
+  }
   const cFrom = candidate.effectiveFrom.getTime();
   const cEnd = endOf(candidate);
   for (const p of published) {
@@ -595,7 +738,7 @@ export async function assertPayrollOpen(tx: PayrollDb, companyId: string, from: 
   throw new ApiError(409, `Payroll is already processed for ${list}. ${what} would change salaries for that period. Use an effective date after the last processed payroll month, or reopen that payroll first.`);
 }
 
-/** Advisory-lock key serialising writes to one kind/state timeline. */
+/** Advisory-lock key serialising writes to one kind/state timeline (both TDS regimes share one lock). */
 export function scopeLockKey(companyId: string, kind: string, state: string | null) {
   return `statutory:${companyId}:${kind}:${state ?? "*"}`;
 }

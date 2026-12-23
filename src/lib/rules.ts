@@ -418,6 +418,81 @@ export interface PayrollInput {
   otBuckets?: { minutes: number; multiplier: number }[];
   lateDeduction: number;
   rules: PayrollRules;
+  /**
+   * Statutory terms resolved from published StatutoryRule rows (India). Each
+   * component given here replaces the matching PayrollRules values; a missing
+   * component keeps the PayrollRules behaviour. Optional: callers that omit it
+   * get exactly the previous calculation.
+   */
+  statutory?: StatutoryInput;
+  /**
+   * Taxable earnings that are not wages for PF/ESI/PT/LWF (e.g. leave
+   * encashment). Paid in full; not prorated by LOP.
+   */
+  nonWageEarnings?: { code: string; name: string; amount: number }[];
+  /**
+   * Monthly TDS from the income-tax engine. Returning null keeps the built-in
+   * annualised estimate.
+   */
+  tds?: (ctx: TdsContext) => { amount: number; source: string } | null;
+}
+
+/** Where a statutory value came from: "rule:<id> v<version>", "policy:<id>" or "company settings". */
+export type StatutorySource = string;
+
+export interface StatutoryInput {
+  /** Source label for components still taken from PayrollRules. */
+  baseSource: StatutorySource;
+  pf?: { employeeRate: number; employerRate: number; epsRate: number; edliRate: number; adminChargesRate: number; wageCeiling: number; ceilingApplies: boolean; source: StatutorySource };
+  /** `continuing`: covered earlier in the same contribution period, so covered whatever this month's wage. */
+  esi?: { employeeRate: number; employerRate: number; grossCeiling: number; continuing: boolean; source: StatutorySource };
+  /** Slabs already narrowed to the employee's gender and this month's amounts. */
+  pt?: { slabs: { from: number; to: number | null; amount: number }[]; source: StatutorySource };
+  /** A published LWF rule for the state; `due` = this month is a deduction month. Replaces any LWF component. */
+  lwf?: { employeeAmount: number; employerAmount: number; wageCeiling: number | null; due: boolean; source: StatutorySource };
+}
+
+export interface TdsContext {
+  /** This month's taxable earnings after LOP (wages + non-wage earnings). */
+  taxableGross: number;
+  /** Of which non-wage (one-off) earnings. */
+  nonWageGross: number;
+  pfEmployee: number;
+  professionalTax: number;
+}
+
+/** Statutory wages and contributions of one payslip (componentsJson.statutory). */
+export interface StatutorySummary {
+  pfGrossWages: number;
+  pfWages: number;
+  epsWages: number;
+  edliWages: number;
+  pfEmployee: number;
+  pfEmployerShare: number | null;
+  eps: number | null;
+  edli: number | null;
+  adminCharges: number | null;
+  esiCovered: boolean;
+  esiWages: number;
+  esiEmployee: number;
+  esiEmployer: number | null;
+  ptGross: number;
+  pt: number;
+  lwfWages: number;
+  lwfEmployee: number;
+  lwfEmployer: number;
+  tds: number;
+  rateSource: { pf: StatutorySource; esi: StatutorySource; pt: StatutorySource; lwf: StatutorySource; tds: StatutorySource };
+}
+
+/**
+ * Monthly PT under rule slabs: the first slab starts at 0 and includes it,
+ * later ones start above `from`; `to` is inclusive (null = no limit). Same
+ * semantics as professionalTax() in statutory-rules.ts.
+ */
+export function ptFromSlabs(slabs: { from: number; to: number | null; amount: number }[], monthlyGross: number): number {
+  const slab = slabs.find((s) => (s.from === 0 ? monthlyGross >= 0 : monthlyGross > s.from) && (s.to === null || monthlyGross <= s.to));
+  return slab?.amount ?? 0;
 }
 
 export interface PayslipLine {
@@ -436,6 +511,8 @@ export interface PayrollResult {
   lopDays: number;
   workedDays: number;
   paidDays: number;
+  /** Present only when the caller passed `statutory`. */
+  statutory?: StatutorySummary;
 }
 
 function round2(n: number): number {
@@ -504,40 +581,102 @@ export function computePayroll(input: PayrollInput): PayrollResult {
     lines.push({ code: "OT_PAY", name: "Overtime Pay", type: "EARNING", amount: otPay });
     grossEarnings += otPay;
   }
+  // Non-wage earnings (leave encashment): taxable, outside statutory wages.
+  let nonWageGross = 0;
+  for (const extra of input.nonWageEarnings ?? []) {
+    const amount = round2(extra.amount);
+    if (amount <= 0) continue;
+    lines.push({ code: extra.code, name: extra.name, type: "EARNING", amount });
+    grossEarnings += amount;
+    nonWageGross += amount;
+  }
+  nonWageGross = round2(nonWageGross);
 
   // 4. Statutory deductions (country preset)
   const deductions: PayslipLine[] = [];
   const earnedFraction = totalDays > 0 ? Math.max(0, totalDays - input.lopDays) / totalDays : 1;
-  const statutoryGross = Math.max(0, grossEarnings - lopAmount);
+  // Wages for ESI/PT/LWF: earned gross after LOP, without non-wage earnings.
+  const statutoryGross = Math.max(0, (nonWageGross ? grossEarnings - nonWageGross : grossEarnings) - lopAmount);
+  const s = input.statutory;
+  let summary: StatutorySummary | undefined;
   if (r.countryPreset === "IN") {
     // PF wages = basic + dearness allowance (EPF Act s.2(b)); DA is the
     // salary component with code "DA".
-    const pfWage = Math.min(pfWages(input.basic, input.components) * earnedFraction, r.pfWageCeiling);
-    const pf = round2((pfWage * r.pfEmployeeRate) / 100);
+    const pfGross = pfWages(input.basic, input.components) * earnedFraction;
+    const pfCeiling = s?.pf ? s.pf.wageCeiling : r.pfWageCeiling;
+    const pfWage = s?.pf && !s.pf.ceilingApplies ? pfGross : Math.min(pfGross, pfCeiling);
+    const pf = round2((pfWage * (s?.pf ? s.pf.employeeRate : r.pfEmployeeRate)) / 100);
     if (pf > 0) deductions.push({ code: "PF", name: "Provident Fund (Employee)", type: "DEDUCTION", amount: pf });
+    // Employer side (from a published rule only): EPS and EDLI are always on
+    // wages up to the ceiling; the rest of the employer share goes to EPF.
+    const cappedPf = Math.min(pfGross, pfCeiling);
+    let pfEmployerShare: number | null = null, eps: number | null = null, edli: number | null = null, adminCharges: number | null = null;
+    if (s?.pf) {
+      const employerTotal = round2((pfWage * s.pf.employerRate) / 100);
+      eps = Math.min(employerTotal, round2((cappedPf * s.pf.epsRate) / 100));
+      pfEmployerShare = round2(employerTotal - eps);
+      edli = round2((cappedPf * s.pf.edliRate) / 100);
+      adminCharges = round2((pfWage * s.pf.adminChargesRate) / 100);
+    }
 
     // ESI coverage is decided on wages without overtime; once covered, the
-    // contribution is on all wages paid including OT.
-    if (statutoryGross - otPay <= r.esiGrossCeiling) {
-      const esi = round2((statutoryGross * r.esiEmployeeRate) / 100);
+    // contribution is on all wages paid including OT. A published rule's
+    // contribution period keeps an already-covered employee covered.
+    const esiCovered = (s?.esi?.continuing ?? false) || statutoryGross - otPay <= (s?.esi ? s.esi.grossCeiling : r.esiGrossCeiling);
+    let esi = 0;
+    if (esiCovered) {
+      esi = round2((statutoryGross * (s?.esi ? s.esi.employeeRate : r.esiEmployeeRate)) / 100);
       if (esi > 0) deductions.push({ code: "ESI", name: "ESI (Employee)", type: "DEDUCTION", amount: esi });
     }
+    const esiEmployer = s?.esi && esiCovered ? round2((statutoryGross * s.esi.employerRate) / 100) : null;
 
     const monthlyGrossForPT = statutoryGross;
-    const ptSlab = r.ptAnnualSlabs.find((s) => monthlyGrossForPT > s.from && monthlyGrossForPT <= s.to);
-    if (ptSlab && ptSlab.monthly > 0) {
-      deductions.push({ code: "PT", name: "Professional Tax", type: "DEDUCTION", amount: ptSlab.monthly });
+    let pt = 0;
+    if (s?.pt) pt = round2(ptFromSlabs(s.pt.slabs, monthlyGrossForPT));
+    else {
+      const ptSlab = r.ptAnnualSlabs.find((slab) => monthlyGrossForPT > slab.from && monthlyGrossForPT <= slab.to);
+      pt = ptSlab && ptSlab.monthly > 0 ? ptSlab.monthly : 0;
+    }
+    if (pt > 0) deductions.push({ code: "PT", name: "Professional Tax", type: "DEDUCTION", amount: pt });
+
+    // LWF from a published rule: only in a deduction month and within the wage ceiling.
+    let lwfEmployee = 0, lwfEmployer = 0;
+    if (s?.lwf?.due && (s.lwf.wageCeiling === null || statutoryGross <= s.lwf.wageCeiling)) {
+      lwfEmployee = round2(s.lwf.employeeAmount);
+      lwfEmployer = round2(s.lwf.employerAmount);
+      if (lwfEmployee > 0) deductions.push({ code: "LWF", name: "Labour Welfare Fund", type: "DEDUCTION", amount: lwfEmployee });
     }
 
-    // TDS estimate: annualise this month's taxable pay, apply slabs, rebate and cess, take 1/12.
-    const tdsAnnual = annualIncomeTax(statutoryGross * 12 - r.standardDeduction, upgradePayrollRules(r));
-    const tds = round2(tdsAnnual / 12);
+    // TDS: the income-tax engine when it answers, else the built-in estimate
+    // (annualise this month's wages, add one-off earnings once, apply slabs,
+    // rebate and cess, take 1/12).
+    const taxableGross = round2(statutoryGross + nonWageGross);
+    const external = input.tds?.({ taxableGross, nonWageGross, pfEmployee: pf, professionalTax: pt }) ?? null;
+    const tds = external
+      ? round2(Math.max(0, external.amount))
+      : round2(annualIncomeTax(statutoryGross * 12 + nonWageGross - r.standardDeduction, upgradePayrollRules(r)) / 12);
     if (tds > 0) deductions.push({ code: "TDS", name: "Income Tax (TDS)", type: "DEDUCTION", amount: tds });
+
+    if (s) {
+      summary = {
+        pfGrossWages: round2(pfGross), pfWages: round2(pfWage), epsWages: round2(cappedPf), edliWages: round2(cappedPf),
+        pfEmployee: pf, pfEmployerShare, eps, edli, adminCharges,
+        esiCovered, esiWages: esiCovered ? round2(statutoryGross) : 0, esiEmployee: esi, esiEmployer,
+        ptGross: round2(monthlyGrossForPT), pt,
+        lwfWages: round2(statutoryGross), lwfEmployee, lwfEmployer, tds,
+        rateSource: {
+          pf: s.pf?.source ?? s.baseSource, esi: s.esi?.source ?? s.baseSource, pt: s.pt?.source ?? s.baseSource,
+          lwf: s.lwf?.source ?? s.baseSource, tds: external?.source ?? s.baseSource,
+        },
+      };
+    }
   }
 
   // 5. Other configured deductions (advance, loan, etc.)
   for (const c of input.components) {
     if (c.type !== "DEDUCTION") continue;
+    // A published LWF rule replaces the compensation schedule's LWF line.
+    if (s?.lwf && r.countryPreset === "IN" && c.code === "LWF") continue;
     const full = c.calcType === "FIXED" ? c.value : (input.basic * c.value) / 100;
     const amount = round2(full);
     if (amount > 0) deductions.push({ code: c.code, name: c.name, type: "DEDUCTION", amount });
@@ -568,5 +707,6 @@ export function computePayroll(input: PayrollInput): PayrollResult {
     // fractions) plus paid leave. LOP normalization to the payroll
     // denominator is the caller's job and is reported separately.
     paidDays: round2(Math.max(0, input.presentDays + input.paidLeaveDays)),
+    ...(summary ? { statutory: summary } : {}),
   };
 }
