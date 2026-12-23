@@ -18,6 +18,11 @@ const PAGE_ROLES: [prefix: string, roles: string[]][] = [
   ["/employees", ["ADMIN", "HR", "MANAGER"]],
   ["/reports", ["ADMIN", "HR", "MANAGER"]],
   ["/invoices", ["ADMIN", "HR", "MANAGER"]],
+  ["/compliance", ["ADMIN", "HR"]],
+  // More specific settings pages first: the first matching prefix wins.
+  ["/settings/permissions", ["ADMIN"]],
+  ["/settings/approvals", ["ADMIN"]],
+  ["/settings/plants", ["ADMIN", "HR"]],
   ["/settings", ["ADMIN", "HR", "MANAGER"]],
 ];
 

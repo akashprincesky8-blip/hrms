@@ -4,7 +4,7 @@ import { ApiError, handle, requireAuth, jsonError, issueMessage } from "@/lib/ap
 import { writeAudit } from "@/lib/audit";
 import type { Prisma } from "@prisma/client";
 
-type Tx = Pick<Prisma.TransactionClient, "department" | "employee">;
+type Tx = Pick<Prisma.TransactionClient, "department" | "employee" | "location">;
 const MAX_DEPARTMENT_DEPTH = 100;
 
 /**
@@ -12,7 +12,11 @@ const MAX_DEPARTMENT_DEPTH = 100;
  * head must be a current employee, and a parent must not sit below the
  * department itself (departmentId = null for a new department).
  */
-async function checkStructure(tx: Tx, companyId: string, departmentId: string | null, input: { parentDepartmentId?: string | null; headEmployeeId?: string | null }) {
+async function checkStructure(tx: Tx, companyId: string, departmentId: string | null, input: { parentDepartmentId?: string | null; headEmployeeId?: string | null; locationId?: string | null }) {
+  // Plant the department belongs to (null = company-wide): same company only.
+  if (input.locationId && !(await tx.location.count({ where: { id: input.locationId, companyId } }))) {
+    throw new ApiError(400, "The plant does not belong to this company");
+  }
   if (input.headEmployeeId) {
     const head = await tx.employee.findFirst({ where: { id: input.headEmployeeId, companyId }, select: { status: true } });
     if (!head) throw new ApiError(400, "The department head must be an employee of this company");
@@ -57,6 +61,7 @@ const createSchema = z.object({
   level: z.number().int().min(1).optional(),
   parentDepartmentId: z.string().min(1).nullable().optional(),
   headEmployeeId: z.string().min(1).nullable().optional(),
+  locationId: z.string().min(1).nullable().optional(),
 }).refine((value) => value.kind !== "DEPARTMENT" || !!value.code, {
   message: "Department code is required",
   path: ["code"],
@@ -73,10 +78,10 @@ export const POST = handle(async (req: Request) => {
     await checkStructure(tx, session.companyId, null, d);
     const dept = await tx.department.create({
       data: { companyId: session.companyId, name: d.name, code: d.code!.toUpperCase(),
-        parentDepartmentId: d.parentDepartmentId ?? null, headEmployeeId: d.headEmployeeId ?? null },
+        parentDepartmentId: d.parentDepartmentId ?? null, headEmployeeId: d.headEmployeeId ?? null, locationId: d.locationId ?? null },
     });
     await writeAudit({ companyId: session.companyId, userId: session.sub, action: "DEPARTMENT_CREATED", entity: "Department", entityId: dept.id,
-      meta: { name: dept.name, code: dept.code, parentDepartmentId: dept.parentDepartmentId, headEmployeeId: dept.headEmployeeId } }, tx);
+      meta: { name: dept.name, code: dept.code, parentDepartmentId: dept.parentDepartmentId, headEmployeeId: dept.headEmployeeId, locationId: dept.locationId } }, tx);
     return dept;
   });
     return Response.json({ department: dept }, { status: 201 });
@@ -99,6 +104,7 @@ const updateSchema = z.object({
   level: z.number().int().min(1).optional(),
   parentDepartmentId: z.string().min(1).nullable().optional(),
   headEmployeeId: z.string().min(1).nullable().optional(),
+  locationId: z.string().min(1).nullable().optional(),
 });
 
 /** Rename a department (name/code, parent, head) or designation (title/level). */
@@ -120,6 +126,7 @@ export const PATCH = handle(async (req: Request) => {
         name: d.name, ...(d.code ? { code: d.code.toUpperCase() } : {}),
         ...(d.parentDepartmentId !== undefined ? { parentDepartmentId: d.parentDepartmentId } : {}),
         ...(d.headEmployeeId !== undefined ? { headEmployeeId: d.headEmployeeId } : {}),
+        ...(d.locationId !== undefined ? { locationId: d.locationId } : {}),
       } });
     } else {
       if (!(await tx.designation.count({ where }))) throw new ApiError(404, "Designation not found");

@@ -6,6 +6,7 @@ import { getCompanySettings, isHoliday } from "@/lib/attendance";
 import { addCalendarDays, dateOnlyInTimeZone, monthStart, zonedDateTimeToUtc } from "@/lib/utils";
 import { visibleAnnouncementsWhere } from "@/lib/audit";
 import { teamScope } from "@/lib/workforce";
+import { allOf, plantEmployeeFilter } from "@/lib/plant-scope";
 
 export const GET = handle(async () => {
   const session = await requireAuth();
@@ -17,8 +18,12 @@ export const GET = handle(async () => {
   const isAdmin = ["ADMIN", "HR"].includes(session.role);
   const isManager = session.role === "MANAGER";
   const holidayToday = await isHoliday(session.companyId, dateOnly);
-  const people: Prisma.EmployeeWhereInput = isAdmin ? {} : isManager ? teamScope(session) : { id: session.employeeId ?? "" };
-  const ownScope = isAdmin ? {} : { employee: people };
+  // A user limited to plants (UserPlantAccess; never ADMIN) counts only those
+  // plants, intersected with the team scope. Self-only views are unaffected.
+  const plants = isAdmin || isManager ? await plantEmployeeFilter(session) : {};
+  const plantLimited = Object.keys(plants).length > 0;
+  const people: Prisma.EmployeeWhereInput = isAdmin ? plants : isManager ? allOf(teamScope(session), plants) : { id: session.employeeId ?? "" };
+  const ownScope = isAdmin && !plantLimited ? {} : { employee: people };
   // Approvers never see their own requests in the queue (someone else decides them).
   const othersPending: Prisma.EmployeeWhereInput = { companyId: session.companyId, AND: [people, { id: { not: session.employeeId ?? "" } }] };
   const canApprove = isAdmin || isManager;
@@ -108,11 +113,11 @@ export const GET = handle(async () => {
   ]);
 
   // Late adjustments are decided by HR/administrators only.
-  const pendingLate = isAdmin ? await db.lateAdjustment.count({where:{status:"PENDING",attendance:{companyId:session.companyId}, employeeId:{not:session.employeeId ?? ""}}}) : 0;
+  const pendingLate = isAdmin ? await db.lateAdjustment.count({where:{status:"PENDING",attendance:{companyId:session.companyId, ...(plantLimited ? { employee: plants } : {})}, employeeId:{not:session.employeeId ?? ""}}}) : 0;
   return Response.json({
     today: { presentToday, lateToday, onLeaveToday, absentToday, notStartedToday, isHolidayToday: holidayToday },
     otMonthHours: Math.round(((otMonth._sum.actualMinutes ?? 0) / 60) * 10) / 10,
-    trend, myToday, pendingLate, pendingApprovals: pendingLate + pendingRegularizations + pendingLeaves + pendingOt + pendingExtensions, teamScope: isAdmin ? "company" : isManager ? "team" : "self", timezone: settings.timezone,
+    trend, myToday, pendingLate, pendingApprovals: pendingLate + pendingRegularizations + pendingLeaves + pendingOt + pendingExtensions, teamScope: isAdmin ? "company" : isManager ? "team" : "self", plantLimited, timezone: settings.timezone,
     announcements, upcomingHoliday, notifications, role: session.role, name: session.name,
   });
 });

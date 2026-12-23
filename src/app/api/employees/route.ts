@@ -1,4 +1,5 @@
 import { teamScope } from "@/lib/workforce";
+import { plantEmployeeFilter } from "@/lib/plant-scope";
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import bcrypt from "bcryptjs";
@@ -19,8 +20,9 @@ export const GET = handle(async (req: Request) => {
   // "reports to" picker), unpaginated and without pay or statutory fields.
   if (url.searchParams.get("view") === "options") {
     const session = await requireAuth(["ADMIN", "HR"]);
+    // A user limited to plants picks only from those plants (ADMIN never is).
     const employees = await db.employee.findMany({
-      where: { companyId: session.companyId, status: { not: "EXITED" } },
+      where: { companyId: session.companyId, status: { not: "EXITED" }, AND: [await plantEmployeeFilter(session)] },
       select: { id: true, employeeCode: true, firstName: true, lastName: true },
       orderBy: { employeeCode: "asc" },
       take: 20000,
@@ -40,8 +42,10 @@ export const GET = handle(async (req: Request) => {
     : statusParam === "ALL" ? {} : { status: statusParam as (typeof EMPLOYEE_STATUSES)[number] };
   const pagination = parsePagination(url, { defaultPageSize: 100, maxPageSize: 200 });
   if (!pagination) return jsonError("page and pageSize must be positive integers (pageSize ≤ 200)");
+  // Team and plant limits intersect: a manager limited to plants sees only
+  // the part of their team at those plants.
   const where: Prisma.EmployeeWhereInput = {
-    AND: teamScope(session),
+    AND: [teamScope(session), await plantEmployeeFilter(session)],
     companyId: session.companyId,
     ...(q ? { OR: [
       { firstName: { contains: q, mode: "insensitive" } }, { lastName: { contains: q, mode: "insensitive" } },

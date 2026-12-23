@@ -1,51 +1,136 @@
 import { z } from "zod";
+import type { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
-import { handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
+import { ApiError, handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { writeAudit } from "@/lib/audit";
+import { dateOnlySchema } from "@/lib/validation";
+import { parseDateOnly } from "@/lib/utils";
+import { INDIAN_STATES, lockPlants, normalizeStateCode } from "@/lib/plant-scope";
 
 /**
- * Work locations (plants, offices, stores). Employees are assigned to one;
- * when "Reject punches outside an assigned location geo-fence" is on, the
- * mobile check-in must be within `geoFenceRadiusM` of these coordinates.
- * Coordinates are visible to ADMIN/HR only.
+ * Work locations = the plant master (plants, offices, warehouses, sites).
+ * Employees are assigned to one; when "Reject punches outside an assigned
+ * location geo-fence" is on, the mobile check-in must be within
+ * `geoFenceRadiusM` of these coordinates. Coordinates and statutory
+ * registrations are visible to ADMIN/HR only.
+ *
+ * Plant fields are all optional so older clients (name/address/geo only)
+ * keep working: `code` is unique per company, `state` is an Indian state/UT
+ * code, `headEmployeeId` must be a current employee of this company.
  */
+
+type Tx = Prisma.TransactionClient;
+
+const optionalText = (max: number) => z.string().trim().max(max).optional().nullable();
+const registration = z.string().trim().toUpperCase().regex(/^[A-Z0-9/-]{3,30}$/, "Registration numbers use letters, digits, / or - (3–30 characters)").optional().nullable().or(z.literal(""));
+
+const plantFields = {
+  address: optionalText(300),
+  code: z.string().trim().toUpperCase().regex(/^[A-Z0-9_-]{1,20}$/, "Plant code uses letters, digits, - or _ (up to 20)").optional().nullable().or(z.literal("")),
+  kind: z.enum(["PLANT", "OFFICE", "WAREHOUSE", "SITE"]).optional(),
+  state: z.string().trim().optional().nullable().or(z.literal("")),
+  headEmployeeId: z.string().min(1).optional().nullable().or(z.literal("")),
+  pfEstablishmentCode: registration,
+  esiEmployerCode: registration,
+  factoryLicenceNo: optionalText(60),
+  factoryLicenceValidTo: dateOnlySchema.optional().nullable().or(z.literal("")),
+  ptRegistrationNo: registration,
+  lwfRegistrationNo: registration,
+  isActive: z.boolean().optional(),
+};
 
 const bodySchema = z
   .object({
     name: z.string().trim().min(2).max(120),
-    address: z.string().trim().max(300).optional().nullable(),
     geoLat: z.number().min(-90).max(90).optional().nullable(),
     geoLng: z.number().min(-180).max(180).optional().nullable(),
     geoFenceRadiusM: z.number().int().min(25).max(5000).default(200),
+    ...plantFields,
   })
   .refine((d) => (d.geoLat == null) === (d.geoLng == null), { message: "Latitude and longitude must be given together", path: ["geoLng"] });
 
 const patchSchema = z
   .object({
     name: z.string().trim().min(2).max(120).optional(),
-    address: z.string().trim().max(300).optional().nullable(),
     geoLat: z.number().min(-90).max(90).optional().nullable(),
     geoLng: z.number().min(-180).max(180).optional().nullable(),
     geoFenceRadiusM: z.number().int().min(25).max(5000).optional(),
+    ...plantFields,
   })
   .refine((d) => (d.geoLat === undefined) === (d.geoLng === undefined) && (d.geoLat === null) === (d.geoLng === null), { message: "Latitude and longitude must be given together", path: ["geoLng"] });
+
+type PlantInput = Partial<z.infer<typeof bodySchema>>;
+const PLANT_KEYS = ["code", "kind", "state", "headEmployeeId", "pfEstablishmentCode", "esiEmployerCode", "factoryLicenceNo", "factoryLicenceValidTo", "ptRegistrationNo", "lwfRegistrationNo", "isActive"] as const;
+
+/** Validate plant fields against the company and turn them into Prisma data (only keys that were sent). */
+async function plantData(tx: Tx, companyId: string, existing: { id: string; headEmployeeId: string | null } | null, d: PlantInput): Promise<Partial<Prisma.LocationUncheckedCreateInput>> {
+  const data: Partial<Prisma.LocationUncheckedCreateInput> = {};
+  const blank = (value: string | null | undefined) => (value === undefined ? undefined : value ? value : null);
+  if (d.code !== undefined) {
+    const code = blank(d.code);
+    if (code) {
+      const clash = await tx.location.findFirst({ where: { companyId, code: { equals: code, mode: "insensitive" }, ...(existing ? { id: { not: existing.id } } : {}) }, select: { id: true } });
+      if (clash) throw new ApiError(409, `Plant code ${code} is already used by another location`);
+    }
+    data.code = code;
+  }
+  if (d.state !== undefined) {
+    if (d.state) {
+      const state = normalizeStateCode(d.state);
+      if (!state) throw new ApiError(400, "State must be an Indian state or union-territory code such as MH or KA");
+      data.state = state;
+    } else data.state = null;
+  }
+  if (d.headEmployeeId !== undefined) {
+    const headEmployeeId = blank(d.headEmployeeId);
+    // An unchanged head is not re-checked, so other fields stay editable after the head exits.
+    if (headEmployeeId && headEmployeeId !== existing?.headEmployeeId) {
+      const head = await tx.employee.findFirst({ where: { id: headEmployeeId, companyId }, select: { status: true } });
+      if (!head) throw new ApiError(400, "The plant head must be an employee of this company");
+      if (head.status === "EXITED") throw new ApiError(400, "The plant head has exited; choose a current employee");
+    }
+    data.headEmployeeId = headEmployeeId;
+  }
+  if (d.factoryLicenceValidTo !== undefined) data.factoryLicenceValidTo = d.factoryLicenceValidTo ? parseDateOnly(d.factoryLicenceValidTo) : null;
+  if (d.kind !== undefined) data.kind = d.kind;
+  if (d.isActive !== undefined) data.isActive = d.isActive;
+  for (const key of ["pfEstablishmentCode", "esiEmployerCode", "factoryLicenceNo", "ptRegistrationNo", "lwfRegistrationNo"] as const) {
+    if (d[key] !== undefined) data[key] = blank(d[key]);
+  }
+  return data;
+}
+
+
+const STATUTORY = ["pfEstablishmentCode", "esiEmployerCode", "factoryLicenceNo", "factoryLicenceValidTo", "ptRegistrationNo", "lwfRegistrationNo"] as const;
 
 export const GET = handle(async () => {
   const session = await requireAuth();
   const canSeeCoords = ["ADMIN", "HR"].includes(session.role);
   const locations = await db.location.findMany({
     where: { companyId: session.companyId },
-    include: { _count: { select: { employees: true } } },
+    include: { _count: { select: { employees: true, userAccess: true } } },
     orderBy: { name: "asc" },
     take: 500,
   });
+  const headIds = [...new Set(locations.map((l) => l.headEmployeeId).filter((id): id is string => !!id))];
+  const heads = headIds.length
+    ? await db.employee.findMany({ where: { id: { in: headIds }, companyId: session.companyId }, select: { id: true, employeeCode: true, firstName: true, lastName: true, status: true } })
+    : [];
+  const headById = new Map(heads.map((h) => [h.id, h]));
   return Response.json({
-    locations: locations.map(({ _count, geoLat, geoLng, ...rest }) => ({
-      ...rest,
-      employeeCount: _count.employees,
-      hasGeoFence: geoLat != null && geoLng != null,
-      ...(canSeeCoords ? { geoLat, geoLng } : {}),
-    })),
+    locations: locations.map(({ _count, geoLat, geoLng, ...rest }) => {
+      const head = rest.headEmployeeId ? headById.get(rest.headEmployeeId) : undefined;
+      const visible: Record<string, unknown> = { ...rest };
+      if (!canSeeCoords) for (const key of STATUTORY) delete visible[key];
+      return {
+        ...visible,
+        headEmployee: head ? { id: head.id, employeeCode: head.employeeCode, name: `${head.firstName} ${head.lastName}`, status: head.status } : null,
+        employeeCount: _count.employees,
+        hasGeoFence: geoLat != null && geoLng != null,
+        ...(canSeeCoords ? { geoLat, geoLng, userAccessCount: _count.userAccess } : {}),
+      };
+    }),
+    states: INDIAN_STATES.map(([code, name]) => ({ code, name })),
   });
 });
 
@@ -57,10 +142,15 @@ export const POST = handle(async (req: Request) => {
   const exists = await db.location.findUnique({ where: { companyId_name: { companyId: session.companyId, name: d.name } } });
   if (exists) return jsonError("A location with this name already exists", 409);
   const location = await db.$transaction(async (tx) => {
+    await lockPlants(tx, session.companyId);
+    const plant = await plantData(tx, session.companyId, null, d);
     const location = await tx.location.create({
-      data: { companyId: session.companyId, name: d.name, address: d.address || null, geoLat: d.geoLat ?? null, geoLng: d.geoLng ?? null, geoFenceRadiusM: d.geoFenceRadiusM },
+      data: {
+        companyId: session.companyId, name: d.name, address: d.address || null, geoLat: d.geoLat ?? null, geoLng: d.geoLng ?? null, geoFenceRadiusM: d.geoFenceRadiusM,
+        ...plant,
+      },
     });
-    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "LOCATION_CREATED", entity: "Location", entityId: location.id, meta: { name: d.name, geoFence: d.geoLat != null } }, tx);
+    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "LOCATION_CREATED", entity: "Location", entityId: location.id, meta: { name: d.name, geoFence: d.geoLat != null, code: location.code, kind: location.kind, state: location.state } }, tx);
     return location;
   });
   return Response.json({ location }, { status: 201 });
@@ -84,6 +174,8 @@ export const PATCH = handle(async (req: Request) => {
     if (clash) return jsonError("A location with this name already exists", 409);
   }
   const location = await db.$transaction(async (tx) => {
+    await lockPlants(tx, session.companyId);
+    const plant = await plantData(tx, session.companyId, existing, d);
     const location = await tx.location.update({
       where: { id: existing.id },
       data: {
@@ -91,9 +183,13 @@ export const PATCH = handle(async (req: Request) => {
         ...(d.address !== undefined ? { address: d.address || null } : {}),
         ...(d.geoLat !== undefined ? { geoLat: d.geoLat, geoLng: d.geoLng } : {}),
         ...(d.geoFenceRadiusM !== undefined ? { geoFenceRadiusM: d.geoFenceRadiusM } : {}),
+        ...plant,
       },
     });
-    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "LOCATION_UPDATED", entity: "Location", entityId: location.id, meta: { fields: Object.keys(d) } }, tx);
+    const changed = PLANT_KEYS.filter((key) => d[key] !== undefined);
+    const before = Object.fromEntries(changed.map((key) => [key, existing[key]]));
+    const after = Object.fromEntries(changed.map((key) => [key, location[key]]));
+    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "LOCATION_UPDATED", entity: "Location", entityId: location.id, meta: { fields: Object.keys(d), before, after } }, tx);
     return location;
   });
   return Response.json({ location });
@@ -107,6 +203,11 @@ export const DELETE = handle(async (req: Request) => {
     return jsonError(`${existing._count.employees} employee(s) are assigned to ${existing.name}; move them to another location first`, 409);
   }
   await db.$transaction(async (tx) => {
+    await lockPlants(tx, session.companyId);
+    // Deleting a plant would cascade away users' plant access; a user limited
+    // to only this plant would then see every plant. Make the admin decide.
+    const access = await tx.userPlantAccess.count({ where: { locationId: existing.id } });
+    if (access) throw new ApiError(409, `${access} user(s) are limited to ${existing.name}; change their plant access first`);
     await tx.location.delete({ where: { id: existing.id } });
     await writeAudit({ companyId: session.companyId, userId: session.sub, action: "LOCATION_DELETED", entity: "Location", entityId: existing.id, meta: { name: existing.name } }, tx);
   });
