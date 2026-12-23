@@ -17,10 +17,11 @@ export default function Settlements(){
  <div className="sm:col-span-2 lg:col-span-3"><GratuityPreview/></div>
  </Entry></details></Card>
  {!data.rows.length&&<EmptyState title="No settlements"/>}
- {data.rows.map(r=><Card key={r.id} title={`${r.employee.employeeCode} · ${r.employee.firstName} ${r.employee.lastName} · ${fmtMoney(r.net)}`} subtitle={`Last day ${fmtDate(r.lastDay)} · Advance recovery ${fmtMoney(r.breakdown.advance)}`} action={<Badge>{r.status}</Badge>}>
+ {data.rows.map(r=><Card key={r.id} title={`${r.employee.employeeCode} · ${r.employee.firstName} ${r.employee.lastName} · ${Number(r.net)<0?`Recoverable from employee ${fmtMoney(-Number(r.net))}`:fmtMoney(r.net)}`} subtitle={`Last day ${fmtDate(r.lastDay)} · Advance recovery ${fmtMoney(r.breakdown.advance)}`} action={<Badge>{r.status}</Badge>}>
  <div className="mb-3 flex flex-wrap gap-3 text-sm">{['handover','settlement'].map(type=><a key={type} className="btn-secondary" href={`/api/settlements?id=${r.id}&type=${type}`} download>Download {type} PDF</a>)}{r.note} {r.paymentRef}</div>
  {data.admin&&r.preparedBy!==data.sub&&r.status==='PENDING'&&<Entry compact label="Review" submit={v=>save({action:'review',id:r.id,note:v.note,approve:v.decision==='Approve'})}><Input name="decision" label="Decision" options={['Approve','Reject']}/><Input name="note" label="Approval or rejection reason"/></Entry>}
- {data.admin&&r.status==='APPROVED'&&<Entry compact label="Record payment and close" submit={v=>save({...v,action:'pay',id:r.id})}><Input name="paidOn" type="date" label="Paid on" initial={todayISO()}/><Input name="reference" label="Completed payment reference"/></Entry>}
+ {data.admin&&r.status==='APPROVED'&&Number(r.net)>=0&&<Entry compact label="Record payment and close" submit={v=>save({...v,action:'pay',id:r.id})}><Input name="paidOn" type="date" label="Paid on" initial={todayISO()}/><Input name="reference" label="Completed payment reference"/></Entry>}
+ {data.admin&&r.status==='APPROVED'&&Number(r.net)<0&&<Entry compact label="Record repayment received and close" submit={v=>save({...v,action:'recover',id:r.id})}><Input name="paidOn" type="date" label="Received on" initial={todayISO()}/><Input name="reference" label="Repayment receipt reference"/></Entry>}
  </Card>)}</fieldset>}</div>
 }
 

@@ -7,6 +7,7 @@ import { getCompanySettings, isDateInLockedPayroll, isHoliday, PAYROLL_LOCKED_ME
 import { isPayrollWorkingDay, roundTo } from "@/lib/rules";
 import { monthStart, weekStart } from "@/lib/utils";
 import { writeAudit } from "@/lib/audit";
+import { notifyEmployee } from "@/lib/notify";
 
 type Ctx = { params: Promise<{ id: string }> };
 const reviewSchema = z.object({
@@ -96,6 +97,10 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
     });
     await writeAudit({ companyId: session.companyId, userId: session.sub, action: `OVERTIME_${status}`,
       entity: "OvertimeLog", entityId: id, meta: { actualMinutes: updatedLog.actualMinutes, ...(preApproval ? { preApprovedMinutes: approvedMinutes } : {}) } }, tx);
+    await notifyEmployee(tx, session.companyId, log.employeeId, {
+      title: `Your overtime for ${log.date.toISOString().slice(0, 10)} was ${status === "APPROVED" ? (preApproval ? "pre-approved" : "approved") : "rejected"}`,
+      body: note ?? null, link: "/overtime", type: "ATTENDANCE",
+    });
     return { conflict: false as const, log: updatedLog };
   }, { isolationLevel: "Serializable" }).catch((error: unknown) => {
     if (error instanceof Error && error.message === "OT_MINIMUM") {

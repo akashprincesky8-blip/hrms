@@ -1,6 +1,7 @@
 import {z} from 'zod';
 import {db} from '@/lib/db';
 import {writeAudit} from '@/lib/audit';
+import {notifyEmployee,notifyRequestApprovers} from '@/lib/notify';
 import {ApiError,handle,jsonError,requireAuth} from '@/lib/api';
 import {dateOnlySchema, monthSchema} from '@/lib/validation';
 import {monthStart,currentMonth,dateOnlyInTimeZone} from '@/lib/utils';
@@ -32,7 +33,7 @@ export const GET=handle(async()=>{
 export const POST=handle(async req=>{
  const parsed=action.safeParse(await req.json().catch(()=>null));if(!parsed.success)return jsonError('Check the amount, date and required fields');
  const d=parsed.data;
- const {companyId,employeeId,sub}=await requireAuth(d.action==='pay'?['ADMIN']:['cash','review'].includes(d.action)?['ADMIN','HR']:undefined);
+ const {companyId,employeeId,sub,name}=await requireAuth(d.action==='pay'?['ADMIN']:['cash','review'].includes(d.action)?['ADMIN','HR']:undefined);
  const now=new Date(),{timezone}=await getCompanySettings(companyId);
  await db.$transaction(async tx=>{
   let id:string;
@@ -42,6 +43,8 @@ export const POST=handle(async req=>{
    if(!employeeId)throw new ApiError(403,'Employee profile required');
    id=d.action==='expense'?(await tx.expenseClaim.create({data:{employeeId,category:d.category,amount:d.amount,expenseDate:new Date(d.date),title:d.reason}})).id:
     (await tx.salaryAdvance.create({data:{employeeId,amount:d.amount,reason:d.reason}})).id;
+   // Finance is reviewed by HR/administrators only; amounts stay out of alerts.
+   await notifyRequestApprovers(tx,companyId,employeeId,{title:`${name} submitted ${d.action==='expense'?'an expense claim':'a salary advance request'}`,body:d.action==='expense'?d.category:null,link:'/finance',type:'APPROVAL'},{managers:false});
   }else if(d.action==='cash'){
    id=(await tx.cashEntry.create({data:{companyId,category:d.category,purpose:d.reason,amount:d.direction==='IN'?d.amount:-d.amount,createdBy:sub,date:new Date(d.date),voucher:d.voucher}})).id;
   }else if(d.action==='review'){
@@ -58,12 +61,18 @@ export const POST=handle(async req=>{
    }else if(d.type==='expense')count=(await tx.expenseClaim.updateMany({where,data:{status,reviewNote:d.note,reviewedAt:now,reviewedById:sub}})).count;
    else count=(await tx.salaryAdvance.updateMany({where,data:{status,reviewer:sub,note:d.note}})).count;
    if(!count)throw new ApiError(409,'Another reviewer required or already reviewed');
+   if(d.type!=='cash'){
+    const owner=d.type==='expense'?await tx.expenseClaim.findUnique({where:{id},select:{employeeId:true}}):await tx.salaryAdvance.findUnique({where:{id},select:{employeeId:true}});
+    if(owner)await notifyEmployee(tx,companyId,owner.employeeId,{title:`Your ${d.type==='expense'?'expense claim':'salary advance'} was ${d.approve?'approved':'rejected'}`,body:d.note,link:'/finance',type:'PAYROLL'});
+   }
   }else{
    id=d.id;
    const where={id,employee:{companyId},status:'APPROVED' as const,paidAt:null,employeeId:{not:employeeId??''}};
    const data={paidAt:now,paymentRef:d.reference};
    if(d.type==='expense'){
     if(!(await tx.expenseClaim.updateMany({where,data})).count)throw new ApiError(409,'Check approval, employee and payment status');
+    const claim=await tx.expenseClaim.findUnique({where:{id},select:{employeeId:true}});
+    if(claim)await notifyEmployee(tx,companyId,claim.employeeId,{title:'Your expense claim was paid',body:`Reference ${d.reference}`,link:'/finance',type:'PAYROLL'});
    }else{
     if(!d.month||!d.count||d.month<currentMonth(now,timezone))throw new ApiError(400,'Choose current or future recovery month and instalments');
     const advance=await tx.salaryAdvance.findFirst({where:{...where,employee:{companyId,status:"ACTIVE"}}});if(!advance)throw new ApiError(409,'Check approval, employee and payment status');
@@ -72,6 +81,7 @@ export const POST=handle(async req=>{
     const first=monthStart(d.month);
     await tx.salaryAdvance.update({where:{id},data});
     await tx.advanceDue.createMany({data:Array.from({length:count},(_,i)=>({advanceId:id,employeeId:advance.employeeId,date:new Date(Date.UTC(first.getUTCFullYear(),first.getUTCMonth()+i,1)),amount:(Math.floor(paise/count)+(i<paise%count?1:0))/100}))});
+    await notifyEmployee(tx,companyId,advance.employeeId,{title:'Your salary advance was paid',body:`Recovery from ${d.month} in ${count} ${count===1?'instalment':'instalments'}`,link:'/finance',type:'PAYROLL'});
    }
   }
   await writeAudit({companyId,userId:sub,entity:type,entityId:id,action:`FINANCE_${d.action.toUpperCase()}`,meta:{...d}},tx);

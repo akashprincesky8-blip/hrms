@@ -4,9 +4,18 @@ import { ApiError } from "./errors";
 import { computeGratuity } from "./gratuity";
 import { compensation } from "./payroll-inputs";
 
+const missingWages = () =>
+  new ApiError(409, "Verify the last-drawn basic and DA before computing gratuity");
+
 /** Shared by both preview endpoints and settlement creation. Inside a financial
  * transaction callers must pass tx so dates, wages and recoveries agree.
  * DA must be an earning with the explicit code DA in the salary structure.
+ *
+ * The wage basis is exactly the one payroll pays from: the latest basic
+ * revision effective on or before the last working day, else the assigned
+ * salary's basic, else Employee.baseSalary (employees created through the UI
+ * have no EmployeeSalary row, so payroll paid them baseSalary with no DA).
+ * Missing, zero or not-yet-effective wages still fail closed.
  */
 export async function gratuityPreview(
   companyId: string,
@@ -22,6 +31,7 @@ export async function gratuityPreview(
       lastName: true,
       dateOfJoining: true,
       dateOfLeaving: true,
+      baseSalary: true,
     },
   });
   if (!employee?.dateOfLeaving)
@@ -33,16 +43,20 @@ export async function gratuityPreview(
     where: { employeeId: employee.id },
     include: { structure: true },
   });
-  if (!salary || salary.effectiveFrom > employee.dateOfLeaving) {
-    throw new ApiError(
-      409,
-      "Verify the last-drawn basic and DA before computing gratuity",
-    );
-  }
-  const basicMonthly = Number(salary.basicAmount);
+  // A salary that only starts after the last working day was never drawn.
+  if (salary && salary.effectiveFrom > employee.dateOfLeaving) throw missingWages();
+  const revision = await tx.salaryRevision.findFirst({
+    where: { employeeId: employee.id, effectiveFrom: { lte: employee.dateOfLeaving } },
+    orderBy: { effectiveFrom: "desc" },
+    select: { basicAmount: true },
+  });
+  const basicMonthly = Number(
+    revision?.basicAmount ?? salary?.basicAmount ?? employee.baseSalary ?? 0,
+  );
+  if (!Number.isFinite(basicMonthly) || !(basicMonthly > 0)) throw missingWages();
   const { components } = compensation(
     basicMonthly,
-    salary.structure.componentsJson,
+    salary ? salary.structure.componentsJson : [],
   );
   const dearnessAllowanceMonthly = components
     .filter(
@@ -72,6 +86,11 @@ export async function gratuityPreview(
     },
     basicMonthly,
     dearnessAllowanceMonthly,
+    wageSource: revision
+      ? ("SALARY_REVISION" as const)
+      : salary
+        ? ("EMPLOYEE_SALARY" as const)
+        : ("EMPLOYEE_BASE_SALARY" as const),
     ...result,
   };
 }

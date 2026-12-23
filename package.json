@@ -29,7 +29,7 @@
   "dependencies": {
     "@prisma/client": "^6.2.0",
     "@simplewebauthn/browser": "^14.2.0",
-    "@simplewebauthn/server": "^14.2.0",
+    "@simplewebauthn/server": "^14.2.1",
     "@vladmandic/face-api": "^1.7.15",
     "bcryptjs": "^2.4.3",
     "jose": "^6.3.1",
@@ -44,12 +44,12 @@
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3.3.7",
-    "@playwright/test": "^1.66.0",
+    "@playwright/test": "^1.66.1",
     "@prisma/adapter-pg": "^6.19.3",
     "@types/bcryptjs": "^2.4.6",
     "@types/node": "^20.19.43",
     "@types/pdfkit": "^0.17.7",
-    "@types/react": "^19.0.0",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.0.0",
     "@types/web-push": "^3.6.4",
     "@vitest/coverage-v8": "^4.1.12",

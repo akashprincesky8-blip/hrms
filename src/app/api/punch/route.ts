@@ -4,10 +4,11 @@ import { db } from "@/lib/db";
 import { ApiError, handle, jsonError } from "@/lib/api";
 import { getCompanySettings, distanceMeters } from "@/lib/attendance";
 import { resolveBiometricPolicy } from "@/lib/biometrics";
-import { performCheckIn, performCheckOut } from "@/lib/punch";
+import { NoOpenCheckInError, performCheckIn, performCheckOut } from "@/lib/punch";
 import { dateOnlyInTimeZone, todayISO } from "@/lib/utils";
-import { authenticateDevice, buddySecretValid, signIdentity, verifyIdentity } from "@/lib/kiosk";
+import { authenticateDevice, buddySecretValid, KIOSK_EMPLOYEE_LIMIT, KIOSK_ROSTER_LIMIT, signIdentity, verifyIdentity } from "@/lib/kiosk";
 import { ChallengePurpose, completeAuthentication } from "@/lib/webauthn";
+import { logInfo } from "@/lib/logger";
 
 /**
  * Office-kiosk punch endpoint.
@@ -23,21 +24,36 @@ import { ChallengePurpose, completeAuthentication } from "@/lib/webauthn";
 export const GET = handle(async (req: Request) => {
   const device = await authenticateDevice(req);
   const settings = await getCompanySettings(device.companyId);
-  const [employees, template] = await Promise.all([
+  const [fetched, template, templateCount] = await Promise.all([
     db.employee.findMany({
       where: { companyId: device.companyId, status: { in: ["ACTIVE", "ON_LEAVE"] }, faceTemplates: { some: { status: "ACTIVE" } } },
       select: { id: true, employeeCode: true, firstName: true, lastName: true, department: { select: { name: true } } },
       orderBy: { firstName: "asc" },
-      take: 1000,
+      // One extra row tells us the list was cut, without an unbounded read.
+      take: KIOSK_EMPLOYEE_LIMIT + 1,
     }),
     db.companySettings.findUnique({ where: { companyId: device.companyId }, select: { biometricJson: true } }),
+    db.faceTemplate.count({
+      where: { companyId: device.companyId, status: "ACTIVE", employee: { status: { in: ["ACTIVE", "ON_LEAVE"] } } },
+    }),
   ]);
+  const employeesTruncated = fetched.length > KIOSK_EMPLOYEE_LIMIT;
+  const employees = employeesTruncated ? fetched.slice(0, KIOSK_EMPLOYEE_LIMIT) : fetched;
+  const rosterTruncated = templateCount > KIOSK_ROSTER_LIMIT;
+  if (employeesTruncated || rosterTruncated) {
+    logInfo("kiosk", "Kiosk lists truncated", { deviceId: device.id, companyId: device.companyId, templateCount, employeeLimit: KIOSK_EMPLOYEE_LIMIT, rosterLimit: KIOSK_ROSTER_LIMIT });
+  }
   const policy = resolveBiometricPolicy(template?.biometricJson);
   return Response.json({
     device: { code: device.code, label: device.label, requireFace: device.requireFace, allowBuddy: device.allowBuddy },
     policy: { matchThreshold: policy.matchThreshold, minimumQuality: policy.minimumQuality, buddyPunch: policy.buddyPunch, passkeyRequired: policy.passkeyRequired },
     /** Enrolled employees' faces are matched on the device engine in the browser. */
     employees: employees.map((e) => ({ id: e.id, code: e.employeeCode, name: `${e.firstName} ${e.lastName}`, department: e.department?.name ?? "" })),
+    /** True when more people are enrolled than this device downloads. */
+    employeesTruncated,
+    rosterTruncated,
+    enrolledFaces: templateCount,
+    rosterLimit: KIOSK_ROSTER_LIMIT,
     threshold: policy.matchThreshold,
     timezone: settings.timezone,
     today: dateOnlyInTimeZone(new Date(), settings.timezone).toISOString().slice(0, 10),
@@ -124,6 +140,7 @@ export const POST = handle(async (req: Request) => {
   }
 
   let operatorEmployeeId: string | null = null;
+  let operatorUserId: string | null = null;
   let operatorRole = "EMPLOYEE";
   if (d.operator) {
     if (!device.allowBuddy) throw new ApiError(403, "Buddy punches are disabled on this device");
@@ -138,14 +155,15 @@ export const POST = handle(async (req: Request) => {
       throw new ApiError(403, "The verifying employee's check is missing or expired");
     }
     operatorEmployeeId = operator.employee.id;
+    operatorUserId = operator.id;
     operatorRole = operator.role;
   }
   const actor = {
     companyId: device.companyId,
     employeeId: employee.id,
-    userId: operatorEmployeeId
-      ? (await db.employee.findUniqueOrThrow({ where: { id: operatorEmployeeId }, select: { userId: true } })).userId ?? "kiosk"
-      : employee.userId ?? "kiosk",
+    // For a buddy punch this is the verifier's User id, which is what the
+    // supervisor allowlist (policy.supervisorIds) is checked against.
+    userId: operatorUserId ?? employee.userId ?? "kiosk",
     role: operatorRole,
     name: `${employee.firstName} ${employee.lastName}`,
     operatorEmployeeId,
@@ -154,7 +172,8 @@ export const POST = handle(async (req: Request) => {
     lat: coords.lat,
     lng: coords.lng,
     accuracy: d.accuracy,
-    deviceCode: device.code,
+    // Authenticated by its device key above: the only way a punch is tagged FACE_KIOSK.
+    device,
     evidence: d.evidence,
     passkey,
   };
@@ -167,19 +186,71 @@ export const POST = handle(async (req: Request) => {
     return Response.json({ ok: true, moment: "OUT", record: result.record, computed: result.computed, presence: result.presence, missedIn: false, today: todayISO(new Date(), settings.timezone) });
   } catch (error) {
     // A kiosk that was offline/closed earlier may find a punch missing. Never
-    // invent hours: tell the operator and queue a review for HR instead.
-    if (error instanceof ApiError && d.moment === "OUT" && error.status === 400) {
-      await db.notification.create({
-        data: {
-          userId: (await db.user.findFirst({ where: { companyId: device.companyId, role: "HR", isActive: true }, select: { id: true } }))?.id ?? (await db.user.findFirstOrThrow({ where: { companyId: device.companyId, role: "ADMIN", isActive: true }, select: { id: true } })).id,
-          title: "Missing punch reported from office device",
-          body: `${employee.employeeCode} checked out on ${device.label} without a recorded check-in. Review attendance.`,
-          link: "/attendance",
-          type: "ATTENDANCE",
-        },
-      }).catch(() => undefined);
+    // invent hours: tell the operator and queue a review for HR instead. Only
+    // the genuine "nothing to close" case qualifies — a bad/stale face scan,
+    // low quality, a check-in too old to close, a geofence or payroll lock
+    // error is returned to the kiosk as an error like any other.
+    if (error instanceof NoOpenCheckInError && d.moment === "OUT") {
+      await reportMissedCheckIn({ device, employee, actorUserId: actor.userId, timezone: settings.timezone, attemptedOutAt: new Date() });
       return Response.json({ ok: true, moment: "OUT", missedIn: true, message: "No check-in was recorded today. HR has been notified to review." });
     }
     throw error;
   }
 });
+
+/**
+ * Keep the attempted checkout so HR can regularize it: an audit row with the
+ * exact OUT time (the attendance record itself is not invented) and a
+ * notification to HR (or Admin when the company has no HR user).
+ */
+async function reportMissedCheckIn(input: {
+  device: { id: string; code: string; label: string; companyId: string };
+  employee: { id: string; employeeCode: string; firstName: string; lastName: string };
+  actorUserId: string;
+  timezone: string;
+  attemptedOutAt: Date;
+}) {
+  const { device, employee, attemptedOutAt } = input;
+  const companyId = device.companyId;
+  const localDate = todayISO(attemptedOutAt, input.timezone);
+  const localTime = new Intl.DateTimeFormat("en-IN", { timeZone: input.timezone, hour: "2-digit", minute: "2-digit", hour12: true }).format(attemptedOutAt);
+  try {
+    const audit = await db.auditLog.create({
+      data: {
+        companyId,
+        userId: input.actorUserId === "kiosk" ? null : input.actorUserId,
+        action: "ATTENDANCE_MISSED_CHECK_IN",
+        entity: "Employee",
+        entityId: employee.id,
+        metaJson: {
+          attemptedOutAt: attemptedOutAt.toISOString(),
+          localDate,
+          localTime,
+          device: device.code,
+          deviceId: device.id,
+          source: "FACE_KIOSK",
+        },
+      },
+    });
+    const recipient =
+      (await db.user.findFirst({ where: { companyId, role: "HR", isActive: true }, select: { id: true }, orderBy: { createdAt: "asc" } })) ??
+      (await db.user.findFirst({ where: { companyId, role: "ADMIN", isActive: true }, select: { id: true }, orderBy: { createdAt: "asc" } }));
+    if (!recipient) {
+      logInfo("kiosk", "Missed check-in has no HR/Admin recipient", { companyId, employeeId: employee.id, auditId: audit.id });
+      return;
+    }
+    await db.notification.create({
+      data: {
+        userId: recipient.id,
+        title: "Missing punch reported from office device",
+        body: `${employee.employeeCode} (${employee.firstName} ${employee.lastName}) checked out on ${device.label} at ${localTime} on ${localDate} without a recorded check-in. Regularize the day with this OUT time.`,
+        link: "/attendance",
+        type: "ATTENDANCE",
+      },
+    });
+  } catch (error) {
+    // The worker has already been told HR will review; never fail the scan
+    // because the review queue could not be written.
+    logInfo("kiosk", "Could not record missed check-in", { companyId, employeeId: employee.id, error: error instanceof Error ? error.message : String(error) });
+  }
+}

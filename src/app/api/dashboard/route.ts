@@ -1,29 +1,37 @@
+import type { Prisma } from "@prisma/client";
 import { isPayrollWorkingDay } from "@/lib/rules";
 import { db } from "@/lib/db";
 import { handle, requireAuth } from "@/lib/api";
 import { getCompanySettings, isHoliday } from "@/lib/attendance";
 import { addCalendarDays, dateOnlyInTimeZone, monthStart, zonedDateTimeToUtc } from "@/lib/utils";
 import { visibleAnnouncementsWhere } from "@/lib/audit";
+import { teamScope } from "@/lib/workforce";
 
 export const GET = handle(async () => {
   const session = await requireAuth();
   const settings = await getCompanySettings(session.companyId);
   const dateOnly = dateOnlyInTimeZone(new Date(), settings.timezone);
   const month = monthStart(dateOnly.toISOString().slice(0, 7));
-  const isApprover = ["ADMIN", "HR"].includes(session.role);
+  // ADMIN/HR see the company, a MANAGER their team (themself + direct
+  // reports, as for leave/OT approvals), everyone else only themself.
+  const isAdmin = ["ADMIN", "HR"].includes(session.role);
+  const isManager = session.role === "MANAGER";
   const holidayToday = await isHoliday(session.companyId, dateOnly);
-  const ownScope = isApprover ? {} : {employeeId:session.employeeId ?? ""};
+  const people: Prisma.EmployeeWhereInput = isAdmin ? {} : isManager ? teamScope(session) : { id: session.employeeId ?? "" };
+  const ownScope = isAdmin ? {} : { employee: people };
+  // Approvers never see their own requests in the queue (someone else decides them).
+  const othersPending: Prisma.EmployeeWhereInput = { companyId: session.companyId, AND: [people, { id: { not: session.employeeId ?? "" } }] };
+  const canApprove = isAdmin || isManager;
 
   const [todayRecords, eligible] = await Promise.all([
     db.attendanceRecord.findMany({
-      where: isApprover ? { companyId: session.companyId, date: dateOnly } : { employeeId: session.employeeId ?? "", date: dateOnly },
+      where: { companyId: session.companyId, date: dateOnly, ...ownScope },
       select: { employeeId: true, status: true },
     }),
     db.employee.findMany({
       where: {
         companyId: session.companyId, status: { in: ["ACTIVE", "ON_LEAVE"] }, dateOfJoining: { lte: dateOnly },
-        OR: [{ dateOfLeaving: null }, { dateOfLeaving: { gte: dateOnly } }],
-        ...(isApprover ? {} : { id: session.employeeId ?? "" }),
+        AND: [{ OR: [{ dateOfLeaving: null }, { dateOfLeaving: { gte: dateOnly } }] }, people],
       },
       select: { id: true, defaultShift: { select: { graceMinutes:true, workingDays:true, startTime: true, companyId: true } } },
     }),
@@ -85,23 +93,26 @@ export const GET = handle(async () => {
     trend.push({ date: `${day.getUTCDate()}/${day.getUTCMonth() + 1}`, presentPct: total ? Math.round(present / total * 100) : 0, late, present, total });
   }
 
-  const [myToday, pendingRegularizations, pendingLeaves, pendingOt, announcements, upcomingHoliday, notifications] = await Promise.all([
+  const [myToday, pendingRegularizations, pendingLeaves, pendingOt, pendingExtensions, announcements, upcomingHoliday, notifications] = await Promise.all([
     session.employeeId ? db.attendanceRecord.findUnique({
       where: { employeeId_date: { employeeId: session.employeeId, date: dateOnly } }, include: { shiftType: true },
     }) : Promise.resolve(null),
-    isApprover ? db.regularizationRequest.count({ where: { employee: { companyId: session.companyId }, status: "PENDING" } }) : Promise.resolve(0),
-    isApprover ? db.leaveRequest.count({ where: { employee: { companyId: session.companyId }, status: "PENDING" } }) : Promise.resolve(0),
-    isApprover ? db.overtimeLog.count({ where: { companyId: session.companyId, status: { in: ["PENDING", "AUTO_DRAFT"] } } }) : Promise.resolve(0),
+    // Regularizations are decided by HR/administrators only.
+    isAdmin ? db.regularizationRequest.count({ where: { employee: othersPending, status: "PENDING" } }) : Promise.resolve(0),
+    canApprove ? db.leaveRequest.count({ where: { employee: othersPending, status: "PENDING" } }) : Promise.resolve(0),
+    canApprove ? db.overtimeLog.count({ where: { companyId: session.companyId, employee: othersPending, status: { in: ["PENDING", "AUTO_DRAFT"] } } }) : Promise.resolve(0),
+    canApprove ? db.hourExtensionRequest.count({ where: { companyId: session.companyId, employee: othersPending, status: "PENDING" } }) : Promise.resolve(0),
     db.announcement.findMany({ where: await visibleAnnouncementsWhere(session.companyId, session.employeeId ?? null, session.role), orderBy: { publishedAt: "desc" }, take: 3 }),
     db.holiday.findFirst({ where: { companyId: session.companyId, date: { gte: dateOnly } }, orderBy: { date: "asc" } }),
     db.notification.findMany({ where: { userId: session.sub, isRead: false }, orderBy: { createdAt: "desc" }, take: 5 }),
   ]);
 
-  const pendingLate = isApprover ? await db.lateAdjustment.count({where:{status:"PENDING",attendance:{companyId:session.companyId}}}) : 0;
+  // Late adjustments are decided by HR/administrators only.
+  const pendingLate = isAdmin ? await db.lateAdjustment.count({where:{status:"PENDING",attendance:{companyId:session.companyId}, employeeId:{not:session.employeeId ?? ""}}}) : 0;
   return Response.json({
     today: { presentToday, lateToday, onLeaveToday, absentToday, notStartedToday, isHolidayToday: holidayToday },
     otMonthHours: Math.round(((otMonth._sum.actualMinutes ?? 0) / 60) * 10) / 10,
-    trend, myToday, pendingLate, pendingApprovals: pendingLate + pendingRegularizations + pendingLeaves + pendingOt, timezone: settings.timezone,
+    trend, myToday, pendingLate, pendingApprovals: pendingLate + pendingRegularizations + pendingLeaves + pendingOt + pendingExtensions, teamScope: isAdmin ? "company" : isManager ? "team" : "self", timezone: settings.timezone,
     announcements, upcomingHoliday, notifications, role: session.role, name: session.name,
   });
 });

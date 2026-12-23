@@ -54,20 +54,40 @@ export function escapeCsvCell(v: unknown): string {
   return `"${safe.replaceAll('"', '""')}"`;
 }
 
+/**
+ * CSV text for rows whose keys may differ: the header is the union of all
+ * keys in first-seen order, and every cell (headers included) is escaped.
+ * CRLF line endings, as RFC 4180 and Excel expect.
+ */
+export function toCsv(rows: Record<string, unknown>[]): string {
+  const headers: string[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    for (const key of Object.keys(row)) {
+      if (!seen.has(key)) {
+        seen.add(key);
+        headers.push(key);
+      }
+    }
+  }
+  return [
+    headers.map(escapeCsvCell).join(","),
+    ...rows.map((r) => headers.map((h) => escapeCsvCell(r[h])).join(",")),
+  ].join("\r\n");
+}
+
+/** UTF-8 byte-order mark: without it Excel decodes CSV as ANSI and garbles ₹ and Devanagari. */
+export const CSV_BOM = "\uFEFF";
+
 export function downloadCsv(filename: string, rows: Record<string, unknown>[]) {
   if (rows.length === 0) return;
-  const headers = Object.keys(rows[0]);
-  const escape = escapeCsvCell;
-  const csv = [
-    headers.join(","),
-    ...rows.map((r) => headers.map((h) => escape(r[h])).join(",")),
-  ].join("\n");
-  const blob = new Blob([csv], { type: "text/csv" });
+  const blob = new Blob([CSV_BOM + toCsv(rows)], { type: "text/csv;charset=utf-8" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = filename;
   a.click();
-  URL.revokeObjectURL(a.href);
+  // Revoking synchronously can cancel the download in some browsers.
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
 /** Collect stable, numbered pages for existing registers and complete CSV exports. */

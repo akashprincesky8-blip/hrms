@@ -105,6 +105,23 @@ export default function PayrollPage() {
     catch (error) { setError(error instanceof Error ? error.message : "Could not delete run"); }
   }
 
+  // A calculated run that is not approved or paid can be discarded and
+  // recalculated; the server reverses payslips, OT, advance and absence rows.
+  async function discardRun(run: Run) {
+    const reason = window.prompt(`Why discard the ${run.month} calculation? (at least 10 characters, recorded in the audit log)`)?.trim();
+    if (reason === undefined) return;
+    if (reason.length < 10) { setError("Give a reason of at least 10 characters to discard a calculation"); return; }
+    if (!window.confirm(`Discard payroll calculation for ${run.month}? Its payslips and generated absences will be removed so it can be recalculated.`)) return;
+    setRunning(true);
+    setSuccess(null);
+    try {
+      await api(`/api/payroll/run?id=${encodeURIComponent(run.id)}`, { method: "DELETE", body: JSON.stringify({ reason }) });
+      await load();
+      setSuccess(`Calculation for ${run.month} discarded; correct the inputs and run payroll again`);
+    } catch (e) { setError(e instanceof Error ? e.message : "Could not discard calculation"); }
+    finally { setRunning(false); }
+  }
+
   async function decide(run: Run, action: "approve" | "record-payment") {
     const reference = action === "record-payment" ? window.prompt("Enter the completed payment reference. This does not send money.") : undefined;
     if (reference === null || (action === "approve" && !window.confirm(`Approve payroll for ${run.month}?`))) return;
@@ -192,6 +209,7 @@ export default function PayrollPage() {
               </p>
               {adminId && r.month === month && r.status === "COMPLETED" && r.processedById !== adminId && <button className="btn-primary mt-2" disabled={running} onClick={() => decide(r,"approve")}>Approve payroll</button>}
               {adminId && r.month === month && r.status === "LOCKED" && !r.paidAt && <button className="btn-secondary mt-2" disabled={running} onClick={() => decide(r,"record-payment")}>Record payment</button>}
+              {r.month === month && r.status === "COMPLETED" && !r.paidAt && <button className="mt-2 block text-xs font-medium text-red-600" disabled={running} onClick={() => discardRun(r)}>Discard calculation</button>}
               {r.status === "FAILED" && <button className="mt-2 text-xs font-medium text-red-600" onClick={() => removeFailedRun(r.id)}>Delete and retry</button>}
             </Card>
           ))}

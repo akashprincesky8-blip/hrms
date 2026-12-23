@@ -643,7 +643,9 @@ describe("database-backed route workflows", () => {
     for(const action of ['approve','record-payment'])expect((await call(decidePayroll,send('PATCH','/api/payroll/run',{action,id,reference:'bank-final'}))).status).toBe(200);
     const exit=(input:object)=>call(settle,post('/api/settlements',input));
     const preparation={action:'prepare',code:'FINAL',receiver:'E',pendingWork:'None',assets:'Returned',access:'Revoked',clearance:'HR',arrears:0,leave:200,overtime:0,bonus:100,gratuity:500,gratuityBasis:'Test',other:0,notice:0,deductions:0};
-    // Missing verified wages must not bypass the guard or reserve recoveries.
+    // Without a salary row gratuity falls back to the payroll wage basis; a
+    // claimed amount above that statutory entitlement is still refused and
+    // must not reserve recoveries.
     expect((await exit(preparation)).status).toBe(409);
     const structure=await shared.db.salaryStructure.create({data:{companyId:'c',name:'Exit wages',componentsJson:[]}});
     await shared.db.employeeSalary.create({data:{employeeId:employee.id,structureId:structure.id,basicAmount:26000,effectiveFrom:new Date('2035-03-01')}});

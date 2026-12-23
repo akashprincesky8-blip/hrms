@@ -6,10 +6,14 @@ import {
   randomUUID,
 } from "node:crypto";
 import { z } from "zod";
+import type { DocumentType } from "@prisma/client";
 import { db } from "@/lib/db";
 import { ApiError, handle, jsonError, requireAuth } from "@/lib/api";
 import { writeAudit } from "@/lib/audit";
 import { dateOnlySchema } from "@/lib/validation";
+import { getCompanySettings } from "@/lib/attendance";
+import { dateOnlyInTimeZone } from "@/lib/utils";
+import { DOCUMENT_TYPES, documentExpiryStatus } from "@/lib/documents";
 
 function key() {
   const value = process.env.DOCUMENT_KEY_HEX ?? "";
@@ -39,6 +43,7 @@ export const GET = handle(async (req) => {
       select: {
         id: true,
         category: true,
+        type: true,
         uploadedAt: true,
         status: true,
         expiryDate: true,
@@ -51,9 +56,14 @@ export const GET = handle(async (req) => {
       },
       orderBy: { uploadedAt: "desc" },
     });
+    // Expiry is a date-only field: compare with today in the company's zone.
+    const today = dateOnlyInTimeZone(new Date(), (await getCompanySettings(companyId)).timezone);
+    const withExpiry = rows.map((row) => ({ ...row, expiryStatus: documentExpiryStatus(row.expiryDate, today) }));
     return Response.json(
       {
-        rows,
+        rows: withExpiry,
+        expiring: withExpiry.filter((row) => row.expiryStatus === "EXPIRING").length,
+        expired: withExpiry.filter((row) => row.expiryStatus === "EXPIRED").length,
         admin,
         configured: /^[a-fA-F0-9]{64}$/.test(
           process.env.DOCUMENT_KEY_HEX ?? "",
@@ -102,6 +112,10 @@ export const POST = handle(async (req) => {
   const file = form.get("file");
   const expiry = form.get("expiry");
   const code = form.get("code");
+  // Optional structured type; `category` stays the free-text label.
+  const rawType = form.get("type");
+  const type = z.enum(DOCUMENT_TYPES as [DocumentType, ...DocumentType[]]).safeParse(rawType || "OTHER");
+  if (!type.success) return jsonError("Choose a valid document type");
   if (
     !category.success ||
     !(file instanceof File) ||
@@ -143,6 +157,7 @@ export const POST = handle(async (req) => {
         id,
         name: category.data,
         category: category.data,
+        type: type.data,
         employeeId: owner.id,
         fileUrl: `/api/documents?id=${id}`,
         mime,

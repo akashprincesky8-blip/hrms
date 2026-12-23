@@ -9,6 +9,10 @@ const bodySchema = z
     accuracy: z.number().nonnegative().optional(),
     lat: z.number().min(-90).max(90).optional(),
     lng: z.number().min(-180).max(180).optional(),
+    /**
+     * Accepted for older clients but ignored: a signed-in phone cannot claim an
+     * office device. Kiosk punches go through /api/punch with the device key.
+     */
     deviceCode: z.string().trim().max(120).optional(),
     slip: z.string().max(600).optional(),
     evidence: z.unknown().optional(),
@@ -54,7 +58,6 @@ export const POST = handle(async (req: Request) => {
       lat: body.data.lat,
       lng: body.data.lng,
       accuracy: body.data.accuracy,
-      deviceCode: body.data.deviceCode,
       slip: body.data.slip,
       evidence: body.data.evidence,
       passkey,

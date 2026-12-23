@@ -15,12 +15,68 @@ const runSchema = z.object({ month: monthSchema });
 type AttendanceRow = { adjustedMinutes: number; appliedGraceMinutes: number | null; shiftType: { graceMinutes: number; workingDays: number; startTime?: string; endTime?: string; breakMinutes?: number } | null; employeeId: string; date: Date; status: string; lateMinutes: number; workedMinutes: number; otMinutes: number };
 type OtRow = { id: string; employeeId: string; date: Date; actualMinutes: number; payableMinutes: number | null; multiplier: unknown; status: string };
 
+const discardSchema = z.object({ reason: z.string().trim().min(10).max(500) });
+const MATERIALISED_STATUSES = ["ABSENT", "ON_LEAVE", "HALF_DAY"] as const;
+
+/**
+ * Discard a calculated (COMPLETED) run that nobody has approved or paid, so a
+ * wrong calculation can be corrected and recalculated. It reverses exactly what
+ * the calculation's final transaction wrote: payslips, overtime allocation
+ * (payroll is the only writer of OvertimeLog.payableMinutes), advance-due
+ * allocations and the attendance rows it materialised. Approved (LOCKED) or
+ * paid runs stay immutable.
+ */
+async function discardCompleted(session: { companyId: string; sub: string }, run: { id: string; month: string; createdAt: Date; totalsJson: Prisma.JsonValue }, reason: string) {
+  const { companyId } = session;
+  const start = monthStart(run.month), end = monthEnd(run.month);
+  const lastDay = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate()));
+  return db.$transaction(async (tx) => {
+    // Row lock: a concurrent approval waits here and then finds no run.
+    const claimed = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "PayrollRun" WHERE id = ${run.id} AND "companyId" = ${companyId} AND status = 'COMPLETED' AND "approvedAt" IS NULL AND "paidAt" IS NULL FOR UPDATE`;
+    if (claimed.length !== 1) throw new ApiError(409, "Payroll run changed; reload and try again");
+    await tx.$queryRaw`SELECT set_config('hrms.payroll_write', 'on', true)`;
+    const slipIds = (await tx.payslip.findMany({ where: { payrollRunId: run.id }, select: { id: true } })).map((slip) => slip.id);
+    if (slipIds.length && await tx.invoiceReconciliation.count({ where: { payslipId: { in: slipIds } } }))
+      throw new ApiError(409, "Payslips in this run are reconciled to supplier invoices; reverse those reconciliations first");
+    if (slipIds.length && await tx.overtimeLog.count({ where: { companyId, payslipId: { in: slipIds }, status: "PAID" } }))
+      throw new ApiError(409, "Overtime in this run is already marked paid");
+    const overtime = slipIds.length
+      ? await tx.overtimeLog.updateMany({ where: { companyId, payslipId: { in: slipIds } }, data: { payslipId: null, payableMinutes: null } })
+      : { count: 0 };
+    const dues = await tx.advanceDue.updateMany({ where: { runId: run.id }, data: { runId: null } });
+    // While a run holds the period, the database guard lets only payroll's own
+    // transaction insert attendance, so unpunched rows created since the run
+    // was claimed are exactly the ones it materialised.
+    const materialised: Prisma.AttendanceRecordWhereInput = {
+      companyId, date: { gte: start, lte: lastDay }, createdAt: { gte: run.createdAt },
+      status: { in: [...MATERIALISED_STATUSES] }, checkInAt: null, checkOutAt: null, workedMinutes: 0,
+    };
+    const expectedAbsent = (run.totalsJson as { absencesMaterialized?: unknown } | null)?.absencesMaterialized;
+    if (typeof expectedAbsent === "number" && await tx.attendanceRecord.count({ where: { ...materialised, status: "ABSENT" } }) !== expectedAbsent)
+      throw new ApiError(409, "Materialised absences no longer match this run; discard refused to protect attendance records");
+    const attendance = await tx.attendanceRecord.deleteMany({ where: materialised });
+    await tx.payrollRun.delete({ where: { id: run.id } }); // payslips cascade
+    await tx.auditLog.create({ data: { companyId, userId: session.sub, action: "PAYROLL_RUN_DISCARDED", entity: "PayrollRun", entityId: run.id,
+      metaJson: { month: run.month, reason, payslips: slipIds.length, overtimeReleased: overtime.count, advanceDuesReleased: dues.count, attendanceRemoved: attendance.count, totals: run.totalsJson ?? null } as Prisma.InputJsonObject } });
+    return { payslips: slipIds.length, attendanceRemoved: attendance.count, advanceDuesReleased: dues.count, overtimeReleased: overtime.count };
+  }, { timeout: 30_000 });
+}
+
 export const DELETE = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR"]);
-  const id = new URL(req.url).searchParams.get("id");
+  const url = new URL(req.url);
+  const id = url.searchParams.get("id");
   if (!id) return jsonError("Run id is required");
   const run = await db.payrollRun.findFirst({ where: { id, companyId: session.companyId } });
   if (!run) return jsonError("Payroll run not found", 404);
+  if (run.status === "LOCKED" || run.approvedAt || run.paidAt) return jsonError("Approved or paid payroll is immutable", 409);
+  if (run.status === "COMPLETED") {
+    const body = await req.json().catch(() => null) as { reason?: unknown } | null;
+    const parsed = discardSchema.safeParse({ reason: body?.reason ?? url.searchParams.get("reason") ?? undefined });
+    if (!parsed.success) return jsonError("Give a reason of at least 10 characters for discarding this calculation");
+    const discarded = await discardCompleted(session, run, parsed.data.reason);
+    return Response.json({ ok: true, discarded });
+  }
   // A PROCESSING run is stale only when its heartbeat (updatedAt, refreshed
   // as processing progresses) has been quiet for 30 minutes.
   const lastActivity = run.updatedAt ?? run.createdAt;
@@ -82,7 +138,9 @@ export const POST = handle(async (req: Request) => {
       const pendingOt = await tx.overtimeLog.count({ where: { companyId:session.companyId, date:pending.date,
         status: {in:settings.otRules.requirePreApproval ? ["PENDING","AUTO_DRAFT"] : ["PENDING"]} } });
       if (pendingLeave || pendingOt) throw new ApiError(409, `Resolve ${pendingLeave} leave and ${pendingOt} overtime requests before payroll`);
-      const dues = await tx.advanceDue.findMany({where:{date:start,runId:null,settlementId:null,advance:{employee:{companyId:session.companyId},paidAt:{not:null}}}});
+      // Every unrecovered, unallocated due up to this month, oldest first, so a
+      // due missed by an earlier run is still recovered (once: runId/settlementId).
+      const dues = await tx.advanceDue.findMany({where:{date:{lte:end},runId:null,settlementId:null,advance:{employee:{companyId:session.companyId},paidAt:{not:null}}},orderBy:[{date:"asc"},{id:"asc"}]});
       const gatePasses = await tx.gatePass.findMany({where:{attendance:{companyId:session.companyId},date:pending.date,status:{in:["PENDING","APPROVED"]}}});
       if(gatePasses.some(p=>!p.returnAt))throw new ApiError(409,"Resolve outstanding gate passes first");
       const payableStatuses: OvertimeStatus[] = settings.otRules.requirePreApproval ? ["APPROVED"] : ["AUTO_DRAFT", "APPROVED"];
@@ -137,7 +195,12 @@ export const POST = handle(async (req: Request) => {
     });
     if (missingHistory.length) throw new ApiError(409, `Payroll needs verified salary history for ${missingHistory.length} employee(s); current salaries became effective after the payroll period started.`);
 
-    if(dues.some(d=>!employees.some(e=>e.id===d.employeeId)))throw new ApiError(409,"Review outstanding advances for employees outside payroll");
+    // Older dues of someone outside this run are left for their F&F settlement;
+    // only a due falling in this month blocks, as before.
+    const inRun = new Set(employees.map((e) => e.id));
+    if(dues.some(d=>d.date>=start&&!inRun.has(d.employeeId)))throw new ApiError(409,"Review outstanding advances for employees outside payroll");
+    const allocatedDues: typeof dues = [];
+    let deferredDues = 0;
     const incomplete = existingAttendance.filter(r => !!r.checkInAt !== !!r.checkOutAt ||
       (["PRESENT", "LATE"].includes(r.status) && r.workedMinutes <= 0));
     if (incomplete.length) throw new ApiError(409, `Resolve ${incomplete.length} missing or incomplete punch(es) before payroll`);
@@ -297,20 +360,35 @@ export const POST = handle(async (req: Request) => {
       }
       paidOtByEmployee.set(employee.id, paidLogs);
 
-      const recovery = dues.filter(d=>d.employeeId===employee.id).reduce((s,d)=>s+Math.round(Number(d.amount)*100),0)/100;
-      if(recovery)components.push({code:"ADVANCE",name:"Salary advance recovery",value:recovery,type:"DEDUCTION",calcType:"FIXED"});
       const unpaidMinutes = gatePasses.filter(p=>p.employeeId===employee.id&&!p.paid&&workDates.has(p.date.toISOString().slice(0,10))).reduce((s,p)=>{
         const row=payableRecords.find(r=>r.date.getTime()===p.date.getTime());
         if(!row || !["PRESENT","LATE"].includes(row.status)) throw new ApiError(409,`Reconcile overlapping absence and unpaid pass for ${employee.employeeCode}`);
         return s+p.minutes;
       },0);
       const passCharge = Number((unpaidMinutes*gross/settings.payrollRules.workingDaysPerMonth/settings.payrollRules.hoursPerDay/60).toFixed(2));
-      if(passCharge)components.push({code:"GATE",name:"Unpaid gate pass",value:passCharge,type:"DEDUCTION",calcType:"FIXED"});
-      const result = computePayroll({
-        basic, gross, components, presentDays, paidLeaveDays, lopDays,
+      const gateLine = passCharge ? [{code:"GATE",name:"Unpaid gate pass",value:passCharge,type:"DEDUCTION" as const,calcType:"FIXED" as const}] : [];
+      const calculate = (lines: typeof components) => computePayroll({
+        basic, gross, components: lines, presentDays, paidLeaveDays, lopDays,
         otMinutes: monthUsed, otMultiplier: settings.otRules.weekdayMultiplier, otBuckets: buckets,
         lateDeduction: late.deductionAmount, rules: policy?.rules??settings.payrollRules,
       });
+      // Recover whole dues oldest first while they fit in this month's pay; any
+      // remainder stays unallocated for the next run or the F&F settlement.
+      const employeeDues = dues.filter(d=>d.employeeId===employee.id);
+      const trial = employeeDues.length ? calculate([...components, ...gateLine]) : null;
+      let headroom = trial ? Math.round((trial.grossEarnings - trial.totalDeductions) * 100) : 0;
+      let recoveryPaise = 0;
+      const recovered: typeof dues = [];
+      for (const due of employeeDues) {
+        const paise = Math.round(Number(due.amount) * 100);
+        if (paise > headroom) break;
+        headroom -= paise; recoveryPaise += paise; recovered.push(due);
+      }
+      allocatedDues.push(...recovered);
+      deferredDues += employeeDues.length - recovered.length;
+      if(recoveryPaise)components.push({code:"ADVANCE",name:"Salary advance recovery",value:recoveryPaise/100,type:"DEDUCTION",calcType:"FIXED"});
+      components.push(...gateLine);
+      const result = calculate(components);
       if(result.totalDeductions>result.grossEarnings)throw new ApiError(409,`Review deductions exceeding earnings for ${employee.employeeCode}`);
       const earnedGross=Math.max(0,result.grossEarnings-(result.lines.find(l=>l.code==="LOP")?.amount??0));
       const pfBase=pfWages(basic,components);
@@ -320,7 +398,7 @@ export const POST = handle(async (req: Request) => {
         paidDays: result.paidDays, lopDays: result.lopDays, grossEarnings: result.grossEarnings,
         otPay: result.otPay, lateDeduction: late.deductionAmount,
         totalDeductions: result.totalDeductions, netPay: result.netPay,
-        componentsJson: { ...result, cost, policyId:version?.id??null, inputs: { contractorId:employee.contractorMonths[0]?.contractorId ?? null, employeeCode: employee.employeeCode, basic, components, workDates: [...workDates], effectiveLate, buckets } } as unknown as Prisma.InputJsonObject,
+        componentsJson: { ...result, cost, policyId:version?.id??null, inputs: { contractorId:employee.contractorMonths[0]?.contractorId ?? null, employeeCode: employee.employeeCode, basic, components, workDates: [...workDates], effectiveLate, buckets, advanceDueIds: recovered.map(d=>d.id), advanceDuesDeferred: employeeDues.length - recovered.length } } as unknown as Prisma.InputJsonObject,
       });
       totalGross += result.grossEarnings;
       totalNet += result.netPay;
@@ -334,9 +412,9 @@ export const POST = handle(async (req: Request) => {
     const finalRun = await db.$transaction(async (tx) => {
       // The database payroll guard permits only this transaction to materialize payroll outputs.
       await tx.$queryRaw`SELECT set_config('hrms.payroll_write', 'on', true)`;
-      if(dues.length){
-        const allocated=await tx.advanceDue.updateMany({where:{id:{in:dues.map(d=>d.id)},runId:null},data:{runId:run.id}});
-        if(allocated.count!==dues.length)throw new ApiError(409,"Advance schedule changed");
+      if(allocatedDues.length){
+        const allocated=await tx.advanceDue.updateMany({where:{id:{in:allocatedDues.map(d=>d.id)},runId:null,settlementId:null},data:{runId:run.id}});
+        if(allocated.count!==allocatedDues.length)throw new ApiError(409,"Advance schedule changed");
       }
       if (generatedAttendance.length) await tx.attendanceRecord.createMany({ data: generatedAttendance, skipDuplicates: true });
       if (payslipData.length) await tx.payslip.createMany({ data: payslipData });
@@ -367,6 +445,7 @@ export const POST = handle(async (req: Request) => {
             employees: payslipData.length, totalGross: Number(totalGross.toFixed(2)),
             totalNet: Number(totalNet.toFixed(2)), totalOtPay: Number(totalOt.toFixed(2)),
             absencesMaterialized: generatedAttendance.filter((row) => row.status === "ABSENT").length,
+            advanceDuesDeferred: deferredDues,
             calculationVersion: 2,
             settingsSnapshot: settings as unknown as Prisma.InputJsonObject,
           },

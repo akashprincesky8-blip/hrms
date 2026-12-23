@@ -6,6 +6,7 @@ import { inOvernightTail, parseHHMM } from "@/lib/rules";
 import { dateOnlySchema } from "@/lib/validation";
 import { addCalendarDays, monthStart, parseDateOnly, zonedDateTimeToUtc } from "@/lib/utils";
 import { notifyApprovers, writeAudit } from "@/lib/audit";
+import { notifyEmployee, notifyRequestApprovers } from "@/lib/notify";
 
 export const GET = handle(async (req:Request) => {
   const session = await requireAuth();
@@ -77,6 +78,11 @@ export const POST = handle(async (req: Request) => {
   });
     await writeAudit({companyId:session.companyId,userId:session.sub,entity:"RegularizationRequest",entityId:saved.id,action:"REGULARIZATION_SUBMITTED",
       meta: JSON.parse(JSON.stringify({before:existing,after:saved}))},tx);
+    // Regularizations are reviewed by HR/administrators only (see PATCH).
+    await notifyRequestApprovers(tx, session.companyId, session.employeeId!, {
+      title: `${session.name} requested an attendance correction for ${input.date}`,
+      link: "/attendance", type: "APPROVAL",
+    }, { managers: false });
     return saved;
   }, {isolationLevel:"Serializable"});
   return Response.json({ request }, { status: 201 });
@@ -122,6 +128,10 @@ export const PATCH = handle(async (req: Request) => {
     });
     if (claimed.count !== 1) throw new ApiError(409, "This request was already reviewed");
     await writeAudit({ companyId: session.companyId, userId: session.sub, action: `REGULARIZATION_${status}`, entity: "RegularizationRequest", entityId: id, meta: {revision:request.revision, reason:request.reason, note:note ?? null, checkIn:request.checkInAt.toISOString(),checkOut:request.checkOutAt.toISOString()} }, tx);
+    await notifyEmployee(tx, session.companyId, request.employeeId, {
+      title: `Attendance correction for ${request.date.toISOString().slice(0, 10)} ${status === "APPROVED" ? "approved" : "rejected"}`,
+      body: note ?? null, link: "/attendance", type: "ATTENDANCE",
+    });
     if (!computed) return { record: null };
 
     // Reject overlaps with full- or half-day approved leave. The request
@@ -192,7 +202,7 @@ export const PATCH = handle(async (req: Request) => {
       await notifyApprovers(session.companyId, {
       title: "Late-arrival escalation",
       body: `${request.employee.firstName} ${request.employee.lastName} reached ${priorLateCount + 1} late marks after regularization.`,
-      link: "/reports", type: "ATTENDANCE",
+      link: "/reports", type: "ATTENDANCE", employeeId: request.employeeId,
       }, tx);
     }
     return { record };

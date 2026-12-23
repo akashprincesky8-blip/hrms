@@ -6,6 +6,7 @@ import { getCompanySettings, isRangeInLockedPayroll, PAYROLL_LOCKED_MESSAGE } fr
 import { dateOnlySchema } from "@/lib/validation";
 import { parseDateOnly, todayISO } from "@/lib/utils";
 import { resolveOpeningBalance, type PriorBalanceLike } from "@/lib/leave";
+import { notifyRequestApprovers } from "@/lib/notify";
 
 export const GET = handle(async () => {
   const session = await requireAuth();
@@ -151,6 +152,12 @@ export const POST = handle(async (req: Request) => {
     });
     await tx.leaveBalance.update({ where: { id: balance.id }, data: { pending: { increment: days } } });
     await tx.auditLog.create({ data: { companyId: session.companyId, userId: session.sub, action: "LEAVE_REQUESTED", entity: "LeaveRequest", entityId: created.id, metaJson: { days: Number(created.days), leaveTypeId: leaveType.id } } });
+    // The reason stays out of the alert: it can be medical or personal.
+    await notifyRequestApprovers(tx, session.companyId, session.employeeId!, {
+      title: `${session.name} applied for ${leaveType.name}`,
+      body: `${input.startDate === input.endDate ? input.startDate : `${input.startDate} to ${input.endDate}`} · ${days} ${days === 1 ? "day" : "days"}${input.isHalfDay ? " (half day)" : ""}`,
+      link: "/leave", type: "APPROVAL",
+    });
     return created;
   }, { isolationLevel: "Serializable" }).catch((error: unknown) => {
     const message = error instanceof Error ? error.message : "";
