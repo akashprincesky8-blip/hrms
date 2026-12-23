@@ -5,6 +5,7 @@ import { UserPlus, Pencil, Search, Eye, UserMinus, Download, KeyRound, Copy } fr
 import { api, post, patch, downloadCsv } from "@/lib/client";
 import { Card, Badge, Spinner, Modal, Field, EmptyState, statusTone } from "@/components/ui";
 import { fmtDate, fmtMoney, todayISO } from "@/lib/utils";
+import { LIFECYCLE_OPTIONS, lifecycleTone } from "../separations/tone";
 
 interface Employee {
   id: string;
@@ -15,6 +16,8 @@ interface Employee {
   phone: string | null;
   employmentType: string;
   status: string;
+  /** Live, Notice, Resigned, Relieved, Left, Absconding, Terminated or Retired (src/lib/lifecycle.ts). */
+  lifecycle?: string;
   baseSalary: string;
   dateOfJoining: string;
   department?: { id: string; name: string } | null;
@@ -36,6 +39,11 @@ interface EmployeeDetail extends Employee {
   pfNumber?: string | null;
   esiNumber?: string | null;
   salary?: { structure: { name: string }; basicAmount: string } | null;
+  noticePeriodDays?: number | null;
+  probationEndsOn?: string | null;
+  confirmedOn?: string | null;
+  statusHistory?: { id: string; fromStatus: string | null; toStatus: string; lifecycle: string; effectiveOn: string; reason: string | null }[];
+  separations?: { id: string; type: string; stage: string; requestedOn: string; expectedLastDay: string | null; actualLastDay: string | null; noticeDays: number; noticeWaivedDays: number; noticeShortfallDays: number }[];
 }
 
 interface Dept { id: string; name: string; _count: { employees: number } }
@@ -53,6 +61,7 @@ const EMPTY = {
 const EMPTY_EXTRA = {
   managerId: "", gender: "", dateOfBirth: "",
   bankName: "", bankAccount: "", bankIfsc: "", panNumber: "", uanNumber: "", pfNumber: "", esiNumber: "",
+  noticePeriodDays: "", probationEndsOn: "", confirmedOn: "",
 };
 type Extra = typeof EMPTY_EXTRA;
 
@@ -70,6 +79,7 @@ export default function EmployeesPage() {
   const [q, setQ] = useState("");
   const [deptFilter, setDeptFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
+  const [lifecycleFilter, setLifecycleFilter] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [editEmp, setEditEmp] = useState<Employee | null>(null);
@@ -98,6 +108,7 @@ export default function EmployeesPage() {
       if (q) params.set("q", q);
       if (deptFilter) params.set("departmentId", deptFilter);
       if (statusFilter) params.set("status", statusFilter);
+      if (lifecycleFilter) params.set("lifecycle", lifecycleFilter);
       // The API is paginated (max 200/page); walk all pages so large
       // directories still load completely.
       const all: Employee[] = [];
@@ -126,7 +137,7 @@ export default function EmployeesPage() {
       setError(e instanceof Error ? e.message : "Failed to load");
     }
     setLoading(false);
-  }, [q, deptFilter, statusFilter]);
+  }, [q, deptFilter, statusFilter, lifecycleFilter]);
 
   useEffect(() => {
     const t = setTimeout(load, 250);
@@ -150,6 +161,8 @@ export default function EmployeesPage() {
       managerId: x.managerId || null, gender: x.gender || undefined, dateOfBirth: x.dateOfBirth || undefined,
       bankName: x.bankName, bankAccount: x.bankAccount, bankIfsc: x.bankIfsc,
       panNumber: x.panNumber, uanNumber: x.uanNumber, pfNumber: x.pfNumber, esiNumber: x.esiNumber,
+      noticePeriodDays: x.noticePeriodDays === "" ? null : Number(x.noticePeriodDays),
+      probationEndsOn: x.probationEndsOn || null, confirmedOn: x.confirmedOn || null,
     } as Record<string, unknown>;
   }
 
@@ -176,6 +189,8 @@ export default function EmployeesPage() {
         managerId: d.managerId ?? "", gender: d.gender ?? "", dateOfBirth: d.dateOfBirth?.slice(0, 10) ?? "",
         bankName: d.bankName ?? "", bankAccount: d.bankAccount ?? "", bankIfsc: d.bankIfsc ?? "",
         panNumber: d.panNumber ?? "", uanNumber: d.uanNumber ?? "", pfNumber: d.pfNumber ?? "", esiNumber: d.esiNumber ?? "",
+        noticePeriodDays: d.noticePeriodDays == null ? "" : String(d.noticePeriodDays),
+        probationEndsOn: d.probationEndsOn?.slice(0, 10) ?? "", confirmedOn: d.confirmedOn?.slice(0, 10) ?? "",
       };
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load profile");
@@ -275,6 +290,7 @@ export default function EmployeesPage() {
       Shift: e.defaultShift?.name ?? "",
       Type: e.employmentType,
       Status: e.status,
+      Lifecycle: e.lifecycle ?? "",
       ...(canEdit ? {"Monthly basic": e.baseSalary} : {}),
       "Date of joining": e.dateOfJoining?.slice(0, 10) ?? "",
     })));
@@ -340,6 +356,11 @@ export default function EmployeesPage() {
             {([["bankName", "Bank name"], ["bankAccount", "Bank account"], ["bankIfsc", "IFSC"], ["panNumber", "PAN"], ["uanNumber", "UAN"], ["pfNumber", "PF number"], ["esiNumber", "ESI number"]] as const).map(([k, label]) => (
               <Field key={k} label={label}><input className="input" value={extra[k]} onChange={(e) => setExtra({ ...extra, [k]: e.target.value })} /></Field>
             ))}
+            <Field label="Notice period (days)" hint="Contractual; used when they resign or are separated. Blank = not recorded">
+              <input type="number" min={0} max={365} inputMode="numeric" className="input" value={extra.noticePeriodDays} onChange={(e) => setExtra({ ...extra, noticePeriodDays: e.target.value })} />
+            </Field>
+            <Field label="Probation ends on"><input type="date" className="input" min={form.dateOfJoining} value={extra.probationEndsOn} onChange={(e) => setExtra({ ...extra, probationEndsOn: e.target.value })} /></Field>
+            <Field label="Confirmed on"><input type="date" className="input" min={form.dateOfJoining} value={extra.confirmedOn} onChange={(e) => setExtra({ ...extra, confirmedOn: e.target.value })} /></Field>
           </div>
         </div>
       )}
@@ -371,8 +392,12 @@ export default function EmployeesPage() {
           <option value="">All departments</option>
           {departments.map((d) => <option key={d.id} value={d.id}>{d.name} ({d._count.employees})</option>)}
         </select>
-        <select className="input w-36" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+        <select aria-label="Status" className="input w-36" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
           {STATUS_FILTERS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select>
+        <select aria-label="Lifecycle" className="input w-40" value={lifecycleFilter} onChange={(e) => setLifecycleFilter(e.target.value)}>
+          <option value="">Any lifecycle</option>
+          {LIFECYCLE_OPTIONS.map((l) => <option key={l} value={l}>{l}</option>)}
         </select>
       </div>
 
@@ -406,7 +431,10 @@ export default function EmployeesPage() {
                     <td className="td">{e.designation?.title ?? "—"}</td>
                     <td className="td">{e.defaultShift?.name ?? "—"}</td>
                     <td className="td"><Badge>{e.employmentType}</Badge></td>
-                    <td className="td"><Badge tone={statusTone(e.status)}>{e.status}</Badge></td>
+                    <td className="td space-x-1">
+                      <Badge tone={statusTone(e.status)}>{e.status}</Badge>
+                      {e.lifecycle && e.lifecycle !== "Live" && <Badge tone={lifecycleTone(e.lifecycle)}>{e.lifecycle}</Badge>}
+                    </td>
                     <td className="td text-right">
                       <div className="flex justify-end gap-1.5">
                         <button className="btn-secondary !px-2.5 !py-1.5" onClick={() => openDetail(e)} aria-label={`View ${e.firstName}'s profile`}><Eye size={13} /> View</button>
@@ -479,6 +507,9 @@ export default function EmployeesPage() {
       <Modal open={!!exiting} onClose={() => setExiting(null)} title={`Exit — ${exiting?.firstName} ${exiting?.lastName}`}>
         <div className="space-y-3 text-sm">
           <p className="text-slate-600">Their login is deactivated; attendance, leave and payroll history is kept. The full and final settlement uses this last working day.</p>
+          {exiting?.lifecycle && ["Notice", "Resigned", "Absconding"].includes(exiting.lifecycle) && (
+            <p className="rounded-lg bg-amber-50 p-2 text-xs text-amber-900">This employee has an open separation ({exiting.lifecycle}). Relieve or withdraw it on the <a className="underline" href="/separations">Separations</a> page instead.</p>
+          )}
           <Field label="Last working day">
             <input type="date" className="input" value={lastDay} min={exiting?.dateOfJoining?.slice(0, 10)} max={todayISO()} onChange={(e) => setLastDay(e.target.value)} />
           </Field>
@@ -497,6 +528,7 @@ export default function EmployeesPage() {
           <div className="space-y-4 text-sm">
             <div className="flex flex-wrap items-center gap-2">
               <Badge tone={statusTone(detail.status)}>{detail.status}</Badge>
+              {detail.lifecycle && <Badge tone={lifecycleTone(detail.lifecycle)}>{detail.lifecycle}</Badge>}
               <Badge>{detail.employmentType}</Badge>
               {detail.user && <Badge tone="brand">{detail.user.role} login</Badge>}
             </div>
@@ -512,6 +544,9 @@ export default function EmployeesPage() {
               <p className="text-slate-500">Shift: <b className="text-slate-700">{detail.defaultShift?.name ?? "—"}</b></p>
               <p className="text-slate-500">Manager: <b className="text-slate-700">{detail.manager ? `${detail.manager.firstName} ${detail.manager.lastName}` : "—"}</b></p>
               {canEdit && <p className="text-slate-500">Monthly basic: <b className="text-slate-700">{fmtMoney(detail.baseSalary)}</b></p>}
+              <p className="text-slate-500">Notice period: <b className="text-slate-700">{detail.noticePeriodDays != null ? `${detail.noticePeriodDays} days` : "—"}</b></p>
+              <p className="text-slate-500">Probation ends: <b className="text-slate-700">{fmtDate(detail.probationEndsOn)}</b></p>
+              <p className="text-slate-500">Confirmed: <b className="text-slate-700">{fmtDate(detail.confirmedOn)}</b></p>
             </div>
 
             <div className="rounded-lg border border-slate-100 bg-slate-50 p-3">
@@ -531,6 +566,39 @@ export default function EmployeesPage() {
               <p className="text-slate-500">
                 Salary structure: <b className="text-slate-700">{detail.salary.structure.name}</b> · basic {fmtMoney(detail.salary.basicAmount)}
               </p>
+            )}
+
+            {!!detail.separations?.length && (
+              <div>
+                <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">Separations</p>
+                <ul className="space-y-1.5">
+                  {detail.separations.map((s) => (
+                    <li key={s.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-100 px-3 py-2">
+                      <span className="font-medium text-slate-700">{s.type.replace(/_/g, " ").toLowerCase().replace(/^./, (c) => c.toUpperCase())}</span>
+                      <Badge>{s.stage}</Badge>
+                      <span className="text-xs text-slate-500">
+                        Requested {fmtDate(s.requestedOn)}{s.expectedLastDay ? ` · expected ${fmtDate(s.expectedLastDay)}` : ""}{s.actualLastDay ? ` · last day ${fmtDate(s.actualLastDay)}` : ""}
+                        {` · notice ${s.noticeDays}d`}{s.noticeWaivedDays ? `, ${s.noticeWaivedDays}d waived` : ""}{s.actualLastDay && s.noticeShortfallDays ? `, ${s.noticeShortfallDays}d short` : ""}
+                      </span>
+                      <a className="ml-auto text-xs text-brand-700 underline" href={`/separations?id=${encodeURIComponent(s.id)}`}>Open case</a>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {!!detail.statusHistory?.length && (
+              <div>
+                <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">Status history</p>
+                <ol className="space-y-1 border-l border-slate-200 pl-3">
+                  {detail.statusHistory.map((h) => (
+                    <li key={h.id} className="text-xs text-slate-600">
+                      <b className="text-slate-700">{fmtDate(h.effectiveOn)}</b> · {h.fromStatus && h.fromStatus !== h.toStatus ? `${h.fromStatus} → ` : ""}{h.toStatus} · <Badge tone={lifecycleTone(h.lifecycle)}>{h.lifecycle}</Badge>
+                      {h.reason && <span className="text-slate-500"> · {h.reason}</span>}
+                    </li>
+                  ))}
+                </ol>
+              </div>
             )}
           </div>
         )}

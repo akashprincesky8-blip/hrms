@@ -1,6 +1,6 @@
 import { db } from "@/lib/db";
 import { ApiError, handle, jsonError } from "@/lib/api";
-import { authenticateDevice } from "@/lib/kiosk";
+import { authenticateKiosk } from "@/lib/kiosk";
 import { kioskAuthenticationOptions } from "@/lib/webauthn";
 
 /**
@@ -11,7 +11,7 @@ import { kioskAuthenticationOptions } from "@/lib/webauthn";
  * options; every other punch path stays face-based.
  */
 export const GET = handle(async (req: Request) => {
-  const device = await authenticateDevice(req);
+  const device = await authenticateKiosk(req);
   const code = new URL(req.url).searchParams.get("code")?.trim();
   if (!code) return jsonError("Employee code missing");
   const employee = await db.employee.findFirst({

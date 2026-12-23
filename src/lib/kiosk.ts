@@ -41,6 +41,20 @@ export async function authenticateDevice(req: Request) {
   return device;
 }
 
+/**
+ * Device-key authentication for the face-kiosk endpoints (/api/punch/**).
+ * Attendance machines (biometric/RFID/PIN hardware) push to
+ * /api/devices/punches instead; their key must not open the kiosk flow
+ * (roster download, identify, punch).
+ */
+export async function authenticateKiosk(req: Request) {
+  const device = await authenticateDevice(req);
+  if (device.deviceType !== "FACE_KIOSK") {
+    throw new ApiError(403, "This device is an attendance machine. It sends punches to /api/devices/punches.");
+  }
+  return device;
+}
+
 export function hashDeviceKey(key: string) {
   return createHash("sha256").update(key).digest("hex");
 }

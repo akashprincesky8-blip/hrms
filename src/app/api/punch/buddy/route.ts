@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { ApiError, handle, jsonError } from "@/lib/api";
-import { authenticateDevice, buddySecret, KIOSK_ROLES } from "@/lib/kiosk";
+import { authenticateKiosk, buddySecret, KIOSK_ROLES } from "@/lib/kiosk";
 import { descriptorDistance, resolveBiometricPolicy } from "@/lib/biometrics";
 
 /**
@@ -25,7 +25,7 @@ const schema = z.object({
 const CLOCK_SKEW_MS = 3 * 60 * 1000;
 
 export const POST = handle(async (req: Request) => {
-  const device = await authenticateDevice(req);
+  const device = await authenticateKiosk(req);
   if (!device.allowBuddy) throw new ApiError(403, "Buddy punches are disabled on this device");
   const parsed = schema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError("Invalid verification data");

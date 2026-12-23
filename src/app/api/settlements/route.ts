@@ -10,6 +10,7 @@ import {
   assertGratuityAmount,
 } from "@/lib/settlement-gratuity";
 import { dateOnlySchema } from "@/lib/validation";
+import { closeSeparationForSettlement, settlementPrefill } from "@/lib/handlers/separation";
 
 const text = z.string().trim().min(1).max(500);
 const money = z.number().nonnegative().max(99999999).multipleOf(0.01);
@@ -70,6 +71,21 @@ export const GET = handle(async (req) => {
   const { companyId, sub, role } = await requireAuth(["ADMIN", "HR"]);
   const params = new URL(req.url).searchParams,
     id = params.get("id");
+  // ?prefill=CODE: last day, notice and waiver from the relieved separation,
+  // for the prepare form. Read-only; prepare still uses the recorded leaving date.
+  const prefillCode = params.get("prefill")?.trim();
+  if (prefillCode) {
+    const e = await db.employee.findFirst({
+      where: { companyId, employeeCode: prefillCode.toUpperCase() },
+      select: { id: true, employeeCode: true, firstName: true, lastName: true, status: true, dateOfLeaving: true },
+    });
+    if (!e) return jsonError("Employee not found", 404);
+    return Response.json({
+      employee: { ...e, id: undefined },
+      lastDay: e.dateOfLeaving ? e.dateOfLeaving.toISOString().slice(0, 10) : null,
+      separation: await settlementPrefill(db, companyId, e.id),
+    });
+  }
   const rows = await db.exitCase.findMany({
     where: { employee: { companyId }, ...(id ? { id } : {}) },
     include: { employee },
@@ -242,6 +258,8 @@ export const POST = handle(async (req) => {
           access: d.access,
           clearance: d.clearance,
         };
+        // Notice served, waived and short, from the relieved separation (if any).
+        const separation = await settlementPrefill(tx, companyId, e.id);
         const breakdown = {
           lastPaidSlip: slip.id,
           arrears: d.arrears,
@@ -255,6 +273,14 @@ export const POST = handle(async (req) => {
           notice: d.notice,
           deductions: d.deductions,
           advance: advance / 100,
+          ...(separation
+            ? {
+                separationType: separation.typeLabel,
+                noticeDays: separation.noticeDays,
+                noticeWaivedDays: separation.noticeWaivedDays,
+                noticeShortfallDays: separation.noticeShortfallDays,
+              }
+            : {}),
           // Negative net: the employee owes this amount back to the company.
           ...(net < 0 ? { recoverableFromEmployee: -net } : {}),
         };
@@ -347,6 +373,14 @@ export const POST = handle(async (req) => {
               paidOn: new Date(d.paidOn),
               paymentRef: d.reference,
             },
+          });
+          // Paid or recovered: the exit is complete, so close the separation.
+          await closeSeparationForSettlement(tx, {
+            companyId,
+            employeeId: row.employeeId,
+            exitCaseId: id,
+            actorUserId: sub,
+            on: d.paidOn,
           });
         }
       }

@@ -35,7 +35,22 @@ interface Device {
   allowBuddy: boolean;
   isActive: boolean;
   lastSeenAt: string | null;
+  direction?: "IN" | "OUT" | "BOTH";
+  deviceType?: DeviceType;
+  vendor?: string | null;
+  model?: string | null;
+  serialNo?: string | null;
+  ipAddress?: string | null;
+  heartbeatIntervalMin?: number;
 }
+
+type DeviceType = "FACE_KIOSK" | "BIOMETRIC_MACHINE" | "RFID_READER" | "PIN_TERMINAL";
+const DEVICE_TYPES: { value: DeviceType; label: string }[] = [
+  { value: "FACE_KIOSK", label: "Face kiosk (phone/tablet running /clock)" },
+  { value: "BIOMETRIC_MACHINE", label: "Biometric machine (fingerprint/face terminal)" },
+  { value: "RFID_READER", label: "RFID / card reader" },
+  { value: "PIN_TERMINAL", label: "PIN terminal" },
+];
 
 interface Enrolment {
   employeeId: string;
@@ -53,7 +68,10 @@ interface Supervisor {
   role: string;
 }
 
-const EMPTY_DEVICE = { label: "", code: "", locationId: "", latitude: "", longitude: "", radius: 200, requireFace: true, allowBuddy: false };
+const EMPTY_DEVICE = {
+  label: "", code: "", locationId: "", latitude: "", longitude: "", radius: 200, requireFace: true, allowBuddy: false,
+  deviceType: "FACE_KIOSK" as DeviceType, direction: "BOTH" as "IN" | "OUT" | "BOTH", vendor: "", model: "", serialNo: "", ipAddress: "", heartbeatIntervalMin: 15,
+};
 
 export default function BiometricsPanel({ canManage }: { canManage: boolean }) {
   const [policy, setPolicy] = useState<Policy | null>(null);
@@ -119,6 +137,13 @@ export default function BiometricsPanel({ canManage }: { canManage: boolean }) {
             radius: d.radius,
             requireFace: d.requireFace,
             allowBuddy: d.allowBuddy,
+            deviceType: d.deviceType ?? "FACE_KIOSK",
+            direction: d.direction ?? "BOTH",
+            vendor: d.vendor ?? "",
+            model: d.model ?? "",
+            serialNo: d.serialNo ?? "",
+            ipAddress: d.ipAddress ?? "",
+            heartbeatIntervalMin: d.heartbeatIntervalMin ?? 15,
           }
         : { ...EMPTY_DEVICE },
     );
@@ -154,7 +179,18 @@ export default function BiometricsPanel({ canManage }: { canManage: boolean }) {
       radius: Math.round(form.radius),
       requireFace: form.requireFace,
       allowBuddy: form.allowBuddy,
+      deviceType: form.deviceType,
+      direction: form.direction,
+      vendor: form.vendor.trim() || null,
+      model: form.model.trim() || null,
+      serialNo: form.serialNo.trim() || null,
+      ipAddress: form.ipAddress.trim() || null,
+      heartbeatIntervalMin: Math.round(form.heartbeatIntervalMin),
     };
+    if (!Number.isInteger(payload.heartbeatIntervalMin) || payload.heartbeatIntervalMin < 1 || payload.heartbeatIntervalMin > 1440) {
+      setError("Heartbeat interval must be between 1 and 1440 minutes");
+      return;
+    }
     try {
       if (deviceModal.id) {
         await post("/api/punch-devices", { action: "update", id: deviceModal.id, ...payload });
@@ -424,6 +460,37 @@ export default function BiometricsPanel({ canManage }: { canManage: boolean }) {
               <input className="input font-mono" value={form.code} onChange={(e) => setForm({ ...form, code: e.target.value.replace(/[^A-Za-z0-9_.-]/g, "") })} />
             </Field>
           )}
+          <div className="grid gap-2 sm:grid-cols-2">
+            <Field label="Device type">
+              <select className="input" value={form.deviceType} onChange={(e) => setForm({ ...form, deviceType: e.target.value as DeviceType })}>
+                {DEVICE_TYPES.map((t) => (
+                  <option key={t.value} value={t.value}>{t.label}</option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Direction" hint="A gate reader fixed to IN or OUT overrides what the machine sends">
+              <select className="input" value={form.direction} onChange={(e) => setForm({ ...form, direction: e.target.value as "IN" | "OUT" | "BOTH" })}>
+                <option value="BOTH">Both (IN and OUT)</option>
+                <option value="IN">IN only</option>
+                <option value="OUT">OUT only</option>
+              </select>
+            </Field>
+          </div>
+          {form.deviceType !== "FACE_KIOSK" && (
+            <p className="rounded bg-slate-50 px-2 py-1 text-xs text-slate-500">
+              Attendance machines push punches to <span className="font-mono">/api/devices/punches</span> with this device&apos;s key. The machine
+              (or a bridge program) must be configured for that — see the device guide.
+            </p>
+          )}
+          <div className="grid gap-2 sm:grid-cols-2">
+            <Field label="Vendor"><input className="input" maxLength={80} value={form.vendor} onChange={(e) => setForm({ ...form, vendor: e.target.value })} /></Field>
+            <Field label="Model"><input className="input" maxLength={80} value={form.model} onChange={(e) => setForm({ ...form, model: e.target.value })} /></Field>
+            <Field label="Serial number" hint="Unique within the company"><input className="input font-mono" maxLength={80} value={form.serialNo} onChange={(e) => setForm({ ...form, serialNo: e.target.value })} /></Field>
+            <Field label="IP address" hint="IPv4 or IPv6, optional"><input className="input font-mono" maxLength={45} value={form.ipAddress} onChange={(e) => setForm({ ...form, ipAddress: e.target.value })} /></Field>
+          </div>
+          <Field label="Heartbeat interval (minutes)" hint="Offline after twice this long without a heartbeat or punch">
+            <input type="number" className="input" min={1} max={1440} value={form.heartbeatIntervalMin} onChange={(e) => setForm({ ...form, heartbeatIntervalMin: Number(e.target.value) })} />
+          </Field>
           <Field label="Linked work location" hint="Optional — used for site reporting">
             <select className="input" value={form.locationId} onChange={(e) => setForm({ ...form, locationId: e.target.value })}>
               <option value="">Not linked</option>

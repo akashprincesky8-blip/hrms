@@ -14,6 +14,7 @@ import {
   getCompanySettings,
   isDateInLockedPayroll,
   isHoliday,
+  isWeekOffFor,
   PAYROLL_LOCKED_MESSAGE,
   resolveShift,
 } from "./attendance";
@@ -21,7 +22,6 @@ import {
   computeLateArrival,
   graceMinutesForShift,
   inOvernightTail,
-  isPayrollWorkingDay,
   minutesSinceMidnight,
   parseHHMM,
   shiftWindow,
@@ -29,6 +29,7 @@ import {
 import { addCalendarDays, dateOnlyInTimeZone, monthStart } from "./utils";
 import { resolveBiometricPolicy } from "./biometrics";
 import { consumePunchSlip, markPunchDeviceSeen, verifyPresence } from "./presence";
+import { recordAppPunch } from "./punch-log";
 import type { Prisma, PunchDevice } from "@prisma/client";
 
 export interface PunchBody {
@@ -131,12 +132,13 @@ export async function performCheckIn(actor: Actor, targetEmployeeId: string, bod
   }
 
   const shift = overnight ? prior : await resolveShift(actor.companyId, targetEmployeeId, dateOnly);
-  const holiday = await isHoliday(actor.companyId, dateOnly);
+  // Employee-aware: plant holidays and rotation week-offs apply too.
+  const holiday = await isHoliday(actor.companyId, dateOnly, targetEmployeeId);
   const lateCount = await db.attendanceRecord.count({
     where: { employeeId: targetEmployeeId, companyId: actor.companyId, status: "LATE", date: { gte: monthStart(dateOnly.toISOString().slice(0, 7)), lt: dateOnly } },
   });
   // Work on a week-off or holiday has no shift start to be late for.
-  const weekOff = !holiday && !isPayrollWorkingDay(dateOnly, settings.weekOffDay, shift?.workingDays ?? 6, false);
+  const weekOff = !holiday && await isWeekOffFor(actor.companyId, targetEmployeeId, dateOnly, settings.weekOffDay, shift);
   let late = { lateMinutes: 0, isLate: false, isEscalation: false, effectiveLateMinutes: 0 };
   if (shift && !holiday && !weekOff) {
     const win = shiftWindow(shift.startTime, shift.endTime, shift.breakMinutes);
@@ -177,6 +179,11 @@ export async function performCheckIn(actor: Actor, targetEmployeeId: string, bod
     });
     if (claimed.count !== 1) throw new ApiError(409, "Already checked in or approved leave exists for today");
     const record = await tx.attendanceRecord.findUniqueOrThrow({ where: { employeeId_date: { employeeId: targetEmployeeId, date: dateOnly } }, include: { shiftType: true } });
+    // Raw punch log, committed with the attendance write (see punch-log.ts).
+    await recordAppPunch(tx, {
+      companyId: actor.companyId, employeeId: targetEmployeeId, attendanceId: record.id, punchedAt: now,
+      direction: "IN", source: device ? "FACE_KIOSK" : "PWA", deviceId: device?.id ?? null,
+    });
     await tx.auditLog.create({
       data: {
         companyId: actor.companyId,
@@ -320,6 +327,10 @@ export async function performCheckOut(actor: Actor, targetEmployeeId: string, bo
         punchOutSlipId: slip?.id,
       },
       include: { shiftType: true },
+    });
+    await recordAppPunch(tx, {
+      companyId: actor.companyId, employeeId: targetEmployeeId, attendanceId: record.id, punchedAt: now,
+      direction: "OUT", source: device ? "FACE_KIOSK" : "PWA", deviceId: device?.id ?? null,
     });
     await tx.auditLog.create({
       data: {

@@ -6,7 +6,7 @@ import { getCompanySettings, distanceMeters } from "@/lib/attendance";
 import { resolveBiometricPolicy } from "@/lib/biometrics";
 import { NoOpenCheckInError, performCheckIn, performCheckOut } from "@/lib/punch";
 import { dateOnlyInTimeZone, todayISO } from "@/lib/utils";
-import { authenticateDevice, buddySecretValid, KIOSK_EMPLOYEE_LIMIT, KIOSK_ROSTER_LIMIT, signIdentity, verifyIdentity } from "@/lib/kiosk";
+import { authenticateKiosk, buddySecretValid, KIOSK_EMPLOYEE_LIMIT, KIOSK_ROSTER_LIMIT, signIdentity, verifyIdentity } from "@/lib/kiosk";
 import { ChallengePurpose, completeAuthentication } from "@/lib/webauthn";
 import { logInfo } from "@/lib/logger";
 
@@ -22,7 +22,7 @@ import { logInfo } from "@/lib/logger";
  * `POST` → `{ identify | punch }`.
  */
 export const GET = handle(async (req: Request) => {
-  const device = await authenticateDevice(req);
+  const device = await authenticateKiosk(req);
   const settings = await getCompanySettings(device.companyId);
   const [fetched, template, templateCount] = await Promise.all([
     db.employee.findMany({
@@ -82,7 +82,7 @@ const punchSchema = z.object({
 });
 
 export const POST = handle(async (req: Request) => {
-  const device = await authenticateDevice(req);
+  const device = await authenticateKiosk(req);
   const body = z.union([identifySchema, punchSchema]).safeParse(await req.json().catch(() => null));
   if (!body.success) return jsonError("Invalid device request");
   const d = body.data;

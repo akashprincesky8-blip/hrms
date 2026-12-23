@@ -2,6 +2,10 @@ import { z } from "zod";
 import { db } from "@/lib/db";
 import { handle, issueMessage, jsonError, requireAuth } from "@/lib/api";
 import { getApprovalHandler } from "@/lib/approval-handlers";
+// Module approval handlers (each registers itself on import).
+import "@/lib/handlers/attendance-lock";
+import "@/lib/handlers/separation";
+import "@/lib/handlers/shift-swap";
 import {
   APPROVER_TYPE_LABELS, approvalModuleLabel, approvalPeople, approverCapacity, cancelApproval, companyToday, decideApproval, readSteps,
 } from "@/lib/approvals";

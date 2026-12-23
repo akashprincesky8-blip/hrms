@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
-  MapPin, Wallet, Files, MessagesSquare, ListChecks, Scale,
+  MapPin, Wallet, Files, MessagesSquare, ListChecks, Scale, Lock, Network, DoorOpen, PencilLine, Fingerprint,
   LayoutDashboard,
   Users,
   Clock,
@@ -48,6 +48,9 @@ const NAV = [
   { group: "Workday", href: "/dashboard", label: "Dashboard", icon: LayoutDashboard, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   { group: "Workday", href: "/approvals", label: "Approvals", icon: ListChecks, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   { group: "Workday", href: "/attendance", label: "Attendance", icon: Clock, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { group: "Workday", href: "/attendance/lock", label: "Attendance lock", icon: Lock, roles: ["ADMIN", "HR", "MANAGER"] },
+  { group: "Workday", href: "/attendance/corrections", label: "Attendance corrections", icon: PencilLine, roles: ["ADMIN", "HR"] },
+  { group: "Workday", href: "/attendance/devices", label: "Punch machines", icon: Fingerprint, roles: ["ADMIN", "HR"] },
   { group: "Workday", href: "/leave", label: "Leave", icon: CalendarDays, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   { group: "Workday", href: "/overtime", label: "Overtime", icon: Timer, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   { group: "Workday", href: "/shifts", label: "Shifts", icon: CalendarRange, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
@@ -59,7 +62,9 @@ const NAV = [
   { group: "Pay", href: "/invoices", label: "Invoices & Tally", icon: Receipt, roles: ["ADMIN", "HR", "MANAGER"] },
   { group: "People", href: "/employees", label: "Employees", icon: Users, roles: ["ADMIN", "HR", "MANAGER"] },
   { group: "People", href: "/documents", label: "Documents", icon: Files, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
-  { group: "People", href: "/settlements", label: "Exit & settlement", icon: Files, roles: ["ADMIN", "HR"] },
+  { group: "People", href: "/org", label: "Org chart", icon: Network, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { group: "People", href: "/separations", label: "Resignation & exit", icon: DoorOpen, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { group: "People", href: "/settlements", label: "Full & final", icon: Files, roles: ["ADMIN", "HR"] },
   // Only shown when the platform administrator enabled the labour module for
   // this organization; organizations without labour providers never see it.
   { group: "People", href: "/contractors", label: "Contractors", icon: Users, roles: ["ADMIN", "HR"], module: "contractors" as const },
@@ -85,6 +90,8 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
   const [open, setOpen] = useState(false);
   const items = NAV.filter((n) => n.roles.includes(user.role) && (!("module" in n && n.module) || user.modules?.contractors));
   const isProvider = user.role === "CONTRACTOR";
+  // Highlight only the most specific matching entry (/attendance/lock, not also /attendance).
+  const activeHref = items.map((n) => n.href).filter((href) => pathname === href || pathname.startsWith(`${href}/`)).sort((x, y) => y.length - x.length)[0];
   const bottom = (BOTTOM[user.role] ?? []).map((href) => items.find((n) => n.href === href)).filter((n): n is (typeof items)[number] => !!n);
 
   // Desktop shortcuts: Alt+1…9 opens the n-th menu item.
@@ -150,7 +157,7 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
       </div>
       <nav className="flex-1 space-y-1 overflow-y-auto px-2">
         {items.map((n) => {
-          const active = pathname.startsWith(n.href);
+          const active = n.href === activeHref;
           const index = items.indexOf(n);
           const heading = index === 0 || items[index - 1].group !== n.group;
           return (
@@ -243,7 +250,7 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
       {bottom.length > 0 && (
         <nav aria-label="Quick navigation" className="fixed inset-x-0 bottom-0 z-40 grid border-t border-slate-200 bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur md:hidden" style={{ gridTemplateColumns: `repeat(${bottom.length + 1}, minmax(0, 1fr))` }}>
           {bottom.map((n) => {
-            const active = pathname.startsWith(n.href);
+            const active = n.href === activeHref;
             return (
               <Link key={n.href} href={n.href} aria-current={active ? "page" : undefined} className={cn("flex min-h-[56px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium", active ? "text-brand-700" : "text-slate-500")}>
                 <n.icon size={20} />

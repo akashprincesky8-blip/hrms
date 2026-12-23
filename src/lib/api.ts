@@ -124,6 +124,9 @@ export function handle<Ctx = unknown>(fn: Handler<Ctx>) {
       return response;
     } catch (err) {
       if (err instanceof Error && err.message.includes("HRMS_PAYROLL_PERIOD_LOCKED")) return Response.json({ error: "This payroll period is processing or completed" }, { status: 409 });
+      // Raised by the attendance lock trigger (prisma/migrations/*_attendance_lock_guard).
+      const lockedMonth = err instanceof Error ? /Attendance for (\d{4}-\d{2}) is locked/.exec(err.message)?.[1] : undefined;
+      if (lockedMonth) return Response.json({ error: `Attendance for ${lockedMonth} is locked. Ask HR to request an unlock first.` }, { status: 409 });
       if (err instanceof ApiError) return Response.json({ error: err.message }, { status: err.status });
       const prismaCode = typeof err === "object" && err !== null && "code" in err ? String((err as { code: unknown }).code) : undefined;
       if (prismaCode === "P2002") {

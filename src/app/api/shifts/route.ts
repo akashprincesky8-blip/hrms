@@ -7,6 +7,7 @@ import { addCalendarDays, dateOnlyInTimeZone, parseDateOnly } from "@/lib/utils"
 import { getCompanySettings, isRangeInLockedPayroll, PAYROLL_LOCKED_MESSAGE } from "@/lib/attendance";
 import { shiftWindow } from "@/lib/rules";
 import { writeAudit } from "@/lib/audit";
+import { parsePattern } from "@/lib/shift-rotation";
 
 /** Shift types + current roster in one payload. */
 export const GET = handle(async (req: Request) => {
@@ -37,7 +38,7 @@ export const GET = handle(async (req: Request) => {
     orderBy: [{ startDate: "desc" }, {id:"asc"}], skip: page.skip, take: page.take,
   });
 
-  return Response.json({ shiftTypes, assignments, isApprover, canManage, ...paginationMeta(total,page.page,page.pageSize) });
+  return Response.json({ shiftTypes, assignments, isApprover, canManage, hasEmployee: !!session.employeeId, ...paginationMeta(total,page.page,page.pageSize) });
 });
 
 const createSchema = z.object({
@@ -210,6 +211,10 @@ async function deleteShiftType(session: Session, id: string) {
   if (!shift) return jsonError("Shift not found", 404);
   const used = Object.values(shift._count).some((n) => n > 0);
   if (used) return jsonError("This shift is in use (roster, default shift, attendance, overtime or site duty) and cannot be deleted", 409);
+  // Rotation patterns reference shift types by id inside JSON (no foreign key).
+  const rotations = await db.shiftRotation.findMany({ where: { companyId: session.companyId }, select: { name: true, patternJson: true } });
+  const inRotation = rotations.find((r) => parsePattern(r.patternJson).some((step) => step.shiftTypeId === shift.id));
+  if (inRotation) return jsonError(`This shift is used by the rotation "${inRotation.name}" and cannot be deleted`, 409);
   await db.$transaction(async (tx) => {
     await tx.shiftType.delete({ where: { id: shift.id } });
     await writeAudit({ companyId: session.companyId, userId: session.sub, action: "SHIFT_DELETED", entity: "ShiftType", entityId: shift.id, meta: { code: shift.code } }, tx);

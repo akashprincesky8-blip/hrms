@@ -57,6 +57,8 @@ export default function SettingsPage() {
   const [weekOffDay, setWeekOffDay] = useState(0);
   const [timezone, setTimezone] = useState("Asia/Kolkata");
   const [enforceGeoFence, setEnforceGeoFence] = useState(false);
+  const [attendanceLockRequired, setAttendanceLockRequired] = useState(false);
+  const [duplicatePunchMinutes, setDuplicatePunchMinutes] = useState(2);
   const [ot, setOt] = useState<OtRules | null>(null);
   const [late, setLate] = useState<LateRules | null>(null);
   const [indianEntity,setIndianEntity] = useState(true);
@@ -109,6 +111,7 @@ export default function SettingsPage() {
         company: { country:string; name: string; timezone: string; settings?: { weekOffDays: number; enforceGeoFence: boolean } };
         settings: { otRules: OtRules; lateRules: LateRules; payrollRules: PayrollRules; enforceGeoFence: boolean };
         billing: Billing;
+        attendanceLock?: { attendanceLockRequired: boolean; duplicatePunchMinutes: number };
         viewer: { role: string };
       }>("/api/settings");
       setIndianEntity(data.company.country === "IN");
@@ -116,6 +119,8 @@ export default function SettingsPage() {
       setWeekOffDay(data.company.settings?.weekOffDays ?? 0);
       setTimezone(data.company.timezone || "Asia/Kolkata");
       setEnforceGeoFence(data.settings.enforceGeoFence);
+      setAttendanceLockRequired(data.attendanceLock?.attendanceLockRequired ?? false);
+      setDuplicatePunchMinutes(data.attendanceLock?.duplicatePunchMinutes ?? 2);
       setOt(data.settings.otRules);
       setLate(data.settings.lateRules);
       setPayroll(data.settings.payrollRules);
@@ -155,8 +160,13 @@ export default function SettingsPage() {
   async function save() {
     setSaving(true);
     setMsg(null);
+    if (!Number.isInteger(duplicatePunchMinutes) || duplicatePunchMinutes < 1 || duplicatePunchMinutes > 30) {
+      setErr("Duplicate punch window must be a whole number of minutes from 1 to 30");
+      setSaving(false);
+      return;
+    }
     try {
-      await patch("/api/settings", { name: companyName, timezone, enforceGeoFence, weekOffDay, otRules: ot, lateRules: late, payrollRules: payroll, billing });
+      await patch("/api/settings", { name: companyName, timezone, enforceGeoFence, weekOffDay, otRules: ot, lateRules: late, payrollRules: payroll, billing, attendanceLockRequired, duplicatePunchMinutes });
       setMsg("Settings saved. Rule engines apply to all new punches immediately.");
     } catch (e) {
       setErr(e instanceof Error ? e.message : "Failed to save");
@@ -414,6 +424,21 @@ export default function SettingsPage() {
           <label className="flex items-center gap-2 text-sm text-slate-600">
             <input type="checkbox" checked={enforceGeoFence} onChange={(e) => setEnforceGeoFence(e.target.checked)} /> Reject punches outside an assigned location geo-fence
           </label>
+        </div>
+      </Card>
+
+      <Card title="Attendance lock & punches" subtitle="Month-end attendance sign-off before payroll" action={isEditor ? <Link href="/attendance/lock" className="text-xs font-medium text-brand-700 hover:underline">Open attendance lock</Link> : undefined}>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <label className="flex items-start gap-2 text-sm text-slate-600">
+            <input type="checkbox" className="mt-0.5" checked={attendanceLockRequired} disabled={!isAdmin} onChange={(e) => setAttendanceLockRequired(e.target.checked)} />
+            <span>
+              Payroll needs a locked attendance month
+              <span className="block text-xs text-slate-400">When on, payroll for a month runs only after that month&apos;s attendance is locked for the whole company, or for every plant in the run.</span>
+            </span>
+          </label>
+          <Field label="Duplicate punch window (minutes)" hint="Punches by the same employee closer together than this are marked as duplicates (1–30)">
+            <input className="input" type="number" min={1} max={30} step={1} value={duplicatePunchMinutes} disabled={!isAdmin} onChange={(e) => setDuplicatePunchMinutes(Number(e.target.value))} />
+          </Field>
         </div>
       </Card>
 
