@@ -19,6 +19,7 @@ import { Camera, CameraOff, CheckCircle2, Clock3, Fingerprint, Loader2, LogIn, L
 import { startAuthentication } from "@simplewebauthn/browser";
 import { captureFace, loadEnrolled, matchDescriptor, startCamera, stopCamera, type EnrolledFace, type FaceCapture } from "@/lib/face-client";
 import { Badge } from "@/components/ui";
+import { todayISO } from "@/lib/utils";
 
 const KEY_STORAGE = "nypun.kiosk.key";
 
@@ -27,7 +28,14 @@ interface KioskInfo {
   policy: { matchThreshold: number; minimumQuality: number; buddyPunch: boolean; passkeyRequired: boolean };
   timezone: string;
   today: string;
+  /** Set when more faces are enrolled than this device downloads. */
+  rosterTruncated?: boolean;
+  employeesTruncated?: boolean;
+  enrolledFaces?: number;
+  rosterLimit?: number;
 }
+
+type PunchState = Record<string, { checkedIn: boolean; checkedOut: boolean }>;
 
 type Phase = "idle" | "scanning" | "matched" | "saving" | "done" | "error";
 
@@ -167,7 +175,12 @@ export default function KioskScreen() {
         similarity,
         quality: captured.quality,
       });
-      const moment = decideMoment(employee);
+      // Re-read the punch state right before choosing IN/OUT: another device
+      // or the phone app may have punched, and the server computes it for the
+      // current date (a kiosk left running past midnight never uses a stale
+      // one). If the read fails, fall back to the last known state.
+      const fresh = await refreshStatus();
+      const moment = decideMoment(employee, fresh ?? todayState);
       // Company policy may demand a passkey on every punch: fetch a
       // KIOSK_PUNCH challenge for this employee and let the authenticator
       // (this device's fingerprint/face unlock) produce the assertion.
@@ -218,27 +231,48 @@ export default function KioskScreen() {
    * the device. The server still rejects an impossible sequence, so this is a
    * convenience, not a security decision.
    */
-  function decideMoment(employee: EnrolledFace): "IN" | "OUT" {
-    return todayState[employee.employeeId]?.checkedIn && !todayState[employee.employeeId]?.checkedOut ? "OUT" : "IN";
+  function decideMoment(employee: EnrolledFace, state: PunchState): "IN" | "OUT" {
+    return state[employee.employeeId]?.checkedIn && !state[employee.employeeId]?.checkedOut ? "OUT" : "IN";
   }
 
-  const [todayState, setTodayState] = useState<Record<string, { checkedIn: boolean; checkedOut: boolean }>>({});
+  const [todayState, setTodayState] = useState<PunchState>({});
+  const hasInfo = !!info;
 
-  const refreshStatus = useCallback(async () => {
-    if (!deviceKey || !info) return;
+  /**
+   * Current state from the server. No date is sent: the server works it out
+   * for "now" in the company timezone, including an open night shift that
+   * started yesterday.
+   */
+  const refreshStatus = useCallback(async (): Promise<PunchState | null> => {
+    if (!deviceKey || !hasInfo) return null;
     try {
-      const response = await fetch(`/api/punch/status?date=${info.today}`, { headers: { "x-device-key": deviceKey } });
-      if (!response.ok) return;
-      const data = (await response.json()) as { rows: { employeeId: string; checkedIn: boolean; checkedOut: boolean }[] };
-      setTodayState(Object.fromEntries(data.rows.map((r) => [r.employeeId, { checkedIn: r.checkedIn, checkedOut: r.checkedOut }])));
+      const response = await fetch("/api/punch/status", { headers: { "x-device-key": deviceKey }, cache: "no-store" });
+      if (!response.ok) return null;
+      const data = (await response.json()) as { date?: string; rows: { employeeId: string; checkedIn: boolean; checkedOut: boolean }[] };
+      const state: PunchState = Object.fromEntries(data.rows.map((r) => [r.employeeId, { checkedIn: r.checkedIn, checkedOut: r.checkedOut }]));
+      setTodayState(state);
+      if (data.date) setInfo((current) => (current && current.today !== data.date ? { ...current, today: data.date! } : current));
+      return state;
     } catch {
       /* the kiosk keeps working; the server still rejects an impossible punch */
+      return null;
     }
-  }, [deviceKey, info]);
+  }, [deviceKey, hasInfo]);
 
   useEffect(() => {
     void refreshStatus();
   }, [refreshStatus]);
+
+  // When the company-timezone date rolls over while the screen stays open,
+  // drop yesterday's flags and fetch the new day's state.
+  const timezone = info?.timezone;
+  const localDay = now && timezone ? todayISO(now, timezone) : null;
+  const lastDay = useRef<string | null>(null);
+  useEffect(() => {
+    if (!localDay) return;
+    if (lastDay.current && lastDay.current !== localDay) void refreshStatus();
+    lastDay.current = localDay;
+  }, [localDay, refreshStatus]);
 
   async function callJson(url: string, body: unknown) {
     const response = await fetch(url, {
@@ -370,6 +404,11 @@ export default function KioskScreen() {
             </button>
           )}
         </div>
+        {(info.rosterTruncated || info.employeesTruncated) && (
+          <p role="alert" className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
+            Only the first {info.rosterLimit ?? roster.length} of {info.enrolledFaces ?? "the"} enrolled faces are loaded on this device. Ask HR to split employees across more devices.
+          </p>
+        )}
         <p className="flex items-center justify-center gap-1 text-center text-[11px] text-slate-400">
           <Clock3 size={12} /> {roster.length} faces enrolled · {Math.round(info.policy.matchThreshold * 100)}% threshold
           {info.device.requireFace && <Badge tone="green">face required</Badge>}

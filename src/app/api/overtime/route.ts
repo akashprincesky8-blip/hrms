@@ -7,6 +7,7 @@ import { getCompanySettings, isDateInLockedPayroll, PAYROLL_LOCKED_MESSAGE } fro
 import { monthStart, monthEnd, currentMonth, parseDateOnly } from "@/lib/utils";
 import { dateOnlySchema, validMonth } from "@/lib/validation";
 import { writeAudit } from "@/lib/audit";
+import { notifyRequestApprovers } from "@/lib/notify";
 
 /** GET: my OT logs + policy + (for approvers) the pending queue. */
 export const GET = handle(async (req: Request) => {
@@ -108,6 +109,11 @@ export const POST = handle(async (req: Request) => {
     companyId: session.companyId, userId: session.sub, action: "OVERTIME_REQUESTED",
     entity: "OvertimeLog", entityId: log.id, meta: { plannedMinutes: d.plannedMinutes },
   }, tx);
+  await notifyRequestApprovers(tx, session.companyId, session.employeeId!, {
+    title: `${session.name} requested overtime for ${d.date}`,
+    body: `${Math.floor(d.plannedMinutes / 60)}h ${d.plannedMinutes % 60}m planned`,
+    link: "/overtime", type: "APPROVAL",
+  });
 
     return log;
   });

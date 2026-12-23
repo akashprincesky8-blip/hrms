@@ -8,18 +8,36 @@ import { dateOnlySchema, parsePagination, paginationMeta } from "@/lib/validatio
 import { parseDateOnly } from "@/lib/utils";
 import { writeAudit } from "@/lib/audit";
 import type { Prisma } from "@prisma/client";
+import { assertUniqueIdentity, assertValidManager, bankAccountSchema, ifscSchema, panSchema, sensitiveFieldsSet, uanSchema } from "./_lib";
+
+const EMPLOYEE_STATUSES = ["ACTIVE", "ON_LEAVE", "SUSPENDED", "EXITED"] as const;
 
 export const GET = handle(async (req: Request) => {
-  const session = await requireAuth(["ADMIN", "HR", "MANAGER"]);
   const url = new URL(req.url);
+
+  // ?view=options: every current employee as a pick-list entry (e.g. the
+  // "reports to" picker), unpaginated and without pay or statutory fields.
+  if (url.searchParams.get("view") === "options") {
+    const session = await requireAuth(["ADMIN", "HR"]);
+    const employees = await db.employee.findMany({
+      where: { companyId: session.companyId, status: { not: "EXITED" } },
+      select: { id: true, employeeCode: true, firstName: true, lastName: true },
+      orderBy: { employeeCode: "asc" },
+      take: 20000,
+    });
+    return Response.json({ employees });
+  }
+
+  const session = await requireAuth(["ADMIN", "HR", "MANAGER"]);
   const q = url.searchParams.get("q")?.trim();
   const departmentId = url.searchParams.get("departmentId") || undefined;
   const statusParam = url.searchParams.get("status") || undefined;
-  const EMPLOYEE_STATUSES = ["ACTIVE", "ON_LEAVE", "SUSPENDED", "EXITED"] as const;
-  if (statusParam && !EMPLOYEE_STATUSES.includes(statusParam as (typeof EMPLOYEE_STATUSES)[number])) {
-    return jsonError("status must be one of ACTIVE, ON_LEAVE, SUSPENDED, EXITED");
+  // No status = current staff (everyone except EXITED); status=ALL includes exited people.
+  if (statusParam && statusParam !== "ALL" && !EMPLOYEE_STATUSES.includes(statusParam as (typeof EMPLOYEE_STATUSES)[number])) {
+    return jsonError("status must be one of ACTIVE, ON_LEAVE, SUSPENDED, EXITED, ALL");
   }
-  const status = statusParam as (typeof EMPLOYEE_STATUSES)[number] | undefined;
+  const statusWhere: Prisma.EmployeeWhereInput = !statusParam ? { status: { not: "EXITED" } }
+    : statusParam === "ALL" ? {} : { status: statusParam as (typeof EMPLOYEE_STATUSES)[number] };
   const pagination = parsePagination(url, { defaultPageSize: 100, maxPageSize: 200 });
   if (!pagination) return jsonError("page and pageSize must be positive integers (pageSize ≤ 200)");
   const where: Prisma.EmployeeWhereInput = {
@@ -29,7 +47,7 @@ export const GET = handle(async (req: Request) => {
       { firstName: { contains: q, mode: "insensitive" } }, { lastName: { contains: q, mode: "insensitive" } },
       { employeeCode: { contains: q, mode: "insensitive" } }, { email: { contains: q, mode: "insensitive" } },
     ] } : {}),
-    ...(departmentId ? { departmentId } : {}), ...(status ? { status } : {}),
+    ...(departmentId ? { departmentId } : {}), ...statusWhere,
   };
   const [employees, total] = await Promise.all([
     db.employee.findMany({
@@ -64,8 +82,8 @@ const createSchema = z.object({
   managerId: z.string().optional(), defaultShiftId: z.string().optional(),
   employmentType: z.enum(["PERMANENT", "CONTRACT", "INTERN", "TRAINEE"]).default("PERMANENT"),
   baseSalary: z.number().nonnegative().default(0), bankName: z.string().max(100).optional(),
-  bankAccount: z.string().max(50).optional(), bankIfsc: z.string().max(20).optional(), panNumber: z.string().max(20).optional(),
-  uanNumber: z.string().max(30).optional(), pfNumber: z.string().max(30).optional(), esiNumber: z.string().max(30).optional(),
+  bankAccount: bankAccountSchema.optional(), bankIfsc: ifscSchema.optional(), panNumber: panSchema.optional(),
+  uanNumber: uanSchema.optional(), pfNumber: z.string().max(30).optional(), esiNumber: z.string().max(30).optional(),
   createLogin: z.boolean().default(true),
 });
 
@@ -89,6 +107,8 @@ export const POST = handle(async (req: Request) => {
     input.defaultShiftId ? db.shiftType.count({ where: { id: input.defaultShiftId, companyId: session.companyId } }) : Promise.resolve(1),
   ];
   if ((await Promise.all(references)).some((count) => count !== 1)) return jsonError("One or more selected organization values were not found", 404);
+  if (input.managerId) await assertValidManager(db, session.companyId, null, input.managerId);
+  await assertUniqueIdentity(db, session.companyId, null, input);
 
   const temporaryPassword = input.createLogin ? `Np!${randomBytes(9).toString("base64url")}` : undefined;
   const passwordHash = temporaryPassword ? await bcrypt.hash(temporaryPassword, 12) : undefined;
@@ -107,7 +127,14 @@ export const POST = handle(async (req: Request) => {
         uanNumber: input.uanNumber, pfNumber: input.pfNumber, esiNumber: input.esiNumber, userId: user?.id,
       },
     });
-    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "EMPLOYEE_CREATED", entity: "Employee", entityId: employee.id }, tx);
+    // Identity and org placement only; pay and statutory numbers are named, never stored.
+    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "EMPLOYEE_CREATED", entity: "Employee", entityId: employee.id, meta: {
+      employeeCode: employee.employeeCode, name: `${employee.firstName} ${employee.lastName}`, email,
+      dateOfJoining: input.dateOfJoining, employmentType: employee.employmentType,
+      departmentId: employee.departmentId, designationId: employee.designationId, locationId: employee.locationId,
+      managerId: employee.managerId, defaultShiftId: employee.defaultShiftId, login: !!user,
+      sensitiveFieldsSet: sensitiveFieldsSet(input),
+    } }, tx);
     return employee;
   });
   return Response.json({ employee, temporaryPassword }, { status: 201 });

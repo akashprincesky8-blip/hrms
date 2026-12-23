@@ -3,6 +3,7 @@ import { z } from "zod";
 import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
 import { getCompanySettings, isRangeInLockedPayroll, PAYROLL_LOCKED_MESSAGE } from "@/lib/attendance";
+import { notifyEmployee } from "@/lib/notify";
 
 
 type Ctx = { params: Promise<{ id: string }> };
@@ -94,6 +95,15 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
     }
     await tx.auditLog.create({ data: { companyId: session.companyId, userId: session.sub, action: `LEAVE_${status}`,
       entity: "LeaveRequest", entityId: id, metaJson: { employeeId: request.employeeId, days: Number(request.days) } } });
+    // Someone else decided (or reversed) the request: tell the employee.
+    if (!isOwner) {
+      const start = request.startDate.toISOString().slice(0, 10), end = request.endDate.toISOString().slice(0, 10);
+      await notifyEmployee(tx, session.companyId, request.employeeId, {
+        title: `Your ${request.leaveType.name} ${reversing ? "was cancelled" : status === "APPROVED" ? "was approved" : "was rejected"}`,
+        body: `${start === end ? start : `${start} to ${end}`}${note ? ` · ${note}` : ""}`,
+        link: "/leave", type: "LEAVE",
+      });
+    }
   });
   const updated = await db.leaveRequest.findUnique({ where: { id }, include: { leaveType: true } });
   return Response.json({ request: updated });

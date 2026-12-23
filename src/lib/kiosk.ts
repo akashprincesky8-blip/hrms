@@ -109,3 +109,13 @@ export function buddySecretValid(input: {
 }
 
 export const KIOSK_ROLES = ["ADMIN", "HR", "MANAGER"] as const;
+
+/**
+ * Upper bounds for the lists a kiosk downloads. They keep one request bounded;
+ * when a company outgrows them the response says so (`truncated`) and the
+ * server logs it, instead of silently dropping people from the device.
+ */
+export const KIOSK_EMPLOYEE_LIMIT = 1000;
+export const KIOSK_ROSTER_LIMIT = 2000;
+/** Status covers today + yesterday, so up to two records per employee. */
+export const KIOSK_STATUS_LIMIT = 2 * KIOSK_ROSTER_LIMIT;

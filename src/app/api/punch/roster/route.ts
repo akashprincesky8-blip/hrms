@@ -1,6 +1,7 @@
 import { db } from "@/lib/db";
 import { handle } from "@/lib/api";
-import { authenticateDevice } from "@/lib/kiosk";
+import { authenticateDevice, KIOSK_ROSTER_LIMIT } from "@/lib/kiosk";
+import { logInfo } from "@/lib/logger";
 
 /**
  * Descriptor roster for the office device's local matcher.
@@ -10,6 +11,10 @@ import { authenticateDevice } from "@/lib/kiosk";
  * useless without the deployed model, and are never exposed through an
  * employee- or HR-session endpoint. The server recomputes every match at punch
  * time, so this payload is a convenience, not a trust anchor.
+ *
+ * The list is bounded at KIOSK_ROSTER_LIMIT. When more faces are enrolled the
+ * response carries `truncated: true` (and an `X-Roster-Truncated` header) and
+ * the server logs it, so a cut roster is never silent.
  */
 export const GET = handle(async (req: Request) => {
   const device = await authenticateDevice(req);
@@ -25,13 +30,21 @@ export const GET = handle(async (req: Request) => {
       vector: true,
       employee: { select: { employeeCode: true, firstName: true, lastName: true } },
     },
-    take: 2000,
+    // Stable order so the same faces are served on every refresh.
+    orderBy: [{ employeeId: "asc" }, { templateId: "asc" }],
+    // One extra row tells us the roster was cut, without an unbounded read.
+    take: KIOSK_ROSTER_LIMIT + 1,
   });
+  const truncated = templates.length > KIOSK_ROSTER_LIMIT;
+  const served = truncated ? templates.slice(0, KIOSK_ROSTER_LIMIT) : templates;
+  if (truncated) logInfo("kiosk", "Kiosk roster truncated", { deviceId: device.id, companyId: device.companyId, limit: KIOSK_ROSTER_LIMIT });
   await db.punchDevice.update({ where: { id: device.id }, data: { lastSeenAt: new Date() } }).catch(() => undefined);
   return Response.json(
     {
-      version: templates.length,
-      rows: templates.map((t) => ({
+      version: served.length,
+      truncated,
+      limit: KIOSK_ROSTER_LIMIT,
+      rows: served.map((t) => ({
         employeeId: t.employeeId,
         templateId: t.templateId,
         code: t.employee.employeeCode,
@@ -39,6 +52,6 @@ export const GET = handle(async (req: Request) => {
         vector: t.vector,
       })),
     },
-    { headers: { "Cache-Control": "private, no-store" } },
+    { headers: { "Cache-Control": "private, no-store", ...(truncated ? { "X-Roster-Truncated": "1" } : {}) } },
   );
 });

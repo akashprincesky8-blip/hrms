@@ -47,6 +47,14 @@ const action = z.discriminatedUnion("action", [
     reference: text,
     paidOn: dateOnlySchema,
   }),
+  // A negative net is owed by the employee: it is closed by recording the
+  // repayment actually received, never by "paying" a negative amount.
+  z.object({
+    action: z.literal("recover"),
+    id: text,
+    reference: text,
+    paidOn: dateOnlySchema,
+  }),
   computeSchema,
 ]);
 const employee = {
@@ -97,7 +105,9 @@ export const GET = handle(async (req) => {
     doc
       .moveDown()
       .text(
-        `Net INR ${r.net.toFixed(2)} | Payment: ${r.paymentRef ?? "Not recorded"}`,
+        r.net.isNegative()
+          ? `Recoverable from employee INR ${r.net.negated().toFixed(2)} | Recovery received: ${r.paymentRef ?? "Not recorded"}`
+          : `Net INR ${r.net.toFixed(2)} | Payment: ${r.paymentRef ?? "Not recorded"}`,
       );
   doc
     .moveDown()
@@ -139,6 +149,7 @@ export const POST = handle(async (req) => {
   await db.$transaction(
     async (tx) => {
       let id: string;
+      let meta: Record<string, unknown> | undefined;
       if (d.action === "prepare") {
         const e = await tx.employee.findFirst({
           where: {
@@ -152,6 +163,24 @@ export const POST = handle(async (req) => {
           throw new ApiError(
             409,
             "Select another exited employee with a recorded last working day",
+          );
+        // Serialize settlement preparation per employee, then allow only one
+        // pending, approved or paid settlement per tenure. The partial unique
+        // index exit_case_once only covers the same last day, so correcting
+        // the leaving date must not open a second gratuity/leave/notice payout.
+        await tx.$queryRaw`SELECT id FROM "Employee" WHERE id = ${e.id} FOR UPDATE`;
+        const settled = await tx.exitCase.findFirst({
+          where: {
+            employeeId: e.id,
+            OR: [{ status: { not: "REJECTED" } }, { paidAt: { not: null } }],
+            lastDay: { gte: e.dateOfJoining },
+          },
+          select: { status: true },
+        });
+        if (settled)
+          throw new ApiError(
+            409,
+            `A ${settled.status.toLowerCase()} settlement already exists for this employee. Reject it before preparing another.`,
           );
         const receiver = await tx.employee.findFirst({
           where: { companyId, employeeCode: d.receiver, status: "ACTIVE" },
@@ -206,11 +235,6 @@ export const POST = handle(async (req) => {
           ].reduce((s, v) => s + Math.round(v * 100), 0) -
             advance) /
           100;
-        if (net < 0)
-          throw new ApiError(
-            409,
-            "Recoveries exceed payables. Reconcile before approval.",
-          );
         const handover = {
           receiver: `${receiver.employeeCode} ${receiver.firstName} ${receiver.lastName}`,
           pendingWork: d.pendingWork,
@@ -231,6 +255,8 @@ export const POST = handle(async (req) => {
           notice: d.notice,
           deductions: d.deductions,
           advance: advance / 100,
+          // Negative net: the employee owes this amount back to the company.
+          ...(net < 0 ? { recoverableFromEmployee: -net } : {}),
         };
         id = (
           await tx.exitCase.create({
@@ -244,6 +270,7 @@ export const POST = handle(async (req) => {
             },
           })
         ).id;
+        meta = { net, recoverableFromEmployee: net < 0 };
         if (dues.length)
           await tx.advanceDue.updateMany({
             where: {
@@ -287,6 +314,17 @@ export const POST = handle(async (req) => {
         } else {
           if (row.status !== "APPROVED" || row.paidAt)
             throw new ApiError(409, "Check approval and payment status");
+          const recoverable = row.net.isNegative();
+          if (d.action === "pay" && recoverable)
+            throw new ApiError(
+              409,
+              `This settlement is recoverable from the employee (INR ${row.net.negated().toFixed(2)}). Record the repayment received instead of a payment.`,
+            );
+          if (d.action === "recover" && !recoverable)
+            throw new ApiError(
+              409,
+              "Nothing is recoverable from the employee; record the payment instead",
+            );
           if (
             d.paidOn < row.lastDay.toISOString().slice(0, 10) ||
             d.paidOn >
@@ -297,7 +335,9 @@ export const POST = handle(async (req) => {
           )
             throw new ApiError(
               400,
-              "Record only completed payments on or after the last working day",
+              d.action === "recover"
+                ? "Record only repayments received on or after the last working day"
+                : "Record only completed payments on or after the last working day",
             );
           await tx.exitCase.update({
             where: { id },
@@ -317,6 +357,7 @@ export const POST = handle(async (req) => {
           entity: "ExitCase",
           entityId: id,
           action: `SETTLEMENT_${d.action.toUpperCase()}`,
+          meta,
         },
         tx,
       );

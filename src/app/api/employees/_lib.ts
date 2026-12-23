@@ -1,0 +1,114 @@
+/**
+ * Rules shared by the employee routes. Not a route file: Next.js only treats
+ * route.ts as an endpoint, so this module is private to src/app/api/employees.
+ */
+import { z } from "zod";
+import type { Prisma } from "@prisma/client";
+import { ApiError } from "@/lib/api";
+
+export const PAN_RE = /^[A-Z]{5}[0-9]{4}[A-Z]$/;
+export const IFSC_RE = /^[A-Z]{4}0[A-Z0-9]{6}$/;
+export const UAN_RE = /^\d{12}$/;
+
+// Messages name the field the way issueMessage labels it, so it does not
+// prefix the label a second time. Empty strings stay allowed: the edit form
+// sends "" for a field that was never filled.
+export const panSchema = z.string().trim().toUpperCase().max(20)
+  .refine((value) => value === "" || PAN_RE.test(value), "PAN number must look like ABCDE1234F");
+export const ifscSchema = z.string().trim().toUpperCase().max(20)
+  .refine((value) => value === "" || IFSC_RE.test(value), "Bank IFSC must look like HDFC0001234 (4 letters, 0, then 6 letters or digits)");
+export const uanSchema = z.string().trim().max(30)
+  .refine((value) => value === "" || UAN_RE.test(value), "UAN number must be 12 digits");
+export const bankAccountSchema = z.string().trim().max(50);
+
+type Client = Pick<Prisma.TransactionClient, "employee">;
+
+/**
+ * A PAN or bank account belongs to one person: refuse one already on another
+ * current (non-exited) employee of the same company.
+ */
+export async function assertUniqueIdentity(
+  client: Client,
+  companyId: string,
+  excludeId: string | null,
+  input: { panNumber?: string | null; bankAccount?: string | null },
+) {
+  const others = { companyId, status: { not: "EXITED" as const }, ...(excludeId ? { id: { not: excludeId } } : {}) };
+  if (input.panNumber) {
+    const clash = await client.employee.findFirst({
+      where: { ...others, panNumber: { equals: input.panNumber, mode: "insensitive" } },
+      select: { employeeCode: true },
+    });
+    if (clash) throw new ApiError(409, `This PAN is already recorded for employee ${clash.employeeCode}`);
+  }
+  if (input.bankAccount) {
+    const clash = await client.employee.findFirst({
+      where: { ...others, bankAccount: input.bankAccount },
+      select: { employeeCode: true },
+    });
+    if (clash) throw new ApiError(409, `This bank account is already recorded for employee ${clash.employeeCode}`);
+  }
+}
+
+const MAX_REPORTING_DEPTH = 100;
+
+/**
+ * The manager must be a current employee of the same company and must not
+ * (directly or through their own managers) report to `employeeId`.
+ * Pass employeeId = null for a new employee, who cannot be in a loop yet.
+ */
+export async function assertValidManager(client: Client, companyId: string, employeeId: string | null, managerId: string) {
+  if (employeeId && managerId === employeeId) throw new ApiError(400, "An employee cannot report to themselves");
+  const manager = await client.employee.findFirst({ where: { id: managerId, companyId }, select: { status: true, managerId: true } });
+  if (!manager) throw new ApiError(400, "Referenced department, designation, location, manager, or shift does not belong to this company");
+  if (manager.status === "EXITED") throw new ApiError(400, "The selected manager has exited; choose a current employee");
+  if (!employeeId) return;
+  const seen = new Set([managerId]);
+  let cursor = manager.managerId;
+  for (let hops = 0; cursor; hops++) {
+    if (cursor === employeeId) throw new ApiError(400, "This would create a reporting loop: the selected manager already reports to this employee");
+    if (seen.has(cursor)) return; // an older loop higher up that does not involve this employee
+    if (hops >= MAX_REPORTING_DEPTH) throw new ApiError(400, "The reporting chain above this manager is too long to check");
+    seen.add(cursor);
+    const next = await client.employee.findFirst({ where: { id: cursor, companyId }, select: { managerId: true } });
+    cursor = next?.managerId ?? null;
+  }
+}
+
+/** Fields whose values never go into the audit log. */
+const SENSITIVE = new Set(["baseSalary", "bankAccount", "bankIfsc", "panNumber", "uanNumber", "pfNumber", "esiNumber"]);
+
+function normalise(value: unknown): string | null {
+  if (value === undefined || value === null || value === "") return null;
+  if (value instanceof Date) return value.toISOString().slice(0, 10);
+  if (typeof value === "object" && "toNumber" in (value as object)) return String(Number(value));
+  if (typeof value === "number") return String(value);
+  return String(value);
+}
+
+function mask(value: string | null) {
+  if (value === null) return null;
+  return value.length <= 4 ? "****" : `****${value.slice(-4)}`;
+}
+
+/**
+ * Before/after values of the fields that really changed. Salary is recorded
+ * only as changed; bank and statutory numbers only by their last 4 characters.
+ */
+export function auditChanges(before: Record<string, unknown>, after: Record<string, unknown>, keys: string[]) {
+  const changes: Record<string, { before?: string | null; after?: string | null; changed?: true }> = {};
+  for (const key of keys) {
+    const previous = normalise(before[key]);
+    const next = normalise(after[key]);
+    if (previous === next) continue;
+    if (key === "baseSalary") changes[key] = { changed: true };
+    else if (SENSITIVE.has(key)) changes[key] = { changed: true, before: mask(previous), after: mask(next) };
+    else changes[key] = { before: previous, after: next };
+  }
+  return changes;
+}
+
+/** Names of sensitive fields that were given a value, for the creation audit. */
+export function sensitiveFieldsSet(input: Record<string, unknown>) {
+  return [...SENSITIVE].filter((key) => normalise(input[key]) !== null && !(key === "baseSalary" && Number(input[key]) === 0));
+}

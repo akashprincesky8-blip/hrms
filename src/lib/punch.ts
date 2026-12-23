@@ -28,14 +28,19 @@ import {
 } from "./rules";
 import { addCalendarDays, dateOnlyInTimeZone, monthStart } from "./utils";
 import { resolveBiometricPolicy } from "./biometrics";
-import { consumePunchSlip, resolvePunchDevice, verifyPresence } from "./presence";
-import type { Prisma } from "@prisma/client";
+import { consumePunchSlip, markPunchDeviceSeen, verifyPresence } from "./presence";
+import type { Prisma, PunchDevice } from "@prisma/client";
 
 export interface PunchBody {
   lat?: number;
   lng?: number;
   accuracy?: number;
-  deviceCode?: string;
+  /**
+   * The office device, only ever set by a route that authenticated it by its
+   * device key (`authenticateDevice`). A signed-in phone cannot name a device:
+   * a client-supplied code would let a mobile punch be tagged FACE_KIOSK.
+   */
+  device?: PunchDevice | null;
   slip?: string;
   evidence?: unknown;
   /** Server-verified WebAuthn assertion, attached by the route. */
@@ -64,7 +69,9 @@ async function presenceGate(input: {
   const policy = resolveBiometricPolicy(
     (await db.companySettings.findUnique({ where: { companyId: actor.companyId }, select: { biometricJson: true } }))?.biometricJson,
   );
-  const device = await resolvePunchDevice(actor.companyId, body.deviceCode);
+  const device = body.device && body.device.companyId === actor.companyId && body.device.isActive ? body.device : null;
+  if (body.device && !device) throw new ApiError(403, "This office device is not registered. Ask HR to register it.");
+  if (device) await markPunchDeviceSeen(device);
   if (device && actor.employeeId !== targetEmployeeId && !device.allowBuddy && !policy.buddyPunch) {
     throw new ApiError(403, "This office device only accepts the signed-in employee's own punch");
   }
@@ -72,11 +79,13 @@ async function presenceGate(input: {
     companyId: actor.companyId,
     employeeId: targetEmployeeId,
     operatorEmployeeId: actor.operatorEmployeeId ?? null,
+    // Buddy verifier allowlist (`policy.supervisorIds`) holds User ids.
+    operatorUserId: actor.userId,
     operatorRole: actor.role,
     policy,
     evidence: body.evidence,
     passkey: body.passkey ?? null,
-    deviceCode: body.deviceCode ?? null,
+    deviceCode: device?.code ?? null,
     deviceRequiresFace: device?.requireFace,
     loginMethod: actor.loginMethod ?? null,
   });
@@ -214,8 +223,8 @@ export async function performCheckOut(actor: Actor, targetEmployeeId: string, bo
     },
     orderBy: { date: "desc" },
   });
-  if (!record?.checkInAt) throw new ApiError(400, "No open check-in for today or the previous night");
-  if (now.getTime() - record.checkInAt.getTime() > 36 * 60 * 60 * 1000) {
+  if (!record?.checkInAt) throw new NoOpenCheckInError();
+  if (now.getTime() - record.checkInAt.getTime() > MAX_OPEN_CHECK_IN_MS) {
     throw new ApiError(400, "This check-in is too old to close; submit a regularization request");
   }
   if (await isDateInLockedPayroll(actor.companyId, record.date)) throw new ApiError(409, PAYROLL_LOCKED_MESSAGE);
@@ -333,6 +342,66 @@ export async function performCheckOut(actor: Actor, targetEmployeeId: string, bo
   }, { isolationLevel: "Serializable" });
 
   return { record: updated, computed: { ...computed, notes }, presence: { method: presence.method, note: presence.note } };
+}
+
+/**
+ * Checkout with nothing to close. Kept at HTTP 400 with the same message for
+ * the phone/terminal, but a distinct type so the office kiosk can turn exactly
+ * this case (and nothing else) into a "missed check-in" review for HR.
+ */
+export class NoOpenCheckInError extends ApiError {
+  constructor() {
+    super(400, "No open check-in for today or the previous night");
+  }
+}
+
+/** Checkouts older than this are refused by performCheckOut. */
+export const MAX_OPEN_CHECK_IN_MS = 36 * 60 * 60 * 1000;
+/**
+ * How long after a night shift's scheduled end the kiosk still offers
+ * "check out" for it. Later than this a forgotten checkout is left for HR
+ * (the kiosk offers IN and the server explains the open check-in) instead of
+ * closing the night with a whole extra day of hours.
+ */
+export const NIGHT_CHECKOUT_GRACE_MINUTES = 12 * 60;
+
+export interface KioskRecordState {
+  date: Date;
+  checkInAt: Date | null;
+  checkOutAt: Date | null;
+  shift: { startTime: string; endTime: string } | null;
+}
+
+/**
+ * What the kiosk should offer an employee right now, from their records dated
+ * today and yesterday (company timezone). Mirrors the punch pipeline:
+ *  - performCheckOut closes an open check-in from today, else from yesterday;
+ *  - performCheckIn attributes a punch in the overnight tail of yesterday's
+ *    shift to yesterday (inOvernightTail).
+ * So a night-shift worker who checked in last night is reported as "in" and
+ * is offered OUT, instead of the kiosk sending IN and getting a 409.
+ * Returns null when there is nothing to report (no punch yet).
+ */
+export function kioskPunchState(
+  records: { today?: KioskRecordState | null; yesterday?: KioskRecordState | null },
+  now: Date,
+  minuteOfDay: number,
+): { checkedIn: boolean; checkedOut: boolean } | null {
+  const { today, yesterday } = records;
+  const fresh = (r: KioskRecordState) => !!r.checkInAt && now.getTime() - r.checkInAt.getTime() <= MAX_OPEN_CHECK_IN_MS;
+  if (today?.checkInAt && !today.checkOutAt && fresh(today)) return { checkedIn: true, checkedOut: false };
+  if (yesterday?.checkInAt && yesterday.shift) {
+    const window = shiftWindow(yesterday.shift.startTime, yesterday.shift.endTime);
+    const overnight = window.end > 24 * 60;
+    const tailEnd = window.end - 24 * 60;
+    if (!yesterday.checkOutAt && overnight && fresh(yesterday) && minuteOfDay < Math.min(24 * 60, tailEnd + NIGHT_CHECKOUT_GRACE_MINUTES)) {
+      return { checkedIn: true, checkedOut: false };
+    }
+    // Inside the tail a new IN would be attributed to yesterday's record.
+    if (inOvernightTail(yesterday.shift, minuteOfDay)) return { checkedIn: true, checkedOut: !!yesterday.checkOutAt };
+  }
+  if (today) return { checkedIn: !!today.checkInAt, checkedOut: !!today.checkOutAt };
+  return null;
 }
 
 /** Active status for a target employee; the kiosk may only punch real employees. */

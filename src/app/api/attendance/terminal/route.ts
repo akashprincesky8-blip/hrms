@@ -21,7 +21,9 @@ import { logError } from "@/lib/logger";
  *                                  names only that employee.
  *   Step 2 (`action: "sign-in"`)   the challenge → a real, scoped session
  *                                  (`loginMethod: "code"`) that can punch but
- *                                  nothing else, expiring after 12 hours.
+ *                                  nothing else. The cookie lasts 15 minutes
+ *                                  and the terminal screen ends it seconds
+ *                                  after the punch (or when left idle).
  *
  * Security notes:
  *  - PINs are hashed with the same bcrypt cost as passwords and are only
@@ -37,7 +39,10 @@ const DUMMY_PIN_HASH = "$2a$12$IpEUn6NXB/ndQMXfo/doTuXqTsrOMZhmZJSnGDZkk1gUF5ebV
 const WINDOW_MS = 5 * 60 * 1000;
 const MAX_PER_IDENTITY = 8; // failed PIN attempts per employee code
 const MAX_PER_IP = 60; // failed attempts from one terminal address
-const TERMINAL_SESSION_MAX_AGE = 60 * 60 * 12;
+// A shared device: the punch session is for one walk-up, not a shift. The
+// browser drops the cookie after 15 minutes even if the screen was closed or
+// lost power before its own auto sign-out ran.
+const TERMINAL_SESSION_MAX_AGE = 15 * 60;
 
 const schema = z.discriminatedUnion("action", [
   z.object({

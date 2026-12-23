@@ -22,6 +22,8 @@ interface DashboardData {
     shiftType: { name: string } | null;
   } | null;
   pendingApprovals: number;
+  /** Whose figures the KPI cards show: the company, the manager's team, or the viewer alone. */
+  teamScope?: "company" | "team" | "self";
   announcements: { id: string; title: string; body: string; publishedAt: string }[];
   notifications: { id: string; title: string; body: string | null; link: string | null; createdAt: string }[];
   upcomingHoliday: { name: string; date: string } | null;
@@ -55,7 +57,9 @@ export default function DashboardPage() {
     <div className="space-y-5">
       <div>
         <h1 className="text-xl font-bold text-slate-800">Welcome back, {data.name.split(" ")[0]}</h1>
-        <p className="text-sm text-slate-500">Here is your workforce snapshot for today.</p>
+        <p className="text-sm text-slate-500">
+          {data.teamScope === "team" ? "Here is your team's snapshot for today." : data.teamScope === "self" ? "Here is your snapshot for today." : "Here is your workforce snapshot for today."}
+        </p>
       </div>
 
       {/* My today */}
@@ -137,13 +141,13 @@ export default function DashboardPage() {
             </div>
           </Card>
 
-          {data.role !== "EMPLOYEE" && (
-            <Card title="Pending approvals">
+          {["ADMIN", "HR", "MANAGER"].includes(data.role) && (
+            <Card title="Pending approvals" subtitle={data.role === "MANAGER" ? "From your team" : undefined}>
               <Link href="/leave" className="flex items-center gap-3">
                 <span className="rounded-xl bg-amber-50 p-3 text-amber-600"><CheckCircle2 size={22} /></span>
                 <div>
                   <p className="text-2xl font-bold text-slate-800">{data.pendingApprovals}</p>
-                  <p className="text-xs text-slate-500">leave, regularization & OT requests — review now →</p>
+                  <p className="text-xs text-slate-500">{data.role === "MANAGER" ? "leave, overtime & extra-hours requests" : "leave, regularization, late-mark & OT requests"} — review now →</p>
                 </div>
               </Link>
             </Card>

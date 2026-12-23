@@ -13,9 +13,10 @@
  *  - `kiosk`  : face scan on the same device (delegated to the kiosk screen)
  *  - `self`   : the signed-in employee punching from their own account
  *
- * The PIN only ever produces a 12-hour *punch-only* session; HRMS pages and
+ * The PIN only ever produces a short *punch-only* session; HRMS pages and
  * admin features stay behind a password. After each punch the session is
- * closed, so the next worker starts clean.
+ * closed automatically after a short visible countdown (or at once with
+ * "Done — next person"), so the next worker starts clean.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AlarmClock, CheckCircle2, Delete, Fingerprint, Loader2, LogIn, LogOut, PhoneOff, ScanFace, ShieldCheck, UserRound, XCircle } from "lucide-react";
@@ -23,6 +24,7 @@ import { api, post } from "@/lib/client";
 import KioskScreen from "@/app/clock/kiosk";
 import { Badge } from "@/components/ui";
 import { fmtDate, fmtMinutes, fmtTime } from "@/lib/utils";
+import { secondsLeft, TERMINAL_EXTRA_TIME_SECONDS, terminalAutoEndSeconds } from "@/lib/terminal-session";
 
 type Mode = "pin" | "kiosk";
 
@@ -80,6 +82,8 @@ export default function AttendanceTerminal({
   // browser's (different instant, locale and timezone) and breaks hydration.
   const [now, setNow] = useState<Date | null>(null);
   const pinRef = useRef<HTMLInputElement>(null);
+  /** When the open punch session ends on its own (epoch ms), or null. */
+  const [autoEndAt, setAutoEndAt] = useState<number | null>(null);
 
   useEffect(() => {
     setNow(new Date());
@@ -122,6 +126,22 @@ export default function AttendanceTerminal({
     clear();
     if (pinRef.current) pinRef.current.focus();
   }, [clear]);
+
+  // A signed-in terminal must never wait for the next worker: count down after
+  // a punch (longer while the extra-time form is open, and when no punch was
+  // made yet) and end only the terminal session when it reaches zero.
+  const extraTimeOpen = !!(result?.moment === "OUT" && extra?.eligible && !extraSent);
+  useEffect(() => {
+    if (!identified) {
+      setAutoEndAt(null);
+      return;
+    }
+    setAutoEndAt(Date.now() + terminalAutoEndSeconds({ punched: !!result, extraTimeOpen }) * 1000);
+  }, [identified, result, extraTimeOpen, error]);
+  const autoEndIn = identified ? secondsLeft(autoEndAt, now ? now.getTime() : null) : null;
+  useEffect(() => {
+    if (autoEndIn === 0 && busy === "") void finish();
+  }, [autoEndIn, busy, finish]);
 
   async function identify() {
     setBusy("identify");
@@ -397,7 +417,11 @@ export default function AttendanceTerminal({
                             rows={2}
                             placeholder="What did you work on?"
                             value={extraReason}
-                            onChange={(e) => setExtraReason(e.target.value)}
+                            onChange={(e) => {
+                              setExtraReason(e.target.value);
+                              // Typing keeps the session open for the request.
+                              setAutoEndAt(Date.now() + TERMINAL_EXTRA_TIME_SECONDS * 1000);
+                            }}
                           />
                           <button className="btn-primary mt-2 w-full" disabled={busy === "extra" || extraReason.trim().length < 5} onClick={() => void sendExtra()}>
                             {busy === "extra" ? <Loader2 size={16} className="animate-spin" /> : <AlarmClock size={16} />} Send extra-time request
@@ -417,8 +441,14 @@ export default function AttendanceTerminal({
               <div className="flex gap-2">
                 <button className="btn-secondary flex-1" disabled={busy === "out"} onClick={() => void finish()}>
                   {busy === "out" ? <Loader2 size={15} className="animate-spin" /> : <XCircle size={15} />} Done — next person
+                  {result && autoEndIn !== null ? ` (${autoEndIn}s)` : null}
                 </button>
               </div>
+              {autoEndIn !== null && (
+                <p className="text-center text-xs text-slate-500" aria-live="polite" data-testid="terminal-auto-end">
+                  {result ? "Signing out" : "No punch yet — signing out"} in {autoEndIn}s so the next person starts clean.
+                </p>
+              )}
               <p className="flex items-center gap-1 text-[11px] text-slate-400">
                 <ShieldCheck size={12} /> This screen closes your session after every punch. Location is captured only for attendance.
               </p>

@@ -18,7 +18,9 @@ export const GET = handle(async () => {
 const createSchema = z.object({
   title: z.string().min(1).max(150),
   body: z.string().min(1).max(2000),
-  audience: z.enum(["ALL", "DEPARTMENT"]).default("ALL"),
+  // LOCATION exists in the enum but announcements have no location column
+  // yet; it is refused explicitly below instead of being stored unscoped.
+  audience: z.enum(["ALL", "DEPARTMENT", "LOCATION"]).default("ALL"),
   departmentId: z.string().optional(),
 });
 
@@ -28,6 +30,9 @@ export const POST = handle(async (req: Request) => {
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid announcement"));
 
   const d = parsed.data;
+  if (d.audience === "LOCATION") {
+    return jsonError("Location-scoped announcements are not supported yet; post to everyone or to a department");
+  }
   if (d.audience === "DEPARTMENT" && !d.departmentId) {
     return jsonError("Select a department for department-scoped announcements");
   }
@@ -51,6 +56,23 @@ export const POST = handle(async (req: Request) => {
     companyId: session.companyId, userId: session.sub, action: "ANNOUNCEMENT_CREATED",
     entity: "Announcement", entityId: announcement.id, meta: { audience: d.audience },
   }, tx);
+
+  // One in-app notification per member of the audience, in a single batched
+  // insert. Marked as already pushed: the dashboard shows announcements, and
+  // a company-wide burst must not queue ahead of approval pushes.
+  const recipients = await tx.user.findMany({
+    where: {
+      companyId: session.companyId, isActive: true, id: { not: session.sub }, role: { not: "CONTRACTOR" },
+      ...(d.audience === "DEPARTMENT" ? { employee: { is: { companyId: session.companyId, departmentId: d.departmentId } } } : {}),
+    },
+    select: { id: true },
+  });
+  if (recipients.length) {
+    const pushedAt = new Date();
+    await tx.notification.createMany({
+      data: recipients.map((user) => ({ userId: user.id, title: `Announcement: ${d.title}`, link: "/dashboard", type: "INFO", pushedAt })),
+    });
+  }
 
     return announcement;
   });

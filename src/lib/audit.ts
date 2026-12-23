@@ -1,5 +1,6 @@
 import { Prisma } from "@prisma/client";
 import { db } from "./db";
+import { approverUserIds, notifyUsers } from "./notify";
 
 export async function writeAudit(input: {
   companyId?: string;
@@ -38,13 +39,17 @@ export async function visibleAnnouncementsWhere(companyId: string, employeeId: s
   };
 }
 
-export async function notifyApprovers(companyId: string, input: { title: string; body?: string; link?: string; type?: string }, client: Pick<Prisma.TransactionClient, "user" | "notification"> = db) {
-  const users = await client.user.findMany({
-    where: { companyId, isActive: true, role: { in: ["ADMIN", "HR", "MANAGER"] } },
-    select: { id: true },
-  });
-  if (!users.length) return;
-  await client.notification.createMany({
-    data: users.map((user) => ({ userId: user.id, ...input })),
-  });
+/**
+ * Notify the approvers of an employee's request or alert: ADMIN/HR of the
+ * company plus that employee's own direct manager. Pass `employeeId` so the
+ * right manager is included; without it only ADMIN/HR are notified (a
+ * manager must never get alerts about people outside their team).
+ */
+export async function notifyApprovers(
+  companyId: string,
+  input: { title: string; body?: string; link?: string; type?: string; employeeId?: string | null },
+  client: Pick<Prisma.TransactionClient, "user" | "notification"> = db,
+) {
+  const { employeeId, ...notification } = input;
+  await notifyUsers(client, await approverUserIds(client, companyId, employeeId), notification);
 }

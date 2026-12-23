@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { UserPlus, Pencil, Search, Eye, UserMinus, Download, KeyRound, Copy } from "lucide-react";
-import { api, post, patch, del, downloadCsv } from "@/lib/client";
+import { api, post, patch, downloadCsv } from "@/lib/client";
 import { Card, Badge, Spinner, Modal, Field, EmptyState, statusTone } from "@/components/ui";
 import { fmtDate, fmtMoney, todayISO } from "@/lib/utils";
 
@@ -42,6 +42,7 @@ interface Dept { id: string; name: string; _count: { employees: number } }
 interface Designation { id: string; title: string; level: number }
 interface ShiftType { id: string; name: string }
 interface Location { id: string; name: string }
+interface ManagerOption { id: string; employeeCode: string; firstName: string; lastName: string }
 
 const EMPTY = {
   firstName: "", lastName: "", email: "", phone: "", employeeCode: "", dateOfJoining: "",
@@ -56,6 +57,8 @@ const EMPTY_EXTRA = {
 type Extra = typeof EMPTY_EXTRA;
 
 const STATUSES = ["ACTIVE", "ON_LEAVE", "SUSPENDED", "EXITED"];
+// The list filter: "" (the API default) is everyone still employed.
+const STATUS_FILTERS = [["", "Current staff"], ...STATUSES.map((s) => [s, s]), ["ALL", "All, incl. exited"]] as const;
 
 export default function EmployeesPage() {
   const [employees, setEmployees] = useState<Employee[]>([]);
@@ -70,7 +73,10 @@ export default function EmployeesPage() {
   const [error, setError] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [editEmp, setEditEmp] = useState<Employee | null>(null);
-  const [managerOptions, setManagerOptions] = useState<Employee[]>([]);
+  const [managerOptions, setManagerOptions] = useState<ManagerOption[]>([]);
+  const [exiting, setExiting] = useState<Employee | null>(null);
+  const [lastDay, setLastDay] = useState("");
+  const [exitMsg, setExitMsg] = useState<string | null>(null);
   const [detail, setDetail] = useState<EmployeeDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const detailRequest = useRef(0);
@@ -160,12 +166,12 @@ export default function EmployeesPage() {
     setMsg(null);
     let x: Extra = EMPTY_EXTRA;
     try {
-      // Managers come from the whole company, not the filtered/paged table.
+      // Managers come from every current employee, not the filtered/paged table.
       const [{ employee: d }, all] = await Promise.all([
         api<{ employee: EmployeeDetail & { managerId?: string | null } }>(`/api/employees/${e.id}`),
-        api<{ employees: Employee[] }>("/api/employees?page=1&pageSize=200"),
+        api<{ employees: ManagerOption[] }>("/api/employees?view=options"),
       ]);
-      setManagerOptions(all.employees.filter((m) => m.id !== e.id && m.status !== "EXITED"));
+      setManagerOptions(all.employees.filter((m) => m.id !== e.id));
       x = {
         managerId: d.managerId ?? "", gender: d.gender ?? "", dateOfBirth: d.dateOfBirth?.slice(0, 10) ?? "",
         bankName: d.bankName ?? "", bankAccount: d.bankAccount ?? "", bankIfsc: d.bankIfsc ?? "",
@@ -238,14 +244,21 @@ export default function EmployeesPage() {
     }
   }
 
-  async function exitEmployee(e: Employee) {
-    if (!window.confirm(`Mark ${e.firstName} ${e.lastName} as EXITED? Their login will be deactivated, but all attendance, leave and payroll history is preserved.`)) return;
-    setError(null);
+  function openExit(e: Employee) {
+    setLastDay(todayISO());
+    setExitMsg(null);
+    setExiting(e);
+  }
+
+  async function exitEmployee() {
+    if (!exiting) return;
+    setExitMsg(null);
     try {
-      await del(`/api/employees/${e.id}`);
+      await api(`/api/employees/${exiting.id}`, { method: "DELETE", body: JSON.stringify({ lastWorkingDay: lastDay }) });
+      setExiting(null);
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to exit employee");
+      setExitMsg(err instanceof Error ? err.message : "Failed to exit employee");
     }
   }
 
@@ -359,8 +372,7 @@ export default function EmployeesPage() {
           {departments.map((d) => <option key={d.id} value={d.id}>{d.name} ({d._count.employees})</option>)}
         </select>
         <select className="input w-36" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
-          <option value="">All statuses</option>
-          {STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
+          {STATUS_FILTERS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>
       </div>
 
@@ -401,7 +413,7 @@ export default function EmployeesPage() {
                         {canEdit && <button className="btn-secondary !px-2.5 !py-1.5" onClick={() => openEdit(e)} aria-label={`Edit ${e.firstName}`}><Pencil size={13} /> Edit</button>}
                         {canEdit && !e.user && e.status !== "EXITED" && <button className="btn-secondary !px-2.5 !py-1.5" onClick={() => createLogin(e)} aria-label={`Create login for ${e.firstName}`}><KeyRound size={13} /> Create login</button>}
                         {isAdmin && e.status !== "EXITED" && e.email.toLowerCase() !== viewerEmail && (
-                          <button className="btn-danger !px-2.5 !py-1.5" onClick={() => exitEmployee(e)} aria-label={`Exit ${e.firstName}`}><UserMinus size={13} /> Exit</button>
+                          <button className="btn-danger !px-2.5 !py-1.5" onClick={() => openExit(e)} aria-label={`Exit ${e.firstName}`}><UserMinus size={13} /> Exit</button>
                         )}
                       </div>
                     </td>
@@ -452,14 +464,29 @@ export default function EmployeesPage() {
 
       <Modal open={!!editEmp} onClose={() => setEditEmp(null)} title={`Edit — ${editEmp?.firstName} ${editEmp?.lastName}`} wide>
         {fields}
-        <Field label="Employment status" hint="EXITED deactivates the login automatically; switching back restores it">
-          <select className="input" value={editStatus} onChange={(e) => setEditStatus(e.target.value)}>
-            {STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
+        {/* Exit and rehire are administrator decisions; HR sees the status but cannot cross EXITED. */}
+        <Field label="Employment status" hint={isAdmin ? "EXITED deactivates the login and records today as the last day (use Exit to pick another day); switching back rehires and restores it" : editEmp?.status === "EXITED" ? "Only an administrator can rehire" : "Only an administrator can exit an employee"}>
+          <select className="input" value={editStatus} disabled={!isAdmin && editEmp?.status === "EXITED"} onChange={(e) => setEditStatus(e.target.value)}>
+            {STATUSES.filter((s) => isAdmin || s !== "EXITED" || editEmp?.status === "EXITED").map((s) => <option key={s} value={s}>{s}</option>)}
           </select>
         </Field>
         <div className="mt-3 flex justify-end gap-2">
           <button className="btn-secondary" onClick={() => setEditEmp(null)}>Cancel</button>
           <button className="btn-primary" onClick={saveEdit}>Save changes</button>
+        </div>
+      </Modal>
+
+      <Modal open={!!exiting} onClose={() => setExiting(null)} title={`Exit — ${exiting?.firstName} ${exiting?.lastName}`}>
+        <div className="space-y-3 text-sm">
+          <p className="text-slate-600">Their login is deactivated; attendance, leave and payroll history is kept. The full and final settlement uses this last working day.</p>
+          <Field label="Last working day">
+            <input type="date" className="input" value={lastDay} min={exiting?.dateOfJoining?.slice(0, 10)} max={todayISO()} onChange={(e) => setLastDay(e.target.value)} />
+          </Field>
+          {exitMsg && <p className="text-xs text-red-600">{exitMsg}</p>}
+          <div className="flex justify-end gap-2">
+            <button className="btn-secondary" onClick={() => setExiting(null)}>Cancel</button>
+            <button className="btn-danger" onClick={exitEmployee} disabled={!lastDay}><UserMinus size={14} /> Mark as exited</button>
+          </div>
         </div>
       </Modal>
 

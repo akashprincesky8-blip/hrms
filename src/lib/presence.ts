@@ -95,15 +95,25 @@ export async function consumePunchSlip(
   return slip;
 }
 
+/**
+ * Look up an office device by its code. Only for admin/diagnostic use: a code
+ * is not a credential, so the punch pipeline never trusts a client-supplied
+ * code — it uses the device returned by `authenticateDevice` (device key).
+ */
 export async function resolvePunchDevice(companyId: string, code?: string | null) {
   if (!code) return null;
   const device = await db.punchDevice.findFirst({ where: { companyId, code, isActive: true } });
   if (!device) throw new ApiError(403, "This office device is not registered. Ask HR to register it.");
+  await markPunchDeviceSeen(device);
+  return device;
+}
+
+/** Record that an authenticated device is alive, at most once a minute. */
+export async function markPunchDeviceSeen(device: { id: string; lastSeenAt: Date | null }) {
   // Throttle: at most once a minute, not inside the punch transaction.
   if (!device.lastSeenAt || Date.now() - device.lastSeenAt.getTime() > 60_000) {
     await db.punchDevice.update({ where: { id: device.id }, data: { lastSeenAt: new Date() } }).catch(() => undefined);
   }
-  return device;
 }
 
 export interface PresenceGateInput {
@@ -111,6 +121,11 @@ export interface PresenceGateInput {
   employeeId: string;
   /** Signed-in user's own employee link (the operator on a shared device). */
   operatorEmployeeId?: string | null;
+  /**
+   * The operator's User id. `policy.supervisorIds` is a list of User ids (see
+   * biometrics.ts and /api/punch/buddy), so the allowlist is checked on this.
+   */
+  operatorUserId?: string | null;
   operatorRole: string;
   policy: BiometricPolicy;
   evidence?: unknown;
@@ -154,7 +169,9 @@ export async function verifyPresence(input: PresenceGateInput): Promise<Presence
     if (!["ADMIN", "HR", "MANAGER"].includes(input.operatorRole)) {
       throw new ApiError(403, "Only an approver can verify a coworker's punch");
     }
-    if (input.policy.supervisorIds.length && input.operatorEmployeeId && !input.policy.supervisorIds.includes(input.operatorEmployeeId)) {
+    // The allowlist holds User ids. Without a known operator user the check
+    // fails closed rather than being skipped.
+    if (input.policy.supervisorIds.length && !(input.operatorUserId && input.policy.supervisorIds.includes(input.operatorUserId))) {
       throw new ApiError(403, "This employee is not authorised as a presence verifier");
     }
   }
@@ -200,14 +217,14 @@ export async function verifyPresence(input: PresenceGateInput): Promise<Presence
         distance: result.distance,
         quality: evidence.quality,
         outcome: "MATCH",
-        stationId: evidence.stationId ?? input.deviceCode ?? null,
+        stationId: input.deviceCode ?? evidence.stationId ?? null,
       },
     });
     face = {
       templateId: result.template.templateId,
       similarity: result.similarity,
       quality: evidence.quality,
-      stationId: evidence.stationId ?? input.deviceCode ?? undefined,
+      stationId: input.deviceCode ?? evidence.stationId ?? undefined,
       operatorEmployeeId: operator?.operatorEmployeeId,
       operatorSimilarity: operator?.similarity,
     };
@@ -223,7 +240,9 @@ export async function verifyPresence(input: PresenceGateInput): Promise<Presence
       passkey: input.passkey ? { credentialId: input.passkey.credentialId, verifiedAt: input.passkey.verifiedAt, userVerified: input.passkey.userVerified } : undefined,
     }),
     note: presenceNote(method, face?.similarity),
-    source: input.deviceCode || face?.stationId ? "FACE_KIOSK" : "PWA",
+    // Only a key-authenticated device makes a punch a kiosk punch; a
+    // client-reported stationId is informational.
+    source: input.deviceCode ? "FACE_KIOSK" : "PWA",
   };
 }
 
