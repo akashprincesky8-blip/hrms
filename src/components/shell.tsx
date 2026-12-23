@@ -6,7 +6,7 @@ import { usePathname, useRouter } from "next/navigation";
 import {
   MapPin, Wallet, Files, MessagesSquare, ListChecks, Scale, Lock, Network, DoorOpen, PencilLine, Fingerprint,
   Layers, TrendingUp, PauseCircle, Coins, HeartPulse, UtensilsCrossed, Calculator, FileSpreadsheet, FileText, FileUp,
-  UserPlus, Target, GraduationCap, Package, Gavel, ShieldCheck, BellRing, ClipboardCheck,
+  UserPlus, Target, GraduationCap, Package, Gavel, ShieldCheck, BellRing, ClipboardCheck, Gauge, Table2,
   LayoutDashboard,
   Users,
   Clock,
@@ -90,7 +90,9 @@ const NAV = [
   { group: "People", href: "/supplier", label: "My workers", icon: Users, roles: ["CONTRACTOR"], providerHome: true },
   { group: "People", href: "/supplier/compliance", label: "Compliance", icon: ClipboardCheck, roles: ["CONTRACTOR"] },
   { group: "People", href: "/tasks", label: "HR & Admin tasks", icon: MessagesSquare, roles: ["ADMIN", "HR"] },
+  { group: "Control", href: "/control-tower", label: "Control tower", icon: Gauge, roles: ["ADMIN", "HR"] },
   { group: "Control", href: "/reports", label: "Reports", icon: FileBarChart, roles: ["ADMIN", "HR", "MANAGER"] },
+  { group: "Control", href: "/reports/builder", label: "Report builder", icon: Table2, roles: ["ADMIN", "HR", "MANAGER"] },
   { group: "Control", href: "/compliance", label: "Statutory rules", icon: Scale, roles: ["ADMIN", "HR"] },
   { group: "Control", href: "/compliance/filings", label: "PF, ESI & PT returns", icon: FileUp, roles: ["ADMIN", "HR"] },
   { group: "Control", href: "/alerts", label: "Expiry alerts", icon: BellRing, roles: ["ADMIN", "HR"] },
