@@ -224,6 +224,12 @@ CREATE UNIQUE INDEX "AttendancePeriod_plant_month" ON "AttendancePeriod"("compan
 -- Raw punches are append-only: only processing fields may change.
 CREATE OR REPLACE FUNCTION hrms_punch_log_append_only() RETURNS trigger AS $$
 BEGIN
+  -- Foreign-key actions (company removed, device or employee deleted) run
+  -- inside the referential-integrity trigger, one level deeper; let those
+  -- through. Direct deletes and edits (depth 1) stay blocked.
+  IF pg_trigger_depth() > 1 THEN
+    RETURN COALESCE(NEW, OLD);
+  END IF;
   IF TG_OP = 'DELETE' THEN
     RAISE EXCEPTION 'Raw punch logs cannot be deleted' USING ERRCODE = 'check_violation';
   END IF;
