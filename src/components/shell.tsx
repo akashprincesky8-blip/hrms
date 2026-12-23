@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
-  MapPin, Wallet, Files, MessagesSquare,
+  MapPin, Wallet, Files, MessagesSquare, ListChecks, Scale,
   LayoutDashboard,
   Users,
   Clock,
@@ -45,28 +45,30 @@ export interface SessionUser {
 }
 
 const NAV = [
-  { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
-  { href: "/attendance", label: "Attendance", icon: Clock, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
-  { href: "/field", label: "Sites & gate passes", icon: MapPin, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
-  { href: "/finance", label: "Expenses & advances", icon: Wallet, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
-  { href: "/documents", label: "Documents", icon: Files, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
-  { href: "/tasks", label: "HR & Admin tasks", icon: MessagesSquare, roles: ["ADMIN", "HR"] },
-  { href: "/overtime", label: "Overtime", icon: Timer, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
-  { href: "/shifts", label: "Shifts", icon: CalendarRange, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
-  { href: "/leave", label: "Leave", icon: CalendarDays, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
-  { href: "/payroll", label: "Payroll", icon: Banknote, roles: ["ADMIN", "HR"] },
-  { href: "/payroll", label: "My payslips", icon: Banknote, roles: ["MANAGER", "EMPLOYEE"] },
-  { href: "/invoices", label: "Invoices & Tally", icon: Receipt, roles: ["ADMIN", "HR", "MANAGER"] },
-  { href: "/employees", label: "Employees", icon: Users, roles: ["ADMIN", "HR", "MANAGER"] },
+  { group: "Workday", href: "/dashboard", label: "Dashboard", icon: LayoutDashboard, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { group: "Workday", href: "/approvals", label: "Approvals", icon: ListChecks, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { group: "Workday", href: "/attendance", label: "Attendance", icon: Clock, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { group: "Workday", href: "/leave", label: "Leave", icon: CalendarDays, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { group: "Workday", href: "/overtime", label: "Overtime", icon: Timer, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { group: "Workday", href: "/shifts", label: "Shifts", icon: CalendarRange, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { group: "Workday", href: "/field", label: "Sites & gate passes", icon: MapPin, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { group: "Pay", href: "/payroll", label: "Payroll", icon: Banknote, roles: ["ADMIN", "HR"] },
+  { group: "Pay", href: "/payroll", label: "My payslips", icon: Banknote, roles: ["MANAGER", "EMPLOYEE"] },
+  { group: "Pay", href: "/finance", label: "Expenses & advances", icon: Wallet, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { group: "Pay", href: "/compensation", label: "Pay policies", icon: Banknote, roles: ["ADMIN", "HR"] },
+  { group: "Pay", href: "/invoices", label: "Invoices & Tally", icon: Receipt, roles: ["ADMIN", "HR", "MANAGER"] },
+  { group: "People", href: "/employees", label: "Employees", icon: Users, roles: ["ADMIN", "HR", "MANAGER"] },
+  { group: "People", href: "/documents", label: "Documents", icon: Files, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { group: "People", href: "/settlements", label: "Exit & settlement", icon: Files, roles: ["ADMIN", "HR"] },
   // Only shown when the platform administrator enabled the labour module for
   // this organization; organizations without labour providers never see it.
-  { href: "/contractors", label: "Contractors", icon: Users, roles: ["ADMIN", "HR"], module: "contractors" as const },
+  { group: "People", href: "/contractors", label: "Contractors", icon: Users, roles: ["ADMIN", "HR"], module: "contractors" as const },
   // Labour-provider portal: its own, single entry.
-  { href: "/supplier", label: "My workers", icon: Users, roles: ["CONTRACTOR"], providerHome: true },
-  { href: "/settlements", label: "Exit & settlement", icon: Files, roles: ["ADMIN", "HR"] },
-  { href: "/compensation", label: "Pay policies", icon: Banknote, roles: ["ADMIN", "HR"] },
-  { href: "/reports", label: "Reports", icon: FileBarChart, roles: ["ADMIN", "HR", "MANAGER"] },
-  { href: "/settings", label: "Settings", icon: Settings, roles: ["ADMIN", "HR"] },
+  { group: "People", href: "/supplier", label: "My workers", icon: Users, roles: ["CONTRACTOR"], providerHome: true },
+  { group: "People", href: "/tasks", label: "HR & Admin tasks", icon: MessagesSquare, roles: ["ADMIN", "HR"] },
+  { group: "Control", href: "/reports", label: "Reports", icon: FileBarChart, roles: ["ADMIN", "HR", "MANAGER"] },
+  { group: "Control", href: "/compliance", label: "Statutory rules", icon: Scale, roles: ["ADMIN", "HR"] },
+  { group: "Control", href: "/settings", label: "Settings", icon: Settings, roles: ["ADMIN", "HR"] },
 ];
 
 /** Mobile bottom bar: the most used screens per role, plus "More" for the full menu. */
@@ -150,7 +152,10 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
         {items.map((n) => {
           const active = pathname.startsWith(n.href);
           const index = items.indexOf(n);
+          const heading = index === 0 || items[index - 1].group !== n.group;
           return (
+            <div key={`${n.group}-${n.label}`}>
+            {heading && !isProvider && <p className="px-3 pb-1 pt-3 text-[11px] font-semibold text-brand-200 first:pt-0">{n.group}</p>}
             <Link
               key={n.href}
               href={n.href}
@@ -165,6 +170,7 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
               <n.icon size={17} />
               {n.label}
             </Link>
+            </div>
           );
         })}
       </nav>

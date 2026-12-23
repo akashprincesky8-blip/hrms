@@ -1,4 +1,5 @@
 import { teamScope } from "@/lib/workforce";
+import { plantEmployeeFilter } from "@/lib/plant-scope";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
@@ -14,8 +15,10 @@ type Ctx = { params: Promise<{ id: string }> };
 export const GET = handle<Ctx>(async (_req, ctx) => {
   const session = await requireAuth(["ADMIN", "HR", "MANAGER"]);
   const { id } = await ctx.params;
+  // Plant-limited users only see employees of their plants (ADMIN: all).
+  const plant = await plantEmployeeFilter(session);
   const employee = await db.employee.findFirst({
-    where: { id, companyId: session.companyId, AND: teamScope(session) },
+    where: { id, companyId: session.companyId, AND: [teamScope(session), plant] },
     include: {
       department: true,
       designation: true,
@@ -88,7 +91,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
 
   const d = parsed.data;
   const existing = await db.employee.findUnique({
-    where: { id, companyId: session.companyId },
+    where: { id, companyId: session.companyId, AND: await plantEmployeeFilter(session) },
     include: { user: true },
   });
   if (!existing) return jsonError("Employee not found", 404);

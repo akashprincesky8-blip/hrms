@@ -189,7 +189,8 @@ test.describe("Desktop shortcuts", () => {
   test("Alt+number opens the matching menu item", async ({ page }) => {
     await page.goto("/dashboard");
     await expect(page.locator("main")).toBeVisible();
-    await page.keyboard.press("Alt+2");
+    // Menu order: Dashboard, Approvals, Attendance, ...
+    await page.keyboard.press("Alt+3");
     await page.waitForURL(/attendance/);
   });
 });

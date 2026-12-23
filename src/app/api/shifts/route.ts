@@ -51,6 +51,8 @@ const createSchema = z.object({
   isNightShift: z.boolean().default(false),
   workingDays: z.number().int().min(1).max(7).default(6),
   color: z.string().default("#4F46E5"),
+  // Plant this shift type is used at; null = any plant.
+  locationId: z.string().min(1).nullable().optional(),
 });
 
 const assignSchema = z.object({
@@ -73,6 +75,7 @@ const updateSchema = z.object({
   isNightShift: z.boolean().optional(),
   workingDays: z.number().int().min(1).max(7).optional(),
   color: z.string().optional(),
+  locationId: z.string().min(1).nullable().optional(),
 });
 
 const deleteTypeSchema = z.object({ action: z.literal("delete"), id: z.string().min(1) });
@@ -96,6 +99,7 @@ export const POST = handle(async (req: Request) => {
   const d = parsed.data;
   if (d.action === "create") {
     if (d.startTime === d.endTime || !shiftWindow(d.startTime, d.endTime, d.breakMinutes).scheduledMinutes) return jsonError("Shift length must exceed its unpaid break");
+    if (!(await ownPlant(session.companyId, d.locationId))) return jsonError("The plant does not belong to this company", 400);
     const shiftType = await db.$transaction(async (tx) => {
     const shiftType = await tx.shiftType.create({
       data: {
@@ -109,6 +113,7 @@ export const POST = handle(async (req: Request) => {
         isNightShift: d.isNightShift,
         workingDays: d.workingDays,
         color: d.color,
+        locationId: d.locationId ?? null,
       },
     });
     await writeAudit({ companyId: session.companyId, userId: session.sub, action: "SHIFT_CREATED", entity: "ShiftType", entityId: shiftType.id, meta: { code: shiftType.code } }, tx);
@@ -158,6 +163,11 @@ export const POST = handle(async (req: Request) => {
 
 type Session = Awaited<ReturnType<typeof requireAuth>>;
 
+/** A shift type's plant must be a location of the same company (null/absent = any plant). */
+async function ownPlant(companyId: string, locationId: string | null | undefined) {
+  return !locationId || (await db.location.count({ where: { id: locationId, companyId } })) === 1;
+}
+
 /** Months already processed by payroll in which this shift type was worked. */
 async function workedInLockedPayroll(companyId: string, shiftTypeId: string) {
   const runs = await db.payrollRun.findMany({ where: { companyId, status: { in: ["PROCESSING", "COMPLETED", "LOCKED"] } }, select: { month: true } });
@@ -177,6 +187,7 @@ async function updateShiftType(session: Session, d: z.infer<typeof updateSchema>
     graceMinutes: d.graceMinutes ?? current.graceMinutes, workingDays: d.workingDays ?? current.workingDays, isNightShift: d.isNightShift ?? current.isNightShift,
   };
   if (next.startTime === next.endTime || !shiftWindow(next.startTime, next.endTime, next.breakMinutes).scheduledMinutes) return jsonError("Shift length must exceed its unpaid break");
+  if (!(await ownPlant(session.companyId, d.locationId))) return jsonError("The plant does not belong to this company", 400);
   const timingChanged = (Object.keys(next) as (keyof typeof next)[]).some((key) => next[key] !== current[key]);
   // Payroll already processed reads hours, grace and working days from the
   // shift type: changing them would silently rewrite closed months.
@@ -184,7 +195,7 @@ async function updateShiftType(session: Session, d: z.infer<typeof updateSchema>
     return jsonError("This shift was worked in a payroll month that is already processed, so its timings cannot change. Create a new shift type and assign it from a future date instead.", 409);
   }
   const shiftType = await db.$transaction(async (tx) => {
-    const updated = await tx.shiftType.update({ where: { id: current.id }, data: { ...next, ...(d.name ? { name: d.name } : {}), ...(d.color ? { color: d.color } : {}) } });
+    const updated = await tx.shiftType.update({ where: { id: current.id }, data: { ...next, ...(d.name ? { name: d.name } : {}), ...(d.color ? { color: d.color } : {}), ...(d.locationId !== undefined ? { locationId: d.locationId } : {}) } });
     await writeAudit({ companyId: session.companyId, userId: session.sub, action: "SHIFT_UPDATED", entity: "ShiftType", entityId: current.id, meta: { before: { ...current }, after: { ...updated } } }, tx);
     return updated;
   });
