@@ -6,6 +6,7 @@ import { Lock, RotateCcw, Save } from "lucide-react";
 import { api } from "@/lib/client";
 import { Badge, Card, Spinner, toast } from "@/components/ui";
 import { cn } from "@/lib/utils";
+import { isEnforced } from "@/lib/permission-enforcement";
 
 type Role = "ADMIN" | "HR" | "MANAGER" | "EMPLOYEE" | "CONTRACTOR";
 type Scope = "NONE" | "OWN" | "TEAM" | "PLANT" | "COMPANY";
@@ -117,6 +118,7 @@ export default function PermissionsPage() {
         <span><span className="mr-1 inline-block h-2.5 w-2.5 rounded-sm bg-amber-300 align-middle" /> differs from the default</span>
         <span><Lock size={11} className="mr-1 inline align-[-1px]" /> fixed (administrators always manage permissions)</span>
         <span>Plant access per user still narrows Company and Plant scopes.</span>
+        <span><Badge tone="slate">Not enforced yet</Badge> no code checks it yet; a change has no effect</span>
         <label className="ml-auto flex items-center gap-1.5"><input type="checkbox" checked={onlyChanged} onChange={(e) => setOnlyChanged(e.target.checked)} /> Show only changed rows</label>
         <Badge tone={overriddenCount ? "amber" : "slate"}>{overriddenCount} override{overriddenCount === 1 ? "" : "s"}</Badge>
       </div>
@@ -138,8 +140,10 @@ export default function PermissionsPage() {
                   return (
                     <tr key={row.key} className="border-t border-slate-100 align-top">
                       <td className="py-2 pr-3">
-                        <span className="font-medium text-slate-700">{row.label}</span>
+                        <span className={cn("font-medium", isEnforced(row.key) ? "text-slate-700" : "text-slate-400")}>{row.label}</span>
+                        {!isEnforced(row.key) && <span className="ml-2"><Badge tone="slate">Not enforced yet</Badge></span>}
                         <p className="text-[11px] text-slate-400">{row.key}{row.description ? ` · ${row.description}` : ""}</p>
+                        {!isEnforced(row.key) && <p className="text-[11px] text-slate-500">No screen or API checks this permission yet: changing it has no effect for now.</p>}
                       </td>
                       {data.roles.map((role) => {
                         const value = valueOf(row, role);

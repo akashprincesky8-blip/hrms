@@ -9,6 +9,8 @@ import {
   computeEncashment, daysInMonth, encashableBalance, encashmentLimitError, financialYear, loadPolicies, lockBalanceRow, wagesOn,
 } from "@/lib/encashment";
 import { LEAVE_ENCASHMENT_ENTITY } from "@/lib/handlers/leave-encashment";
+import { recomputeCarryForward } from "@/lib/leave";
+import { withTxRetry } from "@/lib/tx-retry";
 import { personName } from "@/lib/notify";
 import { permissionScope, requirePermission } from "@/lib/permissions";
 import { allOf, scopedEmployeeWhere } from "@/lib/plant-scope";
@@ -129,7 +131,7 @@ export const POST = handle(async (req) => {
     employeeId = target.id;
   }
 
-  const created = await db.$transaction(async (tx) => {
+  const created = await withTxRetry(() => db.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "Employee" WHERE id = ${employeeId} AND "companyId" = ${session.companyId} FOR UPDATE`;
     const employee = await tx.employee.findFirstOrThrow({ where: { id: employeeId, companyId: session.companyId } });
     if (employee.status === "EXITED") throw new ApiError(409, "This employee has exited: leave is encashed in the full and final settlement");
@@ -158,6 +160,9 @@ export const POST = handle(async (req) => {
       },
     });
     await tx.leaveBalance.update({ where: { id: balance.id }, data: { pending: { increment: input.days } } });
+    // Reserved days no longer carry forward; days already carried and taken cannot be encashed.
+    const overdrawn = await recomputeCarryForward(tx, employeeId, type.id, year, on);
+    if (overdrawn.length) throw new ApiError(409, `These days were already carried forward to ${overdrawn[0].year} and taken there`);
     // The title is shown to approvers and in notifications: days only, never the amount.
     const approval = await startApproval(tx, {
       companyId: session.companyId, module: "LEAVE_ENCASHMENT", entityType: LEAVE_ENCASHMENT_ENTITY, entityId: row.id,
@@ -167,7 +172,7 @@ export const POST = handle(async (req) => {
     await writeAudit({ companyId: session.companyId, userId: session.sub, action: "LEAVE_ENCASHMENT_REQUESTED", entity: LEAVE_ENCASHMENT_ENTITY, entityId: row.id,
       meta: { employeeId, leaveTypeId: type.id, days: input.days, amount: r.amount, payMonth, approvalRequestId: approval.id } }, tx);
     return tx.leaveEncashment.update({ where: { id: row.id }, data: { approvalRequestId: approval.id } });
-  }, { isolationLevel: "Serializable" });
+  }, { isolationLevel: "Serializable" }));
   return Response.json({ encashment: created }, { status: 201 });
 });
 

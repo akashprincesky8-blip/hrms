@@ -3,7 +3,7 @@ import { writeAudit } from "../audit";
 
 /**
  * HR task reminders for one company: the same work as POST
- * /api/tasks/reminders (which still exists and covers every company at once),
+ * /api/tasks/reminders (kept for old cron set-ups; it now just runs this job),
  * narrowed to ctx.companyId. A reminder is claimed by clearing
  * `reminderAt`, so neither path can send it twice.
  */

@@ -9,11 +9,17 @@ import {
   ANNOUNCEMENT_TONES,
   type AnnouncementTone,
 } from "@/lib/ai";
+import { Pseudonymiser } from "@/lib/ai-privacy";
+import { db } from "@/lib/db";
 
 /**
  * POST /api/ai/announcement — draft a polished announcement from key points.
  * Returns a {title, body} suggestion; the caller still publishes it manually,
  * so a human always reviews what goes out to every dashboard.
+ *
+ * Employee names, codes and personal identifiers in the key points are
+ * replaced by placeholders before they reach the model, and put back in the
+ * draft.
  */
 
 const draftSchema = z.object({
@@ -37,10 +43,19 @@ export const POST = handle(async (req: Request) => {
   const parsed = draftSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid request"));
 
+  const privacy = new Pseudonymiser();
+  const people = await db.employee.findMany({
+    where: { companyId: session.companyId, status: { not: "EXITED" } },
+    select: { firstName: true, lastName: true, employeeCode: true, email: true, phone: true },
+    take: 5000,
+  });
+  for (const person of people) privacy.addPerson({ name: `${person.firstName} ${person.lastName}`, code: person.employeeCode, email: person.email, phone: person.phone });
+
   const text = await aiComplete({
     system:
       "You write crisp internal company announcements for an HRMS. Output only valid JSON — no markdown fences, no commentary.",
     messages: [{ role: "user", content: buildAnnouncementPrompt(parsed.data.points, parsed.data.tone as AnnouncementTone) }],
+    pseudonymiser: privacy,
   });
 
   const draft = extractJson<Draft>(text);

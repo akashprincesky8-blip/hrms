@@ -3,13 +3,21 @@ import { db } from "./db";
 import { ApiError } from "./errors";
 import { computeGratuity } from "./gratuity";
 import { compensation } from "./payroll-inputs";
+import { isDaLike } from "./payroll/codes";
+import { ruleFor } from "./statutory-rules";
 
 const missingWages = () =>
   new ApiError(409, "Verify the last-drawn basic and DA before computing gratuity");
 
 /** Shared by both preview endpoints and settlement creation. Inside a financial
  * transaction callers must pass tx so dates, wages and recoveries agree.
- * DA must be an earning with the explicit code DA in the salary structure.
+ * DA must be an earning with a dearness-allowance code (DA_LIKE_CODES: DA or
+ * VDA) in the salary structure.
+ *
+ * Formula factors (ceiling, days per year, divisor, minimum service) come from
+ * the published GRATUITY rule in force on the last working day, the plant
+ * state's rule winning over the central one; without one, the documented
+ * defaults in gratuity.ts apply (unchanged behaviour).
  *
  * The wage basis is exactly the one payroll pays from: the latest basic
  * revision effective on or before the last working day, else the assigned
@@ -32,6 +40,7 @@ export async function gratuityPreview(
       dateOfJoining: true,
       dateOfLeaving: true,
       baseSalary: true,
+      location: { select: { state: true } },
     },
   });
   if (!employee?.dateOfLeaving)
@@ -60,7 +69,7 @@ export async function gratuityPreview(
   );
   const dearnessAllowanceMonthly = components
     .filter(
-      (item) => item.type === "EARNING" && item.code.toUpperCase() === "DA",
+      (item) => item.type === "EARNING" && isDaLike(item.code.trim()),
     )
     .reduce(
       (sum, item) =>
@@ -70,12 +79,24 @@ export async function gratuityPreview(
           : (basicMonthly * item.value) / 100),
       0,
     );
+  const rule = await ruleFor(tx, {
+    companyId, kind: "GRATUITY", state: employee.location?.state?.trim() || null, on: employee.dateOfLeaving,
+  });
   const result = computeGratuity({
     dateOfJoining: employee.dateOfJoining,
     dateOfLeaving: employee.dateOfLeaving,
     basicMonthly,
     dearnessAllowanceMonthly,
     allow240DayEligibility: process.env.GRATUITY_ALLOW_240_DAYS === "true",
+    ...(rule
+      ? {
+          ceiling: rule.payload.ceilingAmount,
+          daysPerYear: rule.payload.daysPerYear,
+          divisor: rule.payload.divisor,
+          minimumServiceYears: rule.payload.minimumServiceYears,
+          source: `published gratuity rule v${rule.version} (${rule.sourceRef})`,
+        }
+      : {}),
   });
   return {
     employee: {
@@ -91,6 +112,7 @@ export async function gratuityPreview(
       : salary
         ? ("EMPLOYEE_SALARY" as const)
         : ("EMPLOYEE_BASE_SALARY" as const),
+    ruleSource: rule ? `rule:${rule.id} v${rule.version}` : "default (no published gratuity rule)",
     ...result,
   };
 }

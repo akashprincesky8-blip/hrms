@@ -1,5 +1,5 @@
 import type { Prisma } from "@prisma/client";
-import { loadSuspensions, SUSPENSION_STATUSES } from "@/lib/discipline-pay";
+import { loadSuspensions, SUSPENSION_STATUSES } from "./discipline-pay";
 
 type Db = Pick<Prisma.TransactionClient, "disciplinaryCase">;
 

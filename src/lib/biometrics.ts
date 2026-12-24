@@ -15,6 +15,7 @@ import { z } from "zod";
 import { db } from "./db";
 import type { Prisma } from "@prisma/client";
 import { ApiError } from "./errors";
+import { looksReplayed, matchDescriptor } from "./face-match";
 
 export const BIOMETRIC_METHODS = ["FACE", "PASSKEY", "FACE_PASSKEY"] as const;
 export type PresenceMethod = (typeof BIOMETRIC_METHODS)[number];
@@ -63,12 +64,16 @@ export const faceEvidence = z.object({
   method: z.literal("FACE"),
   /** 128-dimensional face descriptor produced on the device. */
   descriptor: z.array(z.number().min(-2).max(2)).length(128),
-  /** 1 - distance against the employee's enrolled template (server re-checks). */
-  similarity: z.number().min(0).max(1),
+  /**
+   * Accepted from older clients and ignored: the server computes the
+   * similarity itself and never trusts a client figure.
+   */
+  similarity: z.number().min(0).max(1).optional(),
   quality: z.number().min(0).max(100),
   /** ISO timestamp from the capturing device; bounded against the server clock. */
   capturedAt: z.string().datetime(),
-  templateId: z.string().min(1),
+  /** Template the server matched (kiosk identify); omitted = best of the employee's active templates. */
+  templateId: z.string().min(1).optional(),
   /** Shared office station identifier, when the device is a kiosk. */
   stationId: z.string().max(120).optional(),
   /**
@@ -117,9 +122,23 @@ export function templateMatches(template: readonly number[], descriptor: readonl
 
 const clockSkewMs = 3 * 60 * 1000;
 
+/** Scan freshness and quality, the same for the kiosk identify step and a punch. */
+export function assertFreshCapture(input: { capturedAt: string; quality: number }, policy: Pick<BiometricPolicy, "minimumQuality">) {
+  const captured = new Date(input.capturedAt);
+  if (Number.isNaN(captured.getTime()) || Math.abs(Date.now() - captured.getTime()) > clockSkewMs) {
+    throw new ApiError(400, "The scan is stale. Look at the camera again.");
+  }
+  if (input.quality < policy.minimumQuality) {
+    throw new ApiError(400, "Camera image is too unclear. Improve the lighting and retry.");
+  }
+  return captured;
+}
+
+const REPLAY_MESSAGE = "This scan is a copy of a stored face, not a live capture. Look at the camera again.";
+
 /**
  * Validate face evidence against the enrolled template stored on the server.
- * The client similarity is advisory only; the match is recomputed here.
+ * Any client similarity is ignored; the match is computed here.
  */
 export async function verifyFaceEvidence(input: {
   companyId: string;
@@ -128,36 +147,76 @@ export async function verifyFaceEvidence(input: {
   policy: BiometricPolicy;
 }) {
   const { companyId, employeeId, evidence, policy } = input;
-  const captured = new Date(evidence.capturedAt);
-  if (Number.isNaN(captured.getTime()) || Math.abs(Date.now() - captured.getTime()) > clockSkewMs) {
-    throw new ApiError(400, "The scan is stale. Look at the camera again.");
-  }
-  if (evidence.quality < policy.minimumQuality) {
-    throw new ApiError(400, "Camera image is too unclear. Improve the lighting and retry.");
-  }
-  const template = await db.faceTemplate.findFirst({
-    where: { companyId, employeeId, templateId: evidence.templateId, status: "ACTIVE" },
+  const captured = assertFreshCapture(evidence, policy);
+  const templates = await db.faceTemplate.findMany({
+    where: { companyId, employeeId, status: "ACTIVE", ...(evidence.templateId ? { templateId: evidence.templateId } : {}) },
+    orderBy: { enrolledAt: "desc" },
+    take: 5,
   });
-  if (!template?.vector?.length) {
+  const usable = templates.filter((t) => t.vector?.length);
+  if (!usable.length) {
     throw new ApiError(403, "Face verification is not enrolled for this employee. Ask HR to enroll.");
   }
-  const match = templateMatches(template.vector, evidence.descriptor, policy.matchThreshold);
-  if (!match.matched) {
+  // Best of the employee's active templates (normally exactly one).
+  const ranked = usable
+    .map((t) => ({ template: t, ...templateMatches(t.vector, evidence.descriptor, policy.matchThreshold) }))
+    .sort((a, b) => a.distance - b.distance);
+  const best = ranked[0];
+  if (looksReplayed(best.distance)) {
+    await db.faceAttempt.create({
+      data: { companyId, employeeId, templateId: best.template.templateId, similarity: best.similarity, distance: best.distance, quality: evidence.quality, outcome: "REPLAY_SUSPECTED", stationId: evidence.stationId ?? null },
+    });
+    throw new ApiError(403, REPLAY_MESSAGE);
+  }
+  if (!best.matched) {
     await db.faceAttempt.create({
       data: {
         companyId,
         employeeId,
-        templateId: template.templateId,
-        similarity: match.similarity,
-        distance: match.distance,
+        templateId: best.template.templateId,
+        similarity: best.similarity,
+        distance: best.distance,
         quality: evidence.quality,
         outcome: "NO_MATCH",
         stationId: evidence.stationId ?? null,
       },
     });
-    throw new ApiError(403, `Face did not match (${(match.similarity * 100).toFixed(1)}%). Retry or ask HR for help.`);
+    throw new ApiError(403, `Face did not match (${(best.similarity * 100).toFixed(1)}%). Retry or ask HR for help.`);
   }
-  return { template, ...match, capturedAt: captured };
+  return { template: best.template, distance: best.distance, similarity: best.similarity, matched: best.matched, capturedAt: captured };
+}
+
+/** Templates one identify call ranks at most (bounded read, like the old roster). */
+export const IDENTIFY_TEMPLATE_LIMIT = 2000;
+
+/**
+ * Server-side 1:N identification for the office kiosk: rank every active
+ * template of the company (active employees only) against the captured
+ * descriptor. Returns null when nobody reaches the threshold. Throws on a
+ * replayed stored vector.
+ */
+export async function identifyFace(input: {
+  companyId: string;
+  descriptor: number[];
+  quality: number;
+  policy: BiometricPolicy;
+  stationId?: string | null;
+}) {
+  const templates = await db.faceTemplate.findMany({
+    where: { companyId: input.companyId, status: "ACTIVE", employee: { status: { in: ["ACTIVE", "ON_LEAVE"] } } },
+    select: { employeeId: true, templateId: true, vector: true },
+    orderBy: [{ employeeId: "asc" }, { templateId: "asc" }],
+    take: IDENTIFY_TEMPLATE_LIMIT,
+  });
+  const best = matchDescriptor(input.descriptor, templates, input.policy.matchThreshold);
+  if (best && looksReplayed(best.distance)) {
+    await db.faceAttempt.create({
+      data: { companyId: input.companyId, employeeId: best.row.employeeId, templateId: best.row.templateId, similarity: best.similarity, distance: best.distance, quality: input.quality, outcome: "REPLAY_SUSPECTED", stationId: input.stationId ?? null },
+    });
+    throw new ApiError(403, REPLAY_MESSAGE);
+  }
+  if (!best) return null;
+  return { employeeId: best.row.employeeId, templateId: best.row.templateId, similarity: best.similarity, distance: best.distance };
 }
 
 /**
@@ -175,6 +234,7 @@ export async function verifyOperator(input: {
   const template = await db.faceTemplate.findFirst({ where: { companyId, employeeId: operatorEmployeeId, status: "ACTIVE" } });
   if (!template?.vector?.length) throw new ApiError(403, "Enroll your own face before verifying coworkers");
   const match = templateMatches(template.vector, operatorDescriptor, policy.matchThreshold);
+  if (looksReplayed(match.distance)) throw new ApiError(403, REPLAY_MESSAGE);
   if (!match.matched) throw new ApiError(403, "The verifying employee's face did not match");
   return { operatorEmployeeId, templateId: template.templateId, similarity: match.similarity };
 }

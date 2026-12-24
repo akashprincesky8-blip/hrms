@@ -27,9 +27,16 @@ const CHALLENGE_TTL_MS = 5 * 60 * 1000;
  * rpID must be the registrable domain of the page. WEBAUTHN_RP_ID overrides
  * it for hosted deployments; otherwise the request host is used, which works
  * for office LAN hostnames and localhost without hardcoding a domain.
+ *
+ * Production fails closed without WEBAUTHN_RP_ID: the Host and
+ * X-Forwarded-Host headers are client-controlled there, so they must not
+ * pick the domain passkeys are bound to and verified against.
  */
 export function relyingParty(request: Request) {
   const configured = process.env.WEBAUTHN_RP_ID?.trim();
+  if (!configured && process.env.NODE_ENV === "production") {
+    throw new ApiError(503, "Passkeys are not configured on this server. Ask your administrator to set WEBAUTHN_RP_ID.");
+  }
   const host = request.headers.get("x-forwarded-host")?.split(",")[0]?.trim() || request.headers.get("host") || "localhost";
   const rpID = configured || host.split(":")[0];
   const proto = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();

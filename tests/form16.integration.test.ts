@@ -87,7 +87,7 @@ describe("Form 16", () => {
       componentsJson: { lines: [{ code: "BASIC", type: "EARNING", amount: 50_000 }, { code: "TDS", type: "DEDUCTION", amount: tds }] },
     });
     await db.payslip.createMany({ data: ["run-0", "run-1", "run-2"].flatMap((run) => [slip(run, "e-emp", 1_000), slip(run, "e-emp2", 500)]) });
-    const doc = (id: string, employeeId: string, mime: string) => ({ id, employeeId, name: "Form 16 Part A", category: "Form 16 Part A", fileUrl: `/api/documents?id=${id}`, mime, encrypted: Buffer.from("x") });
+    const doc = (id: string, employeeId: string, mime: string) => ({ id, companyId: "c", employeeId, name: "Form 16 Part A", category: "Form 16 Part A", fileUrl: `/api/documents?id=${id}`, mime, encrypted: Buffer.from("x") });
     await db.document.createMany({ data: [doc("doc-pdf", "e-emp", "application/pdf"), doc("doc-png", "e-emp", "image/png"), doc("doc-other", "e-emp2", "application/pdf"), doc("doc-pdf2", "e-emp2", "application/pdf")] });
   }, 180_000);
 

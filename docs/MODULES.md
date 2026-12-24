@@ -56,7 +56,9 @@ Legend: ✅ implemented in the MVP · 🔜 schema-ready, UI/flow on the roadmap
 - Yearly balances per employee: entitled / carried forward / used / pending
 - Apply (date range, half-day) → balance guard → approval → balance movement (pending → used)
 - Approved leave auto-marks attendance `ON_LEAVE` across the range
-- 🔜 Holiday calendar per region, leave encashment in payroll, comp-off generation from OT, delegation during absence
+- Accrual mode per leave type: ANNUAL (quota from the start of the year) or MONTHLY (credited as months complete); optional sandwich rule (week-offs and holidays between leave days count as leave). Both are shown in Settings > Leave types
+- Company and plant holiday calendars; leave encashment; comp-off credits from approved extra time, lapsing after the company's expiry days (`comp-off-expiry` job); year-end carry-forward (`leave-year-end` job)
+- 🔜 Delegation during absence
 
 ## 7. Payroll — [operating rules and limitations](PAYROLL_RULES.md)
 
@@ -76,7 +78,8 @@ Legend: ✅ implemented in the MVP · 🔜 schema-ready, UI/flow on the roadmap
 - Late-arrival analysis (marks, total minutes, half-day triggers, escalations)
 - Overtime analysis (total/approved minutes, breakdown by OT type)
 - Month picker + CSV export for any report
-- 🔜 Department-wise heatmaps, OT cost projection, late-punctuality trends, scheduled email reports
+- Report builder with saved and scheduled reports (snapshots per recipient) — see section 17
+- 🔜 Department-wise heatmaps, OT cost projection, late-punctuality trends
 
 ## 9. Dashboard ✅
 
@@ -86,22 +89,23 @@ Legend: ✅ implemented in the MVP · 🔜 schema-ready, UI/flow on the roadmap
 - OT hours this month; pending approvals for approvers; announcements; next holiday
 - 🔜 Role-specific widgets, notification center, quick-approve from dashboard
 
-## 10. Recruitment 🔜 (schema ready: `JobOpening`, `JobApplication`)
+## 10. Recruitment ✅
 
-- Job postings with openings count and status; candidate pipeline stages (Applied → Screening → Interview → Offer → Hired/Rejected), ratings and notes
-- 🔜 Careers page, interview scheduling, offer letters, offer-to-employee conversion
+- Requisition (manager or HR, with a reason, through the approval engine) → opening (only against an approved requisition, positions capped by its headcount) → candidates (deduplicated by email and phone) → interview rounds with feedback → offer (approval, offer letter) → conversion of the accepted offer into an employee
+- 🔜 Public careers page
 
-## 11. Performance 🔜 (schema ready: `Goal`, `Appraisal`)
+## 11. Performance ✅
 
-- Goals/KRAs with weightage and progress; appraisal cycles with self/manager/final ratings
-- 🔜 360° feedback, PIP tracking, calibration sheets, increment recommendation
+- Goals/KRAs with weightage and progress; appraisal cycles (draft → goal setting → reviews → calibration → closed) on one 0-100 scale with company-defined weightage and rating slabs; increment recommendation from the final rating
+- A draft cycle with no appraisals can be deleted (with a confirmation)
+- 🔜 360° feedback, PIP tracking
 
-## 12. Skills Matrix & Training 🔜 (schema ready: `Skill`, `EmployeeSkill`, `TrainingProgram`, `TrainingAssignment`)
+## 12. Skills Matrix & Training ✅
 
-- Skill catalogue by category (machine ops, safety, quality, IT, soft skills) with target levels
-- Employee skill levels + certification dates **with expiry** (crane licences, safety certificates)
-- Training programs (mandatory flag for plant inductions), assignments, due dates, scores
-- 🔜 Skill-gap reports per production line, expiry alerts, training-cost tracking, multi-operator machine coverage matrix
+- Skill catalogue with target levels; employee skill levels with certification **expiry**
+- Training programmes (mandatory flag for plant inductions), scheduled sessions, manager nominations (approval), assignments, attendance results and certificate history with expiry
+- Expiry alerts for certificates and skills (see Expiry alerts below)
+- 🔜 Training-cost tracking, machine coverage matrix
 
 ## 13. Expenses, advances, petty cash & exit ✅ (see [operating rules](PAYROLL_RULES.md))
 
@@ -132,7 +136,7 @@ open portal immediately.
 - Contractor management: licence numbers, compliance metadata (expiry tracking)
 - Contractor worker register (badge numbers, trades, ID proofs)
 - Supplier invoices per provider and month (taxable/GST/other split, unique provider invoice number, PDF) with independent administrator review that reconciles every rostered worker to that month's payslip and stores the reconciliation
-- Safety incidents: type (near miss / injury / property damage / hazard), severity, corrective action, closure tracking
+- Safety incidents: see the Safety module below
 - PPE issue register with return due dates
 - 🔜 Statutory contract-labour returns (Form XIII/register), compliance expiry alerts, incident analytics, PPE stock levels, accounts-payable ageing and TDS on contractor bills
 
@@ -142,19 +146,38 @@ open portal immediately.
 - Online-only punching. Offline punches are **not** queued: the worker is told no punch was recorded and must request a correction. No offline cache of personal data
 - Client sites with assignment-specific GPS: an authorised daily assignment replaces the company fence for that day; accuracy must be inside the radius and the distance is stored for both punches
 - Gate passes with paid/unpaid decision (official duty always paid), exit/return GPS checks, one open pass per worker, and blocking of checkout until the pass is closed
-- **Office kiosk (shipped)**: one shared phone at the door runs `/clock`; employees check in *and* out by face on that same screen. The device holds its own key (no employee login), and every punch is re-verified server-side. A colleague who has no smartphone is covered by the same device
+- **Office kiosk (shipped)**: one shared phone at the door runs `/clock`; employees check in *and* out by face on that same screen. The device holds its own key (no employee login) and no face templates: it posts the captured descriptor, the server identifies the employee (1:N match) and issues a single-use punch code, and the punch is re-verified server-side; a geofenced kiosk must send a device position no older than 2 minutes (see [API.md](API.md)). A colleague who has no smartphone is covered by the same device
 - **Face attendance (shipped)**: self-enrolment with explicit consent (3–8 samples averaged server-side), per-device face requirement, configurable match threshold and minimum quality, HR-visible enrolment board and last-week match failures, and immediate revocation (employee withdraws consent or HR removes it). No photos or vectors are ever returned by a read API, and no camera frame leaves the phone
 - **Passkeys (optional)**: when the presence policy sets *require passkey*, a PWA punch gathers an assertion from the phone's own fingerprint/face unlock via `GET /api/webauthn/authenticate` (challenge purpose `AUTHENTICATE`), and the office kiosk via `GET /api/punch/passkey` (purpose `KIOSK_PUNCH`) — each purpose is consumed by exactly one verification path, so an assertion minted for one flow can never satisfy the other, a session unlock, or a replayed punch. The shared terminal's code+PIN sign-in already carries its own second factor, so it is exempt from the requirement
 - **Buddy verification (opt-in)**: HR/Admin/Manager can verify a coworker on the device — the verifier's own face is matched in the same flow, the operation is audited, and the resulting secret is bound to that one device/operator/employee
-- **Shared terminal, code + PIN (shipped)**: employees who have no smartphone *and* no company email punch at the door with an **employee code + PIN** on `/attendance-app` — a separate installable app (own manifest and service worker) so an HR session is never left open on the shared device. HR issues resets/revokes PINs in Settings → Attendance terminal; only a bcrypt hash is stored and the PIN is shown once. The code session is *punch-only*: it can read its own punch card and check in/out, nothing else, and it lives in its own cookie so the HR user who set the device up stays signed in. Forgot a PIN? The terminal prints an attendance slip, HR confirms it at the desk, and the worker then chooses a new PIN — no SMS or email needed. Tokens are single-use, expire in 30 minutes and every confirmation is audited
+- **Shared terminal, code + PIN (shipped)**: employees who have no smartphone *and* no company email punch at the door with an **employee code + PIN** on `/attendance-app` — a separate installable app (own manifest and service worker) so an HR session is never left open on the shared device. HR issues resets/revokes PINs in Settings → Attendance terminal; only a bcrypt hash is stored and the PIN is shown once. The code session is *punch-only*: it can read its own punch card and check in/out, nothing else, and it lives in its own cookie so the HR user who set the device up stays signed in. Forgot a PIN? The terminal prints an attendance slip, HR confirms it at the desk, and the worker then chooses a new PIN — no SMS or email needed. Tokens are single-use, expire in 30 minutes and every confirmation is audited. New PINs are 6-8 digits (legacy 4-digit PINs still work, with a notice to get a new one); wrong PINs are limited per code and client (5 per 15 minutes) and per company (50 per 15 minutes); a terminal can bind itself to one company with its company code or a device key
 - 🔜 Offline queue with signed local storage, per-device certificates, liveness/anti-spoof model
 
 ## 16. Communication & Platform 🚧
 
 - ✅ Announcements with audience targeting (all / department / location)
 - ✅ Late-escalation notifications and audit writes for payroll, approvals, settings, users, employees and invoices
-- 🔜 Document vault and broader event coverage
-- 🔜 In-app notification bell, WhatsApp/e-mail dispatch, push notifications via service worker, multi-company UI switcher, Hindi localization, dark mode
+- ✅ Document vault (section 17), in-app notification bell and optional web push (VAPID keys)
+- 🔜 WhatsApp/e-mail dispatch, multi-company UI switcher, Hindi localization, dark mode
+
+## 17. Further modules ✅
+
+- **Safety incidents** (`/safety`): anyone may report a near miss, injury, property damage or hazard; investigation, corrective action and closure; for reportable incidents a record that the authority was told and the reference given. No statutory form (e.g. Factories Act Form 18) is generated.
+- **Visitors & vehicles** (`/gate`): visitor invitations and walk-ins through approval, check-in within the pass window after a safety briefing, check-out; vehicle passes with optional weighbridge weights.
+- **Assets** (`/assets`): register, issue and return with condition, repair, loss and disposal; recovery proposals capped by policy (never an automatic full-value deduction).
+- **Disciplinary** (`/disciplinary`): case → show-cause → enquiry → proposed action (approval) → decision letter → appeal; fines follow the company's pay policy.
+- **Letters** (`/letters`, Settings > Letters): plain-text templates with placeholders, issued letters stored as an immutable copy and printable. A letter whose text states pay is not shown to a viewer without pay permission. Deleting a template asks for confirmation; a template already used is deactivated instead.
+- **Documents** (`/documents`): encrypted employee (and candidate / contractor) documents with verification and expiry dates.
+- **Insurance & benefits** (`/benefits`) and **Canteen** (`/canteen`): plans and enrolments, meal rates and consumption, deducted through payroll within the deduction limit.
+- **Tax** (`/tax`, `/tax/register`, `/tax/form16`): employee tax declarations, TDS register and Form 16.
+- **Pay controls**: increments, salary holds and releases, leave encashment, full & final settlements, pay policies (compensation schedules).
+- **Statutory rules and returns** (`/compliance`, `/compliance/filings`): effective-dated PF, ESI, PT, LWF and minimum-wage rules published by the company; PF ECR, ESI and PT return files, whole-company or per establishment (plant PF / ESI / PT registration), with filing and challan status.
+- **Expiry alerts** (`/alerts`): documents, training certificates, skills and contractor licences that lapse, with company lead times.
+- **Approvals** (`/approvals`, Settings > Approvals): configurable multi-step approval policies per module, delegation, SLA reminders and escalation.
+- **Control tower** (`/control-tower`): live operating tiles (workforce, attendance, approvals, payroll and returns, compliance) for the plants the viewer may see, with a plant filter.
+- **Report builder** (`/reports/builder`): ad-hoc and saved reports over whitelisted datasets, scoped to the runner's permissions, sorted over the whole result before the preview limit, CSV export and scheduled delivery.
+- **Permissions** (Settings > Permissions): per-company role overrides of the permission catalogue. Keys that no code checks yet are marked "not enforced yet".
+- **Scheduler** (Settings > Scheduler, [SCHEDULER.md](SCHEDULER.md)): task reminders, device health, expiry alerts, approval SLA, scheduled reports, leave year end and comp-off expiry, run by an external cron calling `/api/cron/run`.
 
 ### Payroll input history limitation
 

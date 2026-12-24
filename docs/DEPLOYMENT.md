@@ -18,8 +18,10 @@ Create a `.env` with a random secret, then start the stack:
 ```bash
 printf 'SESSION_SECRET=%s\nPOSTGRES_PASSWORD=%s\n' "$(openssl rand -base64 48)" "$(openssl rand -hex 24)" > .env
 docker compose up --build -d
-# Optional demo data (do not seed production):
-docker compose run --rm migrate npx prisma db seed
+# Optional demo data for a throwaway evaluation stack only (never real data).
+# The container runs with NODE_ENV=production, so the seed refuses to run
+# unless ALLOW_DEMO_SEED=true is passed explicitly:
+docker compose run --rm -e ALLOW_DEMO_SEED=true migrate npx prisma db seed
 ```
 
 The one-shot `migrate` service runs `prisma migrate deploy` before the application starts. The app runs as a non-root user on port 3000 and exposes `/api/health` for the Docker healthcheck. PostgreSQL data is stored in the `pgdata` volume.
@@ -55,15 +57,16 @@ Back up the database before baselining. New installations should only run `migra
 | `TALLY_ENDPOINT` | no | Tally XML/HTTP fallback; company Settings normally wins |
 | `TALLY_COMPANY` | no | Company to import into when several are open in Tally (blank = the active company) |
 | `TALLY_EDUCATION_MODE` | no (`false`) | `true` for unlicensed TallyPrime (Educational mode), which only accepts vouchers dated the 1st, 2nd or 31st: sales and payroll vouchers move to the nearest allowed day in the same month |
+| `TALLY_ALLOW_LOOPBACK` | no (`false` in production) | In production a Tally URL on localhost / 127.0.0.1 / ::1 is refused unless this is `true` or `TALLY_ENDPOINT` itself is a loopback URL; outside production loopback is allowed unless this is `false`. Link-local and cloud metadata addresses (169.254.0.0/16, fe80::/10) are always refused, and redirects from Tally are never followed |
 | `COMPANY_GSTIN`, `COMPANY_STATE_CODE`, `COMPANY_ADDRESS`, `COMPANY_BANK` | no | Billing identity fallbacks (`COMPANY_BANK` is the bank line printed on invoice PDFs) |
 | `DOCUMENT_KEY_HEX` | for documents/attachments | 64 hex characters (32 bytes) from a cryptographic generator. Encrypts employee documents and internal task attachments; back it up separately from PostgreSQL. Losing it makes those files unrecoverable |
 | `COMPLIANCE_REVIEWERS` | for Indian pay policies | Comma-separated Admin user IDs allowed to approve compensation schedules. Without it no schedule can be approved |
 | `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` | for push notifications | From `npx web-push generate-vapid-keys`; subject is a `mailto:` or `https:` contact. Keep the private key secret; changing the pair silently invalidates every existing device subscription (users re-enable from the sidebar). Without them push stays off and only the in-app bell is used. Push needs HTTPS |
 | `GRATUITY_ALLOW_240_DAYS` | no (`false`) | Opt-in jurisdiction-dependent service eligibility; requires compliance review (see below) |
-| `CRON_SECRET` | for task reminders | 32+ random characters sent as `Authorization: Bearer …` to `POST /api/tasks/reminders` by your scheduler |
-| `WEBAUTHN_RP_ID` | no | Registrable domain for passkeys (e.g. `hr.example.com`). Unset = request host, which works for localhost and LAN hostnames |
+| `CRON_SECRET` | for scheduled jobs | 32+ random characters sent as `Authorization: Bearer …` to `POST /api/cron/run` by your scheduler (reminders, alerts, approval SLAs, scheduled reports, leave year end, comp-off expiry; see [SCHEDULER.md](SCHEDULER.md)). Values under 24 characters are refused |
+| `WEBAUTHN_RP_ID` | yes in production (for passkeys) | Registrable domain for passkeys (e.g. `hr.example.com`, no scheme or port). With `NODE_ENV=production` and no value, passkey enrolment and sign-in answer 503 instead of trusting the client-controlled `Host` header. In development an unset value means the request host (localhost, LAN hostnames). `npm run demo -- --prod` sets `localhost` for itself |
 | `WEBAUTHN_ORIGIN` | no | Exact WebAuthn origin when TLS terminates on another hostname; defaults to `https://<WEBAUTHN_RP_ID>` when that is set |
-| `ALLOW_DEMO_SEED` | no | `true` lets `prisma/seed.ts` run against `NODE_ENV=production`; for throwaway evaluation databases only |
+| `ALLOW_DEMO_SEED` | no (unset) | `true` lets `prisma/seed.ts` run with `NODE_ENV=production` (as in the Compose `migrate` container: `docker compose run --rm -e ALLOW_DEMO_SEED=true migrate npx prisma db seed`). For throwaway evaluation databases only: the seed creates known demo passwords. Never set it in the app's own environment |
 
 ## 5. Continuous integration
 
@@ -73,6 +76,8 @@ Back up the database before baselining. New installations should only run `migra
 
 - [ ] Generate a unique `SESSION_SECRET`; never use demo credentials or the example value
 - [ ] Use HTTPS (session cookies are `secure` in production)
+- [ ] Set `WEBAUTHN_RP_ID` to the deployment's domain (passkeys fail closed without it in production)
+- [ ] Schedule `POST /api/cron/run` with `CRON_SECRET` (see [SCHEDULER.md](SCHEDULER.md))
 - [ ] Do not seed production; newly created users receive a one-time random password and must change it
 - [ ] Run `prisma migrate deploy` as a release step and take a backup first
 - [ ] Configure daily database backups and test restoration

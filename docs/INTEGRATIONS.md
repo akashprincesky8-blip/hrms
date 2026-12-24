@@ -33,6 +33,24 @@ Optional env fallbacks for self-hosters: `TALLY_ENDPOINT`, `TALLY_COMPANY`,
 `TALLY_EDUCATION_MODE` (`"true"`), `COMPANY_GSTIN`, `COMPANY_STATE_CODE`,
 `COMPANY_ADDRESS`.
 
+### Cloud deployment and an office Tally
+
+A direct push needs the HRMS **server** to reach Tally's XML port. When HRMS
+runs on a cloud server and Tally runs on a PC in the customer's office,
+`http://localhost:9000` means the cloud server itself, not that PC. Use one of:
+
+1. **XML download + import (recommended):** download the voucher XML from
+   HRMS and import it in Tally (Import → Vouchers). Nothing has to be exposed.
+2. **VPN / private tunnel:** join the Tally PC and the server to a private
+   network and set the Tally endpoint to `http://<private-ip>:9000`.
+
+Never forward Tally's port 9000 to the internet: Tally's XML server has no
+authentication, so anyone who can reach it can post vouchers.
+
+Educational mode is a per-company setting: switch it on only for an
+unlicensed (Educational) TallyPrime; a licensed Tally must keep it off so
+vouchers carry their real dates.
+
 ### Tally Educational mode
 
 TallyPrime without a licence runs in *Educational mode* and rejects any voucher

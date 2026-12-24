@@ -11,7 +11,7 @@ import { normalizeStateCode } from "./plant-scope";
 import { deviceHealth } from "./punch-log";
 import { STAGE_LABELS, type Stage } from "./recruitment";
 import {
-  ESTABLISHMENT_LABEL, PLANT_REGISTRATION_SELECT, establishmentOf, expectedEstablishmentKeys, liableForReturn, parseFilingScope, payslipPlant,
+  ESTABLISHMENT_LABEL, PLANT_REGISTRATION_SELECT, establishmentOf, expectedEstablishmentKeys, liableForReturn, normalizeEstablishmentCode, parseFilingScope, payslipPlant,
   slipState, toFilingSlip, type FilingSlip, type GeneratedFilingKind,
 } from "./statutory-files";
 import { managedPlantIds } from "./training";
@@ -524,7 +524,7 @@ export async function payrollSection(db: Db, session: TowerSession, ctx: TowerCo
         where: { companyId, status: "PUBLISHED", kind: { in: ["PF", "ESI", "PT"] }, effectiveFrom: { lte: lastDay }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: lastDay } }] },
         select: { kind: true, state: true },
       }),
-      db.location.findMany({ where: { companyId }, select: { id: true, state: true } }),
+      db.location.findMany({ where: { companyId }, select: { id: true, state: true, pfEstablishmentCode: true, esiEmployerCode: true } }),
       db.statutoryFiling.findMany({ where: { companyId, period: last, status: { not: "SUPERSEDED" }, kind: { in: ["PF_ECR", "ESI_RETURN", "PT_RETURN"] } }, select: { kind: true, state: true, status: true } }),
     ]);
     const href = `/compliance/filings`;
@@ -541,16 +541,27 @@ export async function payrollSection(db: Db, session: TowerSession, ctx: TowerCo
         covered.set(state, (covered.get(state) ?? true) && (!plantIds || plantIds.includes(location.id)));
       }
       const states = [...covered.entries()].filter(([, ok]) => ok).map(([state]) => state).sort();
-      const expected: { kind: FilingKind; state: string | null }[] = [];
-      if (!plantIds) {
-        if (rules.some((r) => r.kind === "PF")) expected.push({ kind: "PF_ECR", state: null });
-        if (rules.some((r) => r.kind === "ESI")) expected.push({ kind: "ESI_RETURN", state: null });
+      // `establishments`: a restricted view's PF / ESI items, limited to the establishments in view.
+      const expected: { kind: FilingKind; state: string | null; establishments?: Set<string> }[] = [];
+      let companyWideHidden = false;
+      for (const [rule, kind] of [["PF", "PF_ECR"], ["ESI", "ESI_RETURN"]] as const) {
+        if (!rules.some((r) => r.kind === rule)) continue;
+        if (!plantIds) { expected.push({ kind, state: null }); continue; }
+        // A restricted view (plant filter or plant-limited viewer) sees PF / ESI only when the company files
+        // them per establishment this month (no whole-company return, at least one establishment return), and
+        // then only the establishments whose every plant is in view.
+        const filesPerEstablishment = !current.some((f) => f.kind === kind && f.state === null)
+          && current.some((f) => f.kind === kind && !!parseFilingScope(f.state).establishment);
+        const inView = filesPerEstablishment ? establishmentsInView(locations, kind, plantIds) : new Set<string>();
+        if (inView.size) expected.push({ kind, state: null, establishments: inView });
+        else companyWideHidden = true;
       }
       for (const state of states) {
         if (rules.some((r) => r.kind === "PT" && (r.state === null || stateOf(r.state) === state))) expected.push({ kind: "PT_RETURN", state });
       }
+      const companyOnlyTile = () => companyOnly("returns", `Returns for ${monthLabel(last)}`, "PF and ESI returns filed for the whole company are shown only for the whole company; no state PT return or PF / ESI establishment falls entirely within the selected plants.", href);
       if (!expected.length) {
-        tiles.push(companyOnly("returns", `Returns for ${monthLabel(last)}`, "PF and ESI returns are company-wide and are shown only for the whole company; no state PT return falls entirely within the selected plants.", href));
+        tiles.push(companyOnlyTile());
       } else {
         // A company that files per establishment (state key "<state>#<code>", see filingScopeKey) is expected to
         // file one return per establishment its payroll for the month calls for, by the plant on each payslip.
@@ -571,19 +582,21 @@ export async function payrollSection(db: Db, session: TowerSession, ctx: TowerCo
         })());
         const label = (kind: FilingKind, state: string | null, establishment?: string | null) => `${RETURN_LABELS[kind]}${state ? ` (${state})` : ""}${establishment ? `: ${establishment}` : ""}`;
         const items = (await Promise.all(expected.map(async (e) => {
-          const filing = current.find((f) => f.kind === e.kind && (f.state ?? null) === e.state) ?? null;
+          const inView = (key: string | null) => !e.establishments || e.establishments.has(parseFilingScope(key).establishment ?? "");
+          const filing = e.establishments ? null : current.find((f) => f.kind === e.kind && (f.state ?? null) === e.state) ?? null;
           const parts = filing ? [] : current.filter((f) => {
             const scope = parseFilingScope(f.state);
-            return f.kind === e.kind && !!scope.establishment && stateOf(scope.state) === e.state;
+            return f.kind === e.kind && !!scope.establishment && stateOf(scope.state) === e.state && inView(f.state);
           });
-          if (!parts.length) {
+          if (!parts.length && !e.establishments) {
             const status = filing?.status ?? null;
             return [{ ...e, status, tone: returnTone(e.kind, status, ctx.on, last), label: label(e.kind, e.state) }];
           }
           // Filed per establishment: every expected establishment is an item; one without a return is not generated.
           const kind = e.kind as GeneratedFilingKind;
-          const slips = (await slipsOfMonth()).filter((s) => !e.state || stateOf(slipState(s)) === e.state);
-          const keys = new Set([...expectedEstablishmentKeys(slips, kind), ...parts.map((f) => f.state!)]);
+          const slips = (await slipsOfMonth()).filter((s) => (!e.state || stateOf(slipState(s)) === e.state)
+            && (!e.establishments || (!!s.employee.plant && !!plantIds?.includes(s.employee.plant.id))));
+          const keys = new Set([...expectedEstablishmentKeys(slips, kind), ...parts.map((f) => f.state!)].filter(inView));
           const uncoded = slips.filter((s) => (kind === "PT_RETURN" || liableForReturn(s, kind)) && !establishmentOf(s, kind)).length;
           if (uncoded) notes.push(`${label(e.kind, e.state)}: ${uncoded} employee(s) on the ${monthLabel(last)} payroll are at plants with no ${ESTABLISHMENT_LABEL[kind]} and fall in no establishment's return.`);
           return [...keys].sort().map((key) => {
@@ -593,22 +606,40 @@ export async function payrollSection(db: Db, session: TowerSession, ctx: TowerCo
         }))).flat();
         const open = items.filter((i) => i.status !== "FILED" && i.status !== "PAID");
         const unpaid = items.filter((i) => i.status !== "PAID");
-        tiles.push({
+        if (!items.length) tiles.push(companyOnlyTile());
+        else tiles.push({
           key: "returns", label: `Returns not filed for ${monthLabel(last)}`, value: open.length, unit: `of ${items.length}`, tone: worstTone(items.map((i) => i.tone)), href,
           definition: `Returns expected for ${monthLabel(last)} (PF ECR and ESI when their rule is published; PT for each plant state with a published PT rule) that are not marked filed. A return filed per establishment counts once per establishment on the month's payroll (by the plant on the payslip); an establishment without a return is not generated. PF and ESI are due by the ${RETURN_DUE_DAY}th of the next month and are action after that.`,
           breakdown: items.map((i) => ({ label: i.label, value: i.status ? RETURN_STATUS_LABELS[i.status] ?? i.status : "Not generated", tone: i.tone })),
         });
-        tiles.push({
+        if (items.length) tiles.push({
           key: "challans", label: `Challans recorded for ${monthLabel(last)}`, value: items.length - unpaid.length, unit: `of ${items.length}`,
           tone: unpaid.length ? worstTone(unpaid.map((i) => (i.tone === "ok" ? "watch" : i.tone))) : "ok", href,
           definition: `Expected ${monthLabel(last)} returns whose payment challan (reference, date, amount) has been recorded.`,
         });
         if (!payrollRun || payrollRun.status !== "LOCKED") notes.push(`Returns are generated from approved payroll; payroll for ${monthLabel(last)} is not approved yet.`);
       }
-      if (plantIds) notes.push("PF and ESI returns are company-wide and are shown only for the whole company.");
+      if (companyWideHidden) notes.push("PF and ESI returns filed for the whole company (or for an establishment that also covers plants outside the selection) are shown only for the whole company.");
     }
   }
   return { key: "payroll", title: SECTION_TITLES.payroll, tiles, notes };
+}
+
+/**
+ * PF / ESI establishment codes (normalised) whose every plant is in `plantIds`:
+ * an establishment shared with a plant outside the view is not shown there.
+ */
+export function establishmentsInView(
+  locations: { id: string; pfEstablishmentCode?: string | null; esiEmployerCode?: string | null }[],
+  kind: "PF_ECR" | "ESI_RETURN",
+  plantIds: string[],
+): Set<string> {
+  const covered = new Map<string, boolean>();
+  for (const location of locations) {
+    const code = normalizeEstablishmentCode(kind === "PF_ECR" ? location.pfEstablishmentCode : location.esiEmployerCode);
+    if (code) covered.set(code, (covered.get(code) ?? true) && plantIds.includes(location.id));
+  }
+  return new Set([...covered.entries()].filter(([, ok]) => ok).map(([code]) => code));
 }
 
 // ---------------------------------------------------------------- compliance & expiries

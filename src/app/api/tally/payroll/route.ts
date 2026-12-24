@@ -5,9 +5,16 @@ import { getBillingConfig } from "@/lib/billing-server";
 import { isTallyVersion } from "@/lib/tally-xml";
 import { payrollJournal, payrollPayments } from "@/lib/tally-payroll";
 import { validMonth } from "@/lib/validation";
+import { requirePermission } from "@/lib/permissions";
+import { assertCompanyWide } from "@/lib/plant-scope";
 
 export const GET = handle(async (req) => {
-  const { companyId, sub } = await requireAuth(["ADMIN", "HR"]);
+  // Journals cover the whole company's payroll: payroll.run (default ADMIN
+  // and HR), and never for a user limited to some plants.
+  const session = await requireAuth(["ADMIN", "HR", "MANAGER", "EMPLOYEE"]);
+  await requirePermission(session, "payroll.run", "COMPANY");
+  await assertCompanyWide(session, "The Tally payroll journal");
+  const { companyId, sub } = session;
   const params = new URL(req.url).searchParams;
   const month = params.get("month") ?? "";
   const type = params.get("type") ?? "preview";

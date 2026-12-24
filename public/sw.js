@@ -51,8 +51,15 @@ self.addEventListener("message", (event) => {
   }
 });
 
-const offlineJson = () => new Response(
-  JSON.stringify({ error: "You are offline. Reconnect to load this." }),
+const OFFLINE_MESSAGE = "You are offline. Reconnect to load this.";
+// A punch is never queued (the server stamps the time), so say plainly that
+// nothing was recorded rather than a generic "offline".
+const OFFLINE_PUNCH_MESSAGE = "You are offline: no punch was recorded. Reconnect and try again.";
+const PUNCH_PATHS = ["/api/attendance/check-in", "/api/attendance/check-out", "/api/punch", "/api/punch/buddy"];
+const isPunch = (request, url) => request.method === "POST" && PUNCH_PATHS.includes(url.pathname);
+
+const offlineJson = (message = OFFLINE_MESSAGE) => new Response(
+  JSON.stringify({ error: message }),
   { status: 503, headers: { "Content-Type": "application/json", "Cache-Control": "no-store", "X-Offline": "1" } },
 );
 
@@ -65,7 +72,8 @@ self.addEventListener("fetch", (event) => {
 
   if (url.pathname.startsWith("/api/")) {
     // Never cached. Offline, answer with a JSON 503 the page can show.
-    event.respondWith(fetch(request).catch(offlineJson));
+    const message = isPunch(request, url) ? OFFLINE_PUNCH_MESSAGE : OFFLINE_MESSAGE;
+    event.respondWith(fetch(request).catch(() => offlineJson(message)));
     return;
   }
   if (request.method !== "GET") return;

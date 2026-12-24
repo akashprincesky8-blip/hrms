@@ -1,26 +1,42 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
+import { ApiError, handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { writeAudit } from "@/lib/audit";
+import { requirePermission } from "@/lib/permissions";
+import { ACCRUAL_MODES } from "@/lib/leave";
 
 /**
  * Leave types (CL / SL / EL / Comp-off ...). Each employee's yearly balance
  * is opened from the type's quota, monthly accrual and carry-forward rules the
  * first time they use it in a year; changing a type affects balances opened
  * after the change, not ones that already exist.
+ *
+ * accrualMode: ANNUAL (default) credits the quota at the start of the year
+ * (prorated by accrualPerMonth for mid-year joiners); MONTHLY credits
+ * accrualPerMonth for every completed month, up to the quota.
+ * sandwichRule (default off): week-offs and holidays between two leave days
+ * of one request are charged as leave.
+ * Day values are kept to two decimals (Decimal(6,2) columns).
  */
+
+/** Leave day figures: two decimals, within Decimal(6,2). */
+const dayValue = (max: number) => z.number().min(0).max(max).multipleOf(0.01);
 
 const fields = {
   name: z.string().trim().min(2).max(80),
   code: z.string().trim().min(1).max(10).regex(/^[A-Za-z0-9-]+$/, "Code may only contain letters, numbers and hyphens").transform((v) => v.toUpperCase()),
-  annualQuota: z.number().min(0).max(365),
-  accrualPerMonth: z.number().min(0).max(31),
+  annualQuota: dayValue(365),
+  accrualPerMonth: dayValue(31),
   isCarryForward: z.boolean(),
-  maxCarryForward: z.number().min(0).max(365),
+  maxCarryForward: dayValue(365),
   isEncashable: z.boolean(),
   requiresDocument: z.boolean(),
   isPaid: z.boolean(),
+  sandwichRule: z.boolean(),
+  accrualMode: z.enum(ACCRUAL_MODES as [string, ...string[]]),
 };
+
+const MONTHLY_NEEDS_RATE = "Monthly accrual needs the days credited per month";
 
 const createSchema = z.object({
   name: fields.name,
@@ -32,7 +48,9 @@ const createSchema = z.object({
   isEncashable: fields.isEncashable.default(false),
   requiresDocument: fields.requiresDocument.default(false),
   isPaid: fields.isPaid.default(true),
-});
+  sandwichRule: fields.sandwichRule.default(false),
+  accrualMode: fields.accrualMode.default("ANNUAL"),
+}).refine((d) => d.accrualMode !== "MONTHLY" || d.accrualPerMonth > 0, { message: MONTHLY_NEEDS_RATE, path: ["accrualPerMonth"] });
 const patchSchema = z.object({
   name: fields.name.optional(),
   code: fields.code.optional(),
@@ -43,6 +61,8 @@ const patchSchema = z.object({
   isEncashable: fields.isEncashable.optional(),
   requiresDocument: fields.requiresDocument.optional(),
   isPaid: fields.isPaid.optional(),
+  sandwichRule: fields.sandwichRule.optional(),
+  accrualMode: fields.accrualMode.optional(),
 });
 
 /** Prisma Decimals serialise as strings; the settings form edits numbers. */
@@ -62,8 +82,14 @@ export const GET = handle(async () => {
   });
 });
 
+async function requireManager() {
+  const session = await requireAuth();
+  await requirePermission(session, "leave.types.manage", "COMPANY");
+  return session;
+}
+
 export const POST = handle(async (req: Request) => {
-  const session = await requireAuth(["ADMIN", "HR"]);
+  const session = await requireManager();
   const parsed = createSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid leave type"));
   const d = parsed.data;
@@ -86,12 +112,13 @@ async function findOwn(companyId: string, id: string | null) {
 }
 
 export const PATCH = handle(async (req: Request) => {
-  const session = await requireAuth(["ADMIN", "HR"]);
+  const session = await requireManager();
   const existing = await findOwn(session.companyId, new URL(req.url).searchParams.get("id"));
   if (!existing) return jsonError("Leave type not found", 404);
   const parsed = patchSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid leave type"));
   const d = parsed.data;
+  if ((d.accrualMode ?? existing.accrualMode) === "MONTHLY" && !((d.accrualPerMonth ?? Number(existing.accrualPerMonth)) > 0)) return jsonError(MONTHLY_NEEDS_RATE);
   if (d.code && d.code !== existing.code) {
     const clash = await db.leaveType.findUnique({ where: { companyId_code: { companyId: session.companyId, code: d.code } } });
     if (clash) return jsonError(`Leave type code ${d.code} already exists`, 409);
@@ -109,14 +136,24 @@ export const PATCH = handle(async (req: Request) => {
 });
 
 export const DELETE = handle(async (req: Request) => {
-  const session = await requireAuth(["ADMIN", "HR"]);
+  const session = await requireManager();
   const existing = await findOwn(session.companyId, new URL(req.url).searchParams.get("id"));
   if (!existing) return jsonError("Leave type not found", 404);
-  // Deleting cascades to balances and requests, so only unused types may go.
-  if (existing._count.requests > 0 || existing._count.balances > 0) {
-    return jsonError(`${existing.code} is already used by ${existing._count.requests} request(s) and ${existing._count.balances} balance(s); it cannot be deleted`, 409);
-  }
+  // Only unused types may go. The usage check runs in the deleting
+  // transaction, and requests / balances block the delete at the database
+  // (NO ACTION), so a request filed meanwhile fails the delete instead of
+  // being lost.
   await db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "LeaveType" WHERE id = ${existing.id} FOR UPDATE`;
+    const [requests, balances, encashments, credits] = await Promise.all([
+      tx.leaveRequest.count({ where: { leaveTypeId: existing.id } }),
+      tx.leaveBalance.count({ where: { leaveTypeId: existing.id } }),
+      tx.leaveEncashment.count({ where: { leaveTypeId: existing.id } }),
+      tx.compOffCredit.count({ where: { leaveTypeId: existing.id } }),
+    ]);
+    if (requests > 0 || balances > 0 || encashments > 0 || credits > 0) {
+      throw new ApiError(409, `${existing.code} is already used by ${requests} request(s) and ${balances} balance(s)${encashments ? `, ${encashments} encashment(s)` : ""}${credits ? `, ${credits} comp-off credit(s)` : ""}; it cannot be deleted`);
+    }
     await tx.leaveType.delete({ where: { id: existing.id } });
     await writeAudit({ companyId: session.companyId, userId: session.sub, action: "LEAVE_TYPE_DELETED", entity: "LeaveType", entityId: existing.id, meta: { code: existing.code } }, tx);
   });

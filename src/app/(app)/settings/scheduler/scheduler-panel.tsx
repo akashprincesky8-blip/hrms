@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Play, RefreshCw } from "lucide-react";
 import { api, post } from "@/lib/client";
 import { Badge, Card, EmptyState, Spinner } from "@/components/ui";
+import { fmtInstantDate, fmtTime } from "@/lib/utils";
 
 type Status = "RUNNING" | "SUCCESS" | "FAILED" | "SKIPPED";
 interface Run {
@@ -14,7 +15,7 @@ interface Job { name: string; label: string; perCompany: boolean; timeoutMinutes
 interface Data { jobs: Job[]; runs: Run[]; pagination: { page: number; pageSize: number; total: number; totalPages: number } }
 
 const TONE: Record<Status, "green" | "red" | "amber" | "blue"> = { SUCCESS: "green", FAILED: "red", SKIPPED: "amber", RUNNING: "blue" };
-const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : "-");
+const when = (iso: string | null) => (iso ? `${fmtInstantDate(iso)} ${fmtTime(iso)}` : "-");
 const duration = (ms: number | null) => (ms == null ? "-" : ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`);
 const counts = (result: Run["result"]) => (result ? Object.entries(result).map(([k, v]) => `${k}: ${String(v)}`).join(", ") : "");
 

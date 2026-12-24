@@ -5,9 +5,10 @@ const fine = (caseNo: string, outstanding: number, imposedOn = "2025-06-10"): Fi
 
 describe("discipline policy", () => {
   it("has explicit, changeable defaults", () => {
-    expect(DEFAULT_DISCIPLINE_POLICY).toEqual({ fineCapPercent: 3, suspensionSubsistence: { firstDays: 90, firstPercent: 50, laterPercent: 75 }, suspensionCountsAsLop: true });
+    // fineMaxMonths defaults to 3 (audit M12); null = no limit.
+    expect(DEFAULT_DISCIPLINE_POLICY).toEqual({ fineCapPercent: 3, fineMaxMonths: 3, suspensionSubsistence: { firstDays: 90, firstPercent: 50, laterPercent: 75 }, suspensionCountsAsLop: true });
     expect(disciplinePolicySchema.parse({ fineCapPercent: 2, suspensionSubsistence: { firstDays: 30 } })).toEqual({
-      fineCapPercent: 2, suspensionSubsistence: { firstDays: 30, firstPercent: 50, laterPercent: 75 }, suspensionCountsAsLop: true,
+      fineCapPercent: 2, fineMaxMonths: 3, suspensionSubsistence: { firstDays: 30, firstPercent: 50, laterPercent: 75 }, suspensionCountsAsLop: true,
     });
     expect(disciplinePolicySchema.safeParse({ fineCapPercent: 101 }).success).toBe(false);
     expect(disciplinePolicySchema.safeParse({ fineMaxMonths: 0 }).success).toBe(false);

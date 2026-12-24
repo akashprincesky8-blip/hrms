@@ -2,6 +2,7 @@ import { z } from "zod";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { gstinProblem } from "@/lib/billing";
+import { requirePermission } from "@/lib/permissions";
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -29,6 +30,7 @@ async function findCompanyClient(companyId: string, id: string) {
 
 export const PATCH = handle<Ctx>(async (req, ctx) => {
   const session = await requireAuth(["ADMIN", "HR"]);
+  await requirePermission(session, "invoices.view", "COMPANY");
   const { id } = await ctx.params;
   const existing = await findCompanyClient(session.companyId, id);
   if (!existing) return jsonError("Client not found", 404);
@@ -46,6 +48,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
 
 export const DELETE = handle<Ctx>(async (_req, ctx) => {
   const session = await requireAuth(["ADMIN", "HR"]);
+  await requirePermission(session, "invoices.view", "COMPANY");
   const { id } = await ctx.params;
   const existing = await findCompanyClient(session.companyId, id);
   if (!existing) return jsonError("Client not found", 404);

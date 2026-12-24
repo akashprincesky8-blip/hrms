@@ -87,8 +87,11 @@ export default function InvoicesPage() {
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   // ADMIN and HR manage billing; only ADMIN may reconcile uncertain syncs.
+  // Both come from the invoices API (which checks invoices.view), so the
+  // page never offers what the server would refuse.
   const [isAdmin, setIsAdmin] = useState(false);
   const [isSuperAdmin, setIsSuperAdmin] = useState(false);
+  const [denied, setDenied] = useState(false);
   const [pushingMasters, setPushingMasters] = useState(false);
 
   // invoice create modal
@@ -128,16 +131,22 @@ export default function InvoicesPage() {
       // The Tally status check contacts the Tally server, so it runs only
       // when the Tally tab is opened (see loadTally), not on every page load.
       const [inv, cl, st] = await Promise.all([
-        register<{ invoices: InvoiceRow[] }, "invoices">("/api/invoices", "invoices"),
+        register<{ invoices: InvoiceRow[]; access?: { manage: boolean; reconcile: boolean } }, "invoices">("/api/invoices", "invoices"),
         api<{ clients: ClientRow[] }>("/api/clients"),
         api<{ billing?: { companyGstin?: string; companyStateCode?: string; defaultGstRate?: number } }>("/api/settings").catch(() => null),
       ]);
       setInvoices(inv.invoices);
+      setIsAdmin(inv.access?.manage === true);
+      setIsSuperAdmin(inv.access?.reconcile === true);
+      setDenied(false);
       setClients(cl.clients);
       setBillingDefaults(st?.billing ?? {});
       setError(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to load billing data");
+      const message = e instanceof Error ? e.message : "Failed to load billing data";
+      // invoices.view switched off for this role: say so instead of a raw error.
+      if (/permission/i.test(message)) setDenied(true);
+      else setError(message);
     }
     setLoading(false);
   }, []);
@@ -151,12 +160,6 @@ export default function InvoicesPage() {
 
   useEffect(() => {
     load();
-    api<{ user: { role: string } }>("/api/auth/me")
-      .then((d) => {
-        setIsAdmin(["ADMIN", "HR"].includes(d.user.role));
-        setIsSuperAdmin(d.user.role === "ADMIN");
-      })
-      .catch(() => setIsAdmin(false));
   }, [load]);
 
   const subtotal = lines.reduce((a, l) => a + l.qty * l.rate, 0);
@@ -380,6 +383,15 @@ export default function InvoicesPage() {
   }
 
   if (loading) return <Spinner label="Loading billing…" />;
+
+  if (denied) {
+    return (
+      <div className="space-y-4">
+        <h1 className="text-xl font-bold text-slate-800">Invoices &amp; Tally</h1>
+        <Card><EmptyState title="Client invoices are not shared with your role" hint="Ask an administrator for the invoices permission if you need them." /></Card>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4">

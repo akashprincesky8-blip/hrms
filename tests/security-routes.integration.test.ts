@@ -248,13 +248,13 @@ describe("scheduled task reminders (CRON_SECRET)", () => {
     const headers = { authorization: `Bearer ${secret}` };
     const first = await call(postReminders, new Request("http://localhost/api/tasks/reminders", { method: "POST", headers }));
     expect(first.status).toBe(200);
-    expect(await first.json()).toEqual({ sent: 1 });
+    expect(await first.json()).toEqual({ sent: 1, companies: 1, failed: 0, skipped: 0 });
     const notification = await shared.db.notification.findFirst({ where: { userId: "u3", type: "TASK", link: "/tasks" } });
     expect(notification?.title).toContain("reminder");
     expect((await shared.db.hRTask.findUnique({ where: { id: task.id } }))?.reminderAt).toBeNull();
 
     const second = await call(postReminders, new Request("http://localhost/api/tasks/reminders", { method: "POST", headers }));
-    expect(await second.json()).toEqual({ sent: 0 });
+    expect(await second.json()).toEqual({ sent: 0, companies: 1, failed: 0, skipped: 0 });
     await shared.db.notification.deleteMany({ where: { userId: "u3" } });
     await shared.db.hRTask.delete({ where: { id: task.id } });
   });

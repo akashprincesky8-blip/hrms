@@ -4,6 +4,8 @@ import { isIP } from "node:net";
 import { db } from "@/lib/db";
 import { ApiError, handle, jsonError, requireAuth } from "@/lib/api";
 import { writeAudit } from "@/lib/audit";
+import { requirePermission } from "@/lib/permissions";
+import { deviceScopeWhere } from "@/lib/punch-log";
 
 /**
  * Office attendance devices (a shared phone/tablet on the front desk).
@@ -13,6 +15,11 @@ import { writeAudit } from "@/lib/audit";
  * on the server. A device is not an employee: it never holds a session, it
  * cannot read records, and it may only punch employees when the company's
  * presence policy allows it.
+ *
+ * Access is `attendance.devices.manage` (default ADMIN and HR, whole
+ * company). Registering, changing or re-keying a device additionally stays
+ * ADMIN-only, as before; a company can take the permission away from either
+ * role. A PLANT grant lists only that plant's devices.
  */
 /** Industrial-machine fields (all optional; see docs/DEVICES.md). */
 const optionalText = (max: number) => z.string().trim().max(max).nullable().optional().transform((v) => (v ? v : v === undefined ? undefined : null));
@@ -69,9 +76,13 @@ async function assertSerialFree(companyId: string, serialNo: string | null | und
 }
 
 export const GET = handle(async () => {
-  const { companyId } = await requireAuth(["ADMIN", "HR"]);
+  const session = await requireAuth();
+  const { companyId } = session;
+  const scope = await requirePermission(session, "attendance.devices.manage", "PLANT");
+  // COMPANY keeps today's view (every device of the company); a PLANT grant
+  // sees its plant(s) only.
   const rows = await db.punchDevice.findMany({
-    where: { companyId },
+    where: scope === "COMPANY" ? { companyId } : await deviceScopeWhere(session, scope),
     select: {
       id: true, label: true, code: true, locationId: true, latitude: true, longitude: true, radius: true,
       requireFace: true, allowBuddy: true, isActive: true, lastSeenAt: true, createdAt: true,
@@ -95,6 +106,7 @@ export const GET = handle(async () => {
 
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN"]);
+  await requirePermission(session, "attendance.devices.manage", "COMPANY");
   const parsed = schema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(`Check the device details: ${parsed.error.issues[0]?.message ?? "invalid"}`);
   const d = parsed.data;

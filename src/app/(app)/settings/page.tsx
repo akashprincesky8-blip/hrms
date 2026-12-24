@@ -9,6 +9,7 @@ import { Card, Spinner, Field, Modal, EmptyState } from "@/components/ui";
 import BiometricsPanel from "@/components/biometrics-panel";
 import TerminalPinsPanel from "@/components/terminal-pins-panel";
 import { fmtDate, fmtInstantDate } from "@/lib/utils";
+import { DEFAULT_MAX_DEDUCTION_PERCENT } from "@/lib/rules";
 
 interface OtRules {
   enabled: boolean; minMinutesPerBlock: number; roundingMinutes: number;
@@ -29,6 +30,8 @@ interface PayrollRules {
   tdsRebateLimit?: number; tdsCessRate?: number;
   /** Company policy: block payroll when a payslip is below the minimum wage (default off: warning only). */
   minWage?: { block: boolean };
+  /** Company policy: total deductions as a percent of the month's wages (1-100, default 50). */
+  maxDeductionPercent?: number;
   // Other keys (encashment, fnf) come from GET and are sent back unchanged.
 }
 interface Dept { id: string; name: string; code: string; _count: { employees: number } }
@@ -38,12 +41,13 @@ interface WorkLocation { id: string; name: string; address: string | null; geoLa
 interface LeaveTypeRow {
   id: string; name: string; code: string; annualQuota: number; accrualPerMonth: number;
   isCarryForward: boolean; maxCarryForward: number; isEncashable: boolean; requiresDocument: boolean; isPaid: boolean;
+  sandwichRule: boolean; accrualMode: "ANNUAL" | "MONTHLY";
   requestCount: number; balanceCount: number;
 }
 type LocationForm = { name: string; address: string; geoLat: string; geoLng: string; geoFenceRadiusM: number };
 type LeaveTypeForm = Omit<LeaveTypeRow, "id" | "requestCount" | "balanceCount">;
 const EMPTY_LOCATION: LocationForm = { name: "", address: "", geoLat: "", geoLng: "", geoFenceRadiusM: 200 };
-const EMPTY_LEAVE_TYPE: LeaveTypeForm = { name: "", code: "", annualQuota: 12, accrualPerMonth: 0, isCarryForward: false, maxCarryForward: 0, isEncashable: false, requiresDocument: false, isPaid: true };
+const EMPTY_LEAVE_TYPE: LeaveTypeForm = { name: "", code: "", annualQuota: 12, accrualPerMonth: 0, isCarryForward: false, maxCarryForward: 0, isEncashable: false, requiresDocument: false, isPaid: true, sandwichRule: false, accrualMode: "ANNUAL" };
 interface Announcement { id: string; title: string; body: string; publishedAt: string }
 interface AppUser { id: string; email: string; role: string; isActive: boolean; mustChangePassword: boolean; employee?: { firstName: string; lastName: string; employeeCode: string } | null }
 
@@ -325,7 +329,7 @@ export default function SettingsPage() {
   function openLeaveType(t?: LeaveTypeRow) {
     setModalMsg(null);
     setLeaveTypeForm(t
-      ? { name: t.name, code: t.code, annualQuota: t.annualQuota, accrualPerMonth: t.accrualPerMonth, isCarryForward: t.isCarryForward, maxCarryForward: t.maxCarryForward, isEncashable: t.isEncashable, requiresDocument: t.requiresDocument, isPaid: t.isPaid }
+      ? { name: t.name, code: t.code, annualQuota: t.annualQuota, accrualPerMonth: t.accrualPerMonth, isCarryForward: t.isCarryForward, maxCarryForward: t.maxCarryForward, isEncashable: t.isEncashable, requiresDocument: t.requiresDocument, isPaid: t.isPaid, sandwichRule: t.sandwichRule ?? false, accrualMode: t.accrualMode ?? "ANNUAL" }
       : EMPTY_LEAVE_TYPE);
     setLeaveTypeModal({ id: t?.id ?? null });
   }
@@ -562,7 +566,7 @@ export default function SettingsPage() {
                 <thead>
                   <tr className="text-left text-xs text-slate-500">
                     <th className="py-1.5 pr-3">Type</th><th className="pr-3">Quota / yr</th><th className="pr-3">Accrual / mo</th>
-                    <th className="pr-3">Carry forward</th><th className="pr-3">Rules</th><th className="pr-3">In use</th><th />
+                    <th className="pr-3">Accrual mode</th><th className="pr-3">Sandwich rule</th><th className="pr-3">Carry forward</th><th className="pr-3">Rules</th><th className="pr-3">In use</th><th />
                   </tr>
                 </thead>
                 <tbody>
@@ -571,6 +575,8 @@ export default function SettingsPage() {
                       <td className="py-2 pr-3"><span className="font-medium text-slate-700">{t.name}</span> <span className="text-xs text-slate-400">{t.code}</span></td>
                       <td className="pr-3">{t.annualQuota}</td>
                       <td className="pr-3">{t.accrualPerMonth || "—"}</td>
+                      <td className="pr-3">{t.accrualMode === "MONTHLY" ? "Monthly" : "Annual"}</td>
+                      <td className="pr-3">{t.sandwichRule ? "On" : "Off"}</td>
                       <td className="pr-3">{t.isCarryForward ? `up to ${t.maxCarryForward}` : "No"}</td>
                       <td className="pr-3 text-xs text-slate-500">{[t.isPaid ? "Paid" : "Unpaid", t.isEncashable && "Encashable", t.requiresDocument && "Document needed"].filter(Boolean).join(" · ")}</td>
                       <td className="pr-3 text-xs text-slate-500">{t.requestCount} requests · {t.balanceCount} balances</td>
@@ -705,6 +711,13 @@ export default function SettingsPage() {
           {num("Employee ESI rate (%)", payroll.esiEmployeeRate, (v) => setPayroll({ ...payroll, esiEmployeeRate: v }), 0.05)}
           {num("Standard deduction", payroll.standardDeduction, (v) => setPayroll({ ...payroll, standardDeduction: v }), 1000)}
           </fieldset>
+          <Field label="Deduction limit (% of wages)" hint="Optional deductions (benefits, canteen, fines, advance recovery) above this share of the month's wages are carried to the next month with a warning; statutory deductions are never held back. 1-100, default 50.">
+            <input
+              type="number" className="input" min={1} max={100} step={1} aria-label="Deduction limit (% of wages)"
+              value={payroll.maxDeductionPercent ?? DEFAULT_MAX_DEDUCTION_PERCENT}
+              onChange={(e) => setPayroll({ ...payroll, maxDeductionPercent: Math.min(100, Math.max(1, Math.round(Number(e.target.value) || DEFAULT_MAX_DEDUCTION_PERCENT))) })}
+            />
+          </Field>
         </div>
         <label className="mt-3 flex items-start gap-2 text-sm text-slate-600">
           <input type="checkbox" className="mt-0.5" checked={payroll.minWage?.block === true} disabled={!isAdmin} onChange={(e) => setPayroll({ ...payroll, minWage: { block: e.target.checked } })} />
@@ -801,7 +814,7 @@ export default function SettingsPage() {
                   // Provider logins are managed from Contractors → Provider logins.
                   <span className="w-36 text-xs text-slate-500">Labour provider</span>
                 ) : (
-                  <select className="input !w-36" value={user.role} onChange={(e) => updateUser(user.id, { role: e.target.value })}>
+                  <select aria-label={`Role of ${user.email}`} className="input !w-36" value={user.role} onChange={(e) => updateUser(user.id, { role: e.target.value })}>
                     {["ADMIN", "HR", "MANAGER", "EMPLOYEE"].map((role) => <option key={role}>{role}</option>)}
                   </select>
                 )}
@@ -904,8 +917,18 @@ export default function SettingsPage() {
           </div>
           <div className="grid grid-cols-2 gap-3">
             <Field label="Annual quota (days)"><input type="number" min={0} step={0.5} className="input" value={leaveTypeForm.annualQuota} onChange={(e) => setLeaveTypeForm({ ...leaveTypeForm, annualQuota: Number(e.target.value) })} /></Field>
-            <Field label="Accrual per month" hint="Used to prorate the quota for employees who join mid-year. 0 = full quota"><input type="number" min={0} step={0.25} className="input" value={leaveTypeForm.accrualPerMonth} onChange={(e) => setLeaveTypeForm({ ...leaveTypeForm, accrualPerMonth: Number(e.target.value) })} /></Field>
+            <Field label="Accrual per month" hint={leaveTypeForm.accrualMode === "MONTHLY" ? "Days credited for each completed month (required)" : "Used to prorate the quota for employees who join mid-year. 0 = full quota"}><input type="number" min={0} step={0.25} className="input" aria-label="Accrual per month" value={leaveTypeForm.accrualPerMonth} onChange={(e) => setLeaveTypeForm({ ...leaveTypeForm, accrualPerMonth: Number(e.target.value) })} /></Field>
           </div>
+          <Field label="Accrual mode" hint={leaveTypeForm.accrualMode === "MONTHLY" ? "The accrual per month is credited as each month of the year completes (the joining month counts), up to the annual quota." : "The year's quota is available from 1 January (prorated for mid-year joiners)."}>
+            <select className="input" aria-label="Accrual mode" value={leaveTypeForm.accrualMode} onChange={(e) => setLeaveTypeForm({ ...leaveTypeForm, accrualMode: e.target.value === "MONTHLY" ? "MONTHLY" : "ANNUAL" })}>
+              <option value="ANNUAL">Annual: full quota up front</option>
+              <option value="MONTHLY">Monthly: credited month by month</option>
+            </select>
+          </Field>
+          <label className="flex items-start gap-2 text-sm text-slate-600">
+            <input type="checkbox" className="mt-0.5" aria-label="Sandwich rule" checked={leaveTypeForm.sandwichRule} onChange={(e) => setLeaveTypeForm({ ...leaveTypeForm, sandwichRule: e.target.checked })} />
+            <span>Sandwich rule<span className="block text-[11px] text-slate-400">Week-offs and holidays that fall between two leave days of the same request are counted as leave days. Off by default.</span></span>
+          </label>
           <label className="flex items-center gap-2 text-sm text-slate-600">
             <input type="checkbox" checked={leaveTypeForm.isCarryForward} onChange={(e) => setLeaveTypeForm({ ...leaveTypeForm, isCarryForward: e.target.checked })} /> Unused days carry forward to next year
           </label>

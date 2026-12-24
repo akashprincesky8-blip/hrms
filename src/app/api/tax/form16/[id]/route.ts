@@ -58,7 +58,7 @@ export const GET = handle<Ctx>(async (_req, ctx) => {
   if (!manager && !(own && form.status === "RELEASED")) return jsonError("Form 16 not found", 404);
 
   const partA = form.partADocumentId
-    ? await db.document.findFirst({ where: { id: form.partADocumentId, employeeId: form.employeeId }, select: { id: true, category: true, mime: true, uploadedAt: true } })
+    ? await db.document.findFirst({ where: { id: form.partADocumentId, companyId: session.companyId, ownerKind: "EMPLOYEE", employeeId: form.employeeId }, select: { id: true, category: true, mime: true, uploadedAt: true } })
     : null;
   const history = manager ? await approvalHistory(session.companyId, FORM16_ENTITY, form.id) : [];
   const people = manager ? await approvalPeople(session.companyId, [form.releasedById, ...history.flatMap((h) => [h.requesterUserId, ...h.actions.map((a) => a.actorUserId)])]) : {};
@@ -108,7 +108,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
       case "attach-part-a": {
         if (before.status === "RELEASED") throw new ApiError(409, "This Form 16 is released: withdraw it before replacing Part A");
         if (before.approvalRequestId) throw new ApiError(409, "Release approval is in progress: cancel it before replacing Part A");
-        const doc = await tx.document.findFirst({ where: { id: d.documentId, employeeId: before.employeeId, employee: { companyId: session.companyId }, encrypted: { not: null } }, select: { id: true, mime: true } });
+        const doc = await tx.document.findFirst({ where: { id: d.documentId, companyId: session.companyId, ownerKind: "EMPLOYEE", employeeId: before.employeeId, employee: { companyId: session.companyId }, encrypted: { not: null } }, select: { id: true, mime: true } });
         if (!doc) throw new ApiError(400, "That document was not found among this employee's documents");
         if (doc.mime !== "application/pdf") throw new ApiError(400, "Part A must be the PDF downloaded from TRACES");
         const after = await tx.form16.update({

@@ -471,6 +471,26 @@ export async function addNote(tx: Tx, session: Viewer, caseId: string, input: { 
 
 export interface ProposeInput {
   action: DisciplinaryAction; note: string; actionFrom?: Date | null; actionTo?: Date | null; fineAmount?: number | null; appealDays?: number | null;
+  /**
+   * Note for the approvers (a FINE above the pay policy's cap:
+   * fineApprovalNotice in src/lib/discipline-pay.ts, no wage figures). Kept
+   * on the approval and shown in its inbox description.
+   */
+  approverNotice?: string | null;
+}
+
+/**
+ * Key of the approvers' note on a DISCIPLINARY_ACTION approval. It is kept on
+ * the first entry of ApprovalRequest.stepsJson, the request's only JSON field
+ * (the approval engine ignores unknown keys there).
+ */
+const APPROVER_NOTICE_KEY = "approverNotice";
+
+/** The approvers' note stored on a DISCIPLINARY_ACTION approval, if any. */
+export function approverNoticeOf(request: Pick<ApprovalRequest, "stepsJson">): string | null {
+  const first = readSteps(request.stepsJson)[0] as unknown as Record<string, unknown> | undefined;
+  const value = first?.[APPROVER_NOTICE_KEY];
+  return typeof value === "string" && value.trim() ? value : null;
 }
 
 /** Propose an action: checks natural justice and the decision letter, then opens a DISCIPLINARY_ACTION approval. */
@@ -505,13 +525,22 @@ export async function proposeAction(tx: Tx, session: Viewer, caseId: string, inp
     requesterUserId: session.sub, subjectEmployeeId: kase.employeeId,
     amount: terms.fineAmount, days: suspensionDays,
   });
+  const approverNotice = input.action === "FINE" ? input.approverNotice?.trim().slice(0, 1000) || null : null;
+  if (approverNotice && approval.status === "PENDING") {
+    const request = await tx.approvalRequest.findUniqueOrThrow({ where: { id: approval.id }, select: { stepsJson: true } });
+    const steps = readSteps(request.stepsJson);
+    if (steps.length) {
+      const [first, ...rest] = steps;
+      await tx.approvalRequest.update({ where: { id: approval.id }, data: { stepsJson: [{ ...first, [APPROVER_NOTICE_KEY]: approverNotice }, ...rest] as unknown as Prisma.InputJsonArray } });
+    }
+  }
   await tx.disciplinaryCase.update({
     where: { id: kase.id },
     data: { status: "DECISION_PENDING", proposedAction: input.action, actionFrom: terms.actionFrom, actionTo: terms.actionTo, fineAmount: terms.fineAmount, approvalRequestId: approval.id },
   });
   await addEvent(tx, kase.id, { kind: "ACTION_PROPOSED", on: today, by: session.sub, note: `${ACTION_LABELS[input.action]}: ${input.note}` });
   await addEvent(tx, kase.id, { kind: "APPEAL_WINDOW", on: today, by: session.sub, note: String(appealDays) });
-  await audit(tx, session, kase, "DISCIPLINARY_PROPOSED", { action: input.action, approvalRequestId: approval.id, appealDays });
+  await audit(tx, session, kase, "DISCIPLINARY_PROPOSED", { action: input.action, approvalRequestId: approval.id, appealDays, ...(approverNotice ? { approverNotice } : {}) });
   return approval;
 }
 

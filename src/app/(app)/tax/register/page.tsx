@@ -12,6 +12,8 @@ interface Row {
   regime: "OLD" | "NEW"; declarationStatus: string | null; months: MonthCell[];
   totals: { gross: number; taxable: number; tds: number };
   previousEmployer: { income: number; tds: number } | null;
+  /** Paid full and final settlement of the year. */
+  settlement: { gross: number; exemptGratuity: number; exemptLeave: number; taxable: number; tds: number } | null;
   projectedAnnualGross: number; projectedTax: number | null; balance: number | null; source: string;
 }
 interface Data { fy: string; current: string; months: string[]; rows: Row[]; sources: { OLD: string | null; NEW: string | null }; note: string }
@@ -96,6 +98,7 @@ export default function TdsRegisterPage() {
                                   </div>
                                 ))}
                               </div>
+                              {r.settlement && <p className="mt-2 text-xs text-slate-600">Full and final settlement: taxable {fmtMoney(r.settlement.taxable)} (of {fmtMoney(r.settlement.gross)}; exempt gratuity {fmtMoney(r.settlement.exemptGratuity)}, leave {fmtMoney(r.settlement.exemptLeave)}), TDS {fmtMoney(r.settlement.tds)}. Included in the totals.</p>}
                               {r.previousEmployer && <p className="mt-2 text-xs text-slate-600">Previous employer: salary {fmtMoney(r.previousEmployer.income)}, TDS {fmtMoney(r.previousEmployer.tds)}</p>}
                               <p className="mt-1 text-[11px] text-slate-400">{r.source}</p>
                             </td>

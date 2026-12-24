@@ -5,6 +5,7 @@ import { db } from "@/lib/db";
 import { ApiError, handle, issueMessage, jsonError, requireAuth } from "@/lib/api";
 import { writeAudit } from "@/lib/audit";
 import { requireModule } from "@/lib/modules";
+import { requirePermission } from "@/lib/permissions";
 
 /**
  * Labour-provider logins (HR side).
@@ -16,9 +17,17 @@ import { requireModule } from "@/lib/modules";
  *
  * The one-time password is returned exactly once; only its bcrypt hash is
  * stored, and changing or removing it revokes any open provider session.
+ *
+ * Access: contractors.manage (default ADMIN and HR). Listing needs any grant;
+ * creating, resetting, disabling and removing a login need the COMPANY scope.
  */
+async function loginManager(min: "PLANT" | "COMPANY") {
+  const session = await requireAuth();
+  await requirePermission(session, "contractors.manage", min);
+  return session;
+}
 export const GET = handle(async (req: Request) => {
-  const { companyId } = await requireAuth(["ADMIN", "HR"]);
+  const { companyId } = await loginManager("PLANT");
   await requireModule(companyId);
   const url = new URL(req.url);
   const contractorId = url.searchParams.get("id");
@@ -41,7 +50,7 @@ const mutation = z.discriminatedUnion("action", [
 ]);
 
 export const POST = handle(async (req: Request) => {
-  const { companyId, sub } = await requireAuth(["ADMIN", "HR"]);
+  const { companyId, sub } = await loginManager("COMPANY");
   await requireModule(companyId);
   const parsed = mutation.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Check the provider and email address"));
@@ -101,25 +110,27 @@ export const POST = handle(async (req: Request) => {
 });
 
 export const PATCH = handle(async (req: Request) => {
-  const { companyId, sub } = await requireAuth(["ADMIN", "HR"]);
+  const { companyId, sub } = await loginManager("COMPANY");
   await requireModule(companyId);
   const parsed = z.object({ id: z.string().min(1), active: z.boolean() }).safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError("Choose the provider and whether access is active");
   const contractor = await db.contractor.findFirst({ where: { id: parsed.data.id, companyId }, select: { id: true, userId: true } });
   if (!contractor?.userId) return jsonError("This provider has no login", 404);
   await db.$transaction(async (tx) => {
-    await tx.user.update({
+    // Only ever the provider's own CONTRACTOR login of this company, never staff.
+    const changed = await tx.user.updateMany({
       // Disabling revokes the token version too, so an open portal closes.
-      where: { id: contractor.userId! },
+      where: { id: contractor.userId!, companyId, role: "CONTRACTOR" },
       data: { isActive: parsed.data.active, ...(parsed.data.active ? {} : { tokenVersion: { increment: 1 } }) },
     });
+    if (!changed.count) throw new ApiError(404, "This provider has no login");
     await writeAudit({ companyId, userId: sub, action: parsed.data.active ? "CONTRACTOR_LOGIN_ENABLED" : "CONTRACTOR_LOGIN_DISABLED", entity: "Contractor", entityId: contractor.id }, tx);
   });
   return Response.json({ ok: true });
 });
 
 export const DELETE = handle(async (req: Request) => {
-  const { companyId, sub } = await requireAuth(["ADMIN"]);
+  const { companyId, sub } = await loginManager("COMPANY");
   await requireModule(companyId);
   const id = new URL(req.url).searchParams.get("id") ?? "";
   const contractor = await db.contractor.findFirst({ where: { id, companyId }, select: { id: true, userId: true } });
@@ -129,7 +140,7 @@ export const DELETE = handle(async (req: Request) => {
     await db.$transaction(async (tx) => {
       await tx.contractor.update({ where: { id: contractor.id }, data: { userId: null } });
       // Deactivated, not deleted: the audit trail keeps who had access.
-      await tx.user.update({ where: { id: userId }, data: { isActive: false, tokenVersion: { increment: 1 } } });
+      await tx.user.updateMany({ where: { id: userId, companyId, role: "CONTRACTOR" }, data: { isActive: false, tokenVersion: { increment: 1 } } });
       await writeAudit({ companyId, userId: sub, action: "CONTRACTOR_LOGIN_DELETED", entity: "Contractor", entityId: contractor.id, meta: { userId } }, tx);
     });
   }

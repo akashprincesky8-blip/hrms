@@ -3,8 +3,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Banknote, Play, FileText, Download, Printer } from "lucide-react";
 import { api, register, patch, post, del, downloadCsv } from "@/lib/client";
-import { Card, Badge, Spinner, Modal, EmptyState } from "@/components/ui";
-import { fmtMoney, currentMonth, fmtInstantDate } from "@/lib/utils";
+import { Card, Badge, Spinner, Modal, EmptyState, Field } from "@/components/ui";
+import { fmtMoney, currentMonth, fmtInstantDate, todayISO } from "@/lib/utils";
 import { parsePayslip, summarizeRun, type PayslipView } from "@/lib/payslip-view";
 import { EmployerContributions, RunSummaryCard, StatutoryDetails, WarningBadge, WarningList } from "./payslip-parts";
 
@@ -51,7 +51,13 @@ export default function PayrollPage() {
     } catch(e) {setError(e instanceof Error ? e.message : "Preview failed");}
     finally {setRunning(false);}
   }
-  const [adminId, setAdminId] = useState<string | null>(null);
+  const [userId, setUserId] = useState<string | null>(null);
+  const [canApprove, setCanApprove] = useState(false);
+  const [canPay, setCanPay] = useState(false);
+  // Record-payment dialog: reference, optional Tally bank ledger and payment date.
+  const [paying, setPaying] = useState<Run | null>(null);
+  const [payment, setPayment] = useState({ reference: "", bankLedger: "", paymentDate: "" });
+  const [paymentError, setPaymentError] = useState<string | null>(null);
   const [runs, setRuns] = useState<Run[]>([]);
   const [payslips, setPayslips] = useState<Payslip[]>([]);
   const [isApprover, setIsApprover] = useState(false);
@@ -71,8 +77,10 @@ export default function PayrollPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await register<{ admin: boolean; userId: string; runs: Run[]; payslips: Payslip[]; isApprover: boolean }, "payslips">(`/api/payroll/payslips?month=${month}`, "payslips");
-      setAdminId(data.admin ? data.userId : null);
+      const data = await register<{ admin: boolean; canApprove?: boolean; canPay?: boolean; userId: string; runs: Run[]; payslips: Payslip[]; isApprover: boolean }, "payslips">(`/api/payroll/payslips?month=${month}&pageSize=200`, "payslips");
+      setUserId(data.userId);
+      setCanApprove(data.canApprove ?? data.admin);
+      setCanPay(data.canPay ?? data.admin);
       setRuns(data.runs);
       setPayslips(data.payslips);
       setIsApprover(data.isApprover);
@@ -124,20 +132,48 @@ export default function PayrollPage() {
     finally { setRunning(false); }
   }
 
-  async function decide(run: Run, action: "approve" | "record-payment") {
-    const reference = action === "record-payment" ? window.prompt("Enter the completed payment reference. This does not send money.") : undefined;
-    if (reference === null || (action === "approve" && !window.confirm(`Approve payroll for ${run.month}?`))) return;
-    const bankLedger=action==='record-payment'?window.prompt('Tally bank ledger name (leave blank to skip payment XML)')?.trim():undefined;
-    if(action==='record-payment'&&bankLedger===undefined)return;
-    const paymentDate=bankLedger?window.prompt('Completed bank payment date (YYYY-MM-DD)'):undefined;
-    if(bankLedger&&!paymentDate)return;
+  async function approve(run: Run) {
+    if (!window.confirm(`Approve payroll for ${run.month}?`)) return;
     setRunning(true);
     setSuccess(null);
     try {
-      await patch("/api/payroll/run", {id:run.id, action, reference,bankLedger:bankLedger||undefined,paymentDate});
+      await patch("/api/payroll/run", { id: run.id, action: "approve" });
       await load();
-      setSuccess(action === "approve" ? "Payroll approved" : "Payment recorded");
+      setSuccess("Payroll approved");
     } catch (e) { setError(e instanceof Error ? e.message : "Decision failed"); }
+    finally { setRunning(false); }
+  }
+
+  function openPayment(run: Run) {
+    setPayment({ reference: "", bankLedger: "", paymentDate: "" });
+    setPaymentError(null);
+    setPaying(run);
+  }
+
+  /** Same rules as the server: reference 3-100 characters; ledger and date together, the date not in the future. */
+  function paymentProblem(): string | null {
+    const reference = payment.reference.trim(), ledger = payment.bankLedger.trim();
+    if (reference.length < 3 || reference.length > 100) return "Enter the completed payment reference (3 to 100 characters)";
+    if (ledger.length > 100) return "The bank ledger name can be at most 100 characters";
+    if (!!ledger !== !!payment.paymentDate) return "Give both the Tally bank ledger and the payment date, or neither";
+    if (payment.paymentDate && !/^\d{4}-\d{2}-\d{2}$/.test(payment.paymentDate)) return "Choose a valid payment date";
+    if (payment.paymentDate && payment.paymentDate > todayISO()) return "The payment date cannot be in the future";
+    return null;
+  }
+
+  async function recordPayment() {
+    if (!paying) return;
+    const problem = paymentProblem();
+    if (problem) { setPaymentError(problem); return; }
+    setRunning(true);
+    setSuccess(null);
+    try {
+      const ledger = payment.bankLedger.trim();
+      await patch("/api/payroll/run", { id: paying.id, action: "record-payment", reference: payment.reference.trim(), ...(ledger ? { bankLedger: ledger, paymentDate: payment.paymentDate } : {}) });
+      setPaying(null);
+      await load();
+      setSuccess("Payment recorded");
+    } catch (e) { setPaymentError(e instanceof Error ? e.message : "Could not record payment"); }
     finally { setRunning(false); }
   }
 
@@ -187,7 +223,7 @@ export default function PayrollPage() {
           <p className="text-sm text-slate-500">Salary + overtime pay + late/LOP deductions, India statutory or global</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <input type="month" value={month} onChange={(e) => { setMonth(e.target.value); setWarningFilter(""); }} className="input w-44" />
+          <input type="month" aria-label="Payroll month" value={month} onChange={(e) => { setMonth(e.target.value); setWarningFilter(""); }} className="input w-44" />
           <button className="btn-secondary" onClick={exportCsv} disabled={payslips.length === 0}><Download size={15} /> Export CSV</button>
           {isApprover && (
             <button className="btn-primary" onClick={runPayroll} disabled={running || !!monthRun || monthOpen} title={monthOpen ? "Payroll can be run after the month ends" : undefined}>
@@ -223,8 +259,8 @@ export default function PayrollPage() {
                 {r.totalsJson?.employees ?? 0} employees · net {fmtMoney(r.totalsJson?.totalNet ?? 0)}
                 {r.totalsJson?.totalOtPay ? ` · OT ${fmtMoney(r.totalsJson.totalOtPay)}` : ""}
               </p>
-              {adminId && r.month === month && r.status === "COMPLETED" && r.processedById !== adminId && <button className="btn-primary mt-2" disabled={running} onClick={() => decide(r,"approve")}>Approve payroll</button>}
-              {adminId && r.month === month && r.status === "LOCKED" && !r.paidAt && <button className="btn-secondary mt-2" disabled={running} onClick={() => decide(r,"record-payment")}>Record payment</button>}
+              {canApprove && r.month === month && r.status === "COMPLETED" && r.processedById !== userId && <button className="btn-primary mt-2" disabled={running} onClick={() => approve(r)}>Approve payroll</button>}
+              {canPay && r.month === month && r.status === "LOCKED" && !r.paidAt && <button className="btn-secondary mt-2" disabled={running} onClick={() => openPayment(r)}>Record payment</button>}
               {r.month === month && r.status === "COMPLETED" && !r.paidAt && <button className="mt-2 block text-xs font-medium text-red-600" disabled={running} onClick={() => discardRun(r)}>Discard calculation</button>}
               {r.status === "FAILED" && <button className="mt-2 text-xs font-medium text-red-600" onClick={() => removeFailedRun(r.id)}>Delete and retry</button>}
             </Card>
@@ -280,6 +316,27 @@ export default function PayrollPage() {
           </div>
         )}
       </Card>
+
+      {/* Record payment */}
+      <Modal open={!!paying} onClose={() => setPaying(null)} title={`Record salary payment — ${paying?.month ?? ""}`}>
+        <form className="space-y-3 text-sm" onSubmit={(e) => { e.preventDefault(); void recordPayment(); }}>
+          <p className="text-slate-500">Records a payment already made through the bank. This does not send money. Salaries on hold stay out of the payment.</p>
+          <Field label="Payment reference">
+            <input className="input" required minLength={3} maxLength={100} value={payment.reference} onChange={(e) => setPayment({ ...payment, reference: e.target.value })} placeholder="Bank batch or UTR reference" />
+          </Field>
+          <Field label="Tally bank ledger (optional)" hint="Needed for the Tally payment voucher; give the payment date with it">
+            <input className="input" maxLength={100} value={payment.bankLedger} onChange={(e) => setPayment({ ...payment, bankLedger: e.target.value })} />
+          </Field>
+          <Field label="Payment date">
+            <input type="date" className="input" max={todayISO()} value={payment.paymentDate} onChange={(e) => setPayment({ ...payment, paymentDate: e.target.value })} />
+          </Field>
+          {paymentError && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-red-600">{paymentError}</p>}
+          <div className="flex justify-end gap-2">
+            <button type="button" className="btn-secondary" onClick={() => setPaying(null)}>Cancel</button>
+            <button type="submit" className="btn-primary" disabled={running}>{running ? "Saving..." : "Record payment"}</button>
+          </div>
+        </form>
+      </Modal>
 
       {/* Payslip modal */}
       <Modal open={!!selected} onClose={() => setSelected(null)} title={`Payslip — ${selected?.employee.firstName} ${selected?.employee.lastName}`} wide>

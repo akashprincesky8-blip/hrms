@@ -1,14 +1,17 @@
 import { z } from "zod";
-import type { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
 import { ApiError, handle, jsonError, requireAuth } from "@/lib/api";
 import { writeAudit } from "@/lib/audit";
 import { dateOnlySchema } from "@/lib/validation";
-import { getCompanySettings, isDateInLockedPayroll, isHoliday, PAYROLL_LOCKED_MESSAGE, resolveShift } from "@/lib/attendance";
-import { isPayrollWorkingDay } from "@/lib/rules";
+import type { Prisma } from "@prisma/client";
+import { getCompanySettings, isDateInLockedPayroll, PAYROLL_LOCKED_MESSAGE, resolveShift } from "@/lib/attendance";
+import { assertAttendanceOpen } from "@/lib/attendance-lock";
+import { permissionScope, requirePermission } from "@/lib/permissions";
+import { scopedEmployeeWhere } from "@/lib/plant-scope";
 import { addCalendarDays, dateOnlyInTimeZone, minutesBetween, monthStart, parseDateOnly, zonedDateTimeToUtc } from "@/lib/utils";
-import { resolveOpeningBalance } from "@/lib/leave";
-import { teamScope } from "@/lib/workforce";
+import { ensureLeaveBalance, recomputeCarryForward } from "@/lib/leave";
+import { withTxRetry } from "@/lib/tx-retry";
+import { overtimeCapRemaining, overtimeRate } from "@/app/api/overtime/_lib";
 
 /**
  * "I stayed late after closing time" requests.
@@ -17,6 +20,14 @@ import { teamScope } from "@/lib/workforce";
  * time. This is the same data as an overtime log, but with an explicit request
  * trail (requested vs approved minutes), a reason, and an independent review
  * that can also grant compensatory off minutes instead of pay.
+ *
+ * Reviewers hold attendance.extensions.approve and see only the people their
+ * scope covers within their plant access. The paid part is priced like
+ * checkout overtime (plant holidays, rotation week-offs, night premium) and
+ * limited by the daily, weekly and monthly overtime caps. Requests and
+ * reviews are refused once the attendance month is locked. The decision is
+ * final for the day: later punch recomputation (syncOvertime in
+ * src/lib/punch-log.ts) never pays the comp-off minutes again.
  */
 /** Leave type code that receives compensatory-off credit. */
 const COMP_OFF_CODE = "CO";
@@ -41,9 +52,10 @@ export const GET = handle(async (req: Request) => {
   const month = new URL(req.url).searchParams.get("month") ?? dateOnlyInTimeZone(new Date(), settings.timezone).toISOString().slice(0, 7);
   const start = monthStart(month);
   const end = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 1));
-  const isApprover = ["ADMIN", "HR", "MANAGER"].includes(session.role);
-  const employeeScope = isApprover
-    ? { companyId: session.companyId, employee: teamScope(session) }
+  const scope = session.role === "CONTRACTOR" ? "NONE" : await permissionScope(session, "attendance.extensions.approve");
+  const isApprover = scope !== "NONE" && scope !== "OWN";
+  const employeeScope: Prisma.HourExtensionRequestWhereInput = isApprover
+    ? { companyId: session.companyId, employee: await scopedEmployeeWhere(session, scope) }
     : { companyId: session.companyId, employeeId: session.employeeId ?? "" };
   const rows = await db.hourExtensionRequest.findMany({
     where: { ...employeeScope, date: { gte: start, lt: end } },
@@ -120,7 +132,8 @@ export const POST = handle(async (req: Request) => {
   // Requests come from the employee, including the shared terminal's punch-only
   // session. Reviews stay behind a password session of an approver.
   const reviewing = (body as { action?: unknown } | null)?.action === "review";
-  const session = reviewing ? await requireAuth(["ADMIN", "HR", "MANAGER"]) : await requireAuth(undefined, { allowCodeSession: true });
+  const session = reviewing ? await requireAuth() : await requireAuth(undefined, { allowCodeSession: true });
+  const reviewScope = reviewing ? await requirePermission(session, "attendance.extensions.approve") : null;
   if (!reviewing && !session.employeeId) return jsonError("No employee profile linked to this account", 400);
   const parsed = z.union([requestSchema, reviewSchema]).safeParse(body);
   if (!parsed.success) return jsonError("Check the date, reason and extra minutes");
@@ -133,6 +146,7 @@ export const POST = handle(async (req: Request) => {
     if (!date) return jsonError("Invalid date");
     if (date > dateOnlyInTimeZone(new Date(), settings.timezone)) return jsonError("You can only request extra hours after they were worked");
     if (await isDateInLockedPayroll(session.companyId, date)) return jsonError(PAYROLL_LOCKED_MESSAGE, 409);
+    await assertAttendanceOpen(db, session.companyId, employeeId, date);
     const record = await db.attendanceRecord.findFirst({
       where: { companyId: session.companyId, employeeId, date },
       include: { shiftType: true },
@@ -152,9 +166,7 @@ export const POST = handle(async (req: Request) => {
     }
     const existing = await db.hourExtensionRequest.findUnique({ where: { employeeId_date: { employeeId, date } } });
     if (existing) return jsonError("A request for this date already exists", 409);
-    const holiday = await isHoliday(session.companyId, date);
-    const weekOff = !isPayrollWorkingDay(date, settings.weekOffDay, shift.workingDays ?? 6, holiday);
-    const category = holiday ? "HOLIDAY" : weekOff ? "WEEK_OFF" : shift.isNightShift ? "NIGHT" : "WEEKDAY";
+    const { otType: category } = await overtimeRate(session.companyId, employeeId, date, shift, settings);
     const created = await db.$transaction(async (tx) => {
       const row = await tx.hourExtensionRequest.create({
         data: {
@@ -177,22 +189,19 @@ export const POST = handle(async (req: Request) => {
 
   // Independent review by HR/Admin/Manager (never the requester).
   // Managers review only their own team, as for leave and overtime.
-  const row = await db.hourExtensionRequest.findFirst({ where: { id: d.id, companyId: session.companyId, employee: teamScope(session) }, include: { attendance: true } });
+  const row = await db.hourExtensionRequest.findFirst({ where: { id: d.id, companyId: session.companyId, employee: await scopedEmployeeWhere(session, reviewScope!) }, include: { attendance: true } });
   if (!row) return jsonError("Request not found", 404);
   if (row.status !== "PENDING") return jsonError("This request was already reviewed", 409);
   if (row.employeeId === session.employeeId) return jsonError("Your own request has to be reviewed by someone else", 403);
   if (await isDateInLockedPayroll(session.companyId, row.date)) return jsonError(PAYROLL_LOCKED_MESSAGE, 409);
+  await assertAttendanceOpen(db, session.companyId, row.employeeId, row.date);
 
-  const shift = await resolveShift(session.companyId, row.employeeId, row.date);
-  const holiday = await isHoliday(session.companyId, row.date);
-  const weekOff = !isPayrollWorkingDay(row.date, settings.weekOffDay, shift?.workingDays ?? 6, holiday);
-  let multiplier = settings.otRules.weekdayMultiplier;
-  let category = row.category;
-  if (holiday) { multiplier = settings.otRules.holidayMultiplier; category = "HOLIDAY"; }
-  else if (weekOff) { multiplier = settings.otRules.weekOffMultiplier; category = "WEEK_OFF"; }
-  else if (shift?.isNightShift) category = "NIGHT";
-  // Night premium on top of whichever day rate applies (as in computeOvertime).
-  if (shift?.isNightShift) multiplier += settings.otRules.nightShiftExtra;
+  // Priced exactly like checkout overtime (computeOvertime): the employee's
+  // plant holidays and rotation week-offs, night premium on top of the day rate.
+  const shift = row.attendance?.shiftTypeId
+    ? await db.shiftType.findFirst({ where: { id: row.attendance.shiftTypeId, companyId: session.companyId } }) ?? await resolveShift(session.companyId, row.employeeId, row.date)
+    : await resolveShift(session.companyId, row.employeeId, row.date);
+  const { otType: category, multiplier } = await overtimeRate(session.companyId, row.employeeId, row.date, shift, settings);
 
   const requested = Math.max(0, Math.min(d.approvedMinutes ?? row.requestedMinutes, row.requestedMinutes));
   const compOff = d.approve ? Math.min(d.compOffMinutes ?? 0, requested) : 0;
@@ -201,7 +210,7 @@ export const POST = handle(async (req: Request) => {
   // leave balances are stored), so it can actually be applied for and taken.
   const compOffPolicy = await compOffTerms(session.companyId);
   let compOffDays = 0;
-  let compOffType: { id: string; annualQuota: unknown; accrualPerMonth: unknown; isCarryForward: boolean; maxCarryForward: unknown } | null = null;
+  let compOffType: { id: string; annualQuota: unknown; accrualPerMonth: unknown; isCarryForward: boolean; maxCarryForward: unknown; accrualMode: string } | null = null;
   if (compOff > 0) {
     if (!compOffPolicy.compOffEnabled) return jsonError("Compensatory off is disabled for this company; approve the time as paid overtime instead", 409);
     compOffType = await db.leaveType.findFirst({ where: { companyId: session.companyId, code: COMP_OFF_CODE } });
@@ -212,12 +221,20 @@ export const POST = handle(async (req: Request) => {
       return jsonError(`${compOff} minute(s) is too little to credit as comp-off (balances are kept in tenths of a day); give at least ${tenth} minutes or pay it as overtime`, 400);
     }
   }
-  await db.$transaction(async (tx) => {
+  // Claim, cap check and ledger write in one Serializable transaction (retried
+  // on a serialization failure), so two reviewers cannot both pass the caps.
+  const decided = await withTxRetry(() => db.$transaction(async (tx) => {
+    // The paid part counts against the overtime caps like any approved
+    // overtime; comp-off minutes do not. Over the cap the paid part is cut.
+    const wanted = d.approve ? requested - compOff : 0;
+    const payable = wanted > 0 ? Math.min(wanted, await overtimeCapRemaining(tx, { companyId: session.companyId, employeeId: row.employeeId, date: row.date, settings })) : 0;
+    if (wanted > 0 && payable <= 0) throw new ApiError(409, "The configured overtime cap has already been reached; give the extra time as comp-off or reject it");
+    const approvedTotal = d.approve ? compOff + payable : 0;
     const claim = await tx.hourExtensionRequest.updateMany({
       where: { id: row.id, status: "PENDING" },
       data: {
         status: d.approve ? "APPROVED" : "REJECTED",
-        approvedMinutes: d.approve ? requested : 0,
+        approvedMinutes: approvedTotal,
         compOffMinutes: compOff,
         reviewerId: session.sub,
         reviewedAt: new Date(),
@@ -239,13 +256,12 @@ export const POST = handle(async (req: Request) => {
         else await tx.overtimeLog.delete({ where: { id: existingOt.id } });
       }
       await writeAudit({ companyId: session.companyId, userId: session.sub, action: "HOUR_EXTENSION_REJECTED", entity: "HourExtensionRequest", entityId: row.id, meta: { overtimeMinutesBefore: existingOt?.actualMinutes ?? 0 } }, tx);
-      return;
+      return { approvedMinutes: 0, payableMinutes: 0 };
     }
     // The payable part feeds the normal overtime ledger so payroll, caps and
     // Tally all keep a single source of truth: the day's overtime becomes
     // exactly the payable minutes (any auto-detected figure is replaced, and
     // removed when everything was given as comp-off).
-    const payable = requested - compOff;
     if (payable > 0) {
       const log = await tx.overtimeLog.upsert({
         where: day,
@@ -278,12 +294,25 @@ export const POST = handle(async (req: Request) => {
       await tx.overtimeLog.delete({ where: { id: existingOt.id } });
     }
     if (compOffDays > 0 && compOffType) {
-      const balance = await ensureLeaveBalance(tx, row.employeeId, compOffType, row.date.getUTCFullYear());
+      const year = row.date.getUTCFullYear();
+      const balance = await ensureLeaveBalance(tx, row.employeeId, compOffType, year);
       await tx.leaveBalance.update({ where: { id: balance.id }, data: { entitled: { increment: compOffDays } } });
+      // Each credit is tracked so it can lapse compOffExpiryDays after it
+      // was earned (comp-off-expiry job); 0 or less = never expires.
+      await tx.compOffCredit.create({
+        data: {
+          companyId: session.companyId, employeeId: row.employeeId, leaveTypeId: compOffType.id, sourceId: row.id,
+          earnedOn: row.date, expiresOn: compOffPolicy.compOffExpiryDays > 0 ? addCalendarDays(row.date, compOffPolicy.compOffExpiryDays) : null,
+          days: compOffDays,
+        },
+      });
+      // A credit to last year's balance carries into the years after it.
+      await recomputeCarryForward(tx, row.employeeId, compOffType.id, year);
     }
-    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "HOUR_EXTENSION_APPROVED", entity: "HourExtensionRequest", entityId: row.id, meta: { approvedMinutes: requested, compOffMinutes: compOff, compOffDays, payableMinutes: payable, category } }, tx);
-  }, { isolationLevel: "Serializable" });
-  return Response.json({ ok: true, approvedMinutes: d.approve ? requested : 0, compOffMinutes: compOff, compOffDays });
+    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "HOUR_EXTENSION_APPROVED", entity: "HourExtensionRequest", entityId: row.id, meta: { approvedMinutes: approvedTotal, requestedPayableMinutes: wanted, compOffMinutes: compOff, compOffDays, payableMinutes: payable, category, multiplier } }, tx);
+    return { approvedMinutes: approvedTotal, payableMinutes: payable };
+  }, { isolationLevel: "Serializable" }));
+  return Response.json({ ok: true, approvedMinutes: decided.approvedMinutes, payableMinutes: decided.payableMinutes, cappedMinutes: d.approve ? requested - compOff - decided.payableMinutes : 0, compOffMinutes: compOff, compOffDays });
 });
 
 async function compOffTerms(companyId: string) {
@@ -300,26 +329,6 @@ async function compOffTerms(companyId: string) {
 function compOffMinutesToDays(minutes: number, rate: number, hoursPerDay: number) {
   const dayMinutes = Math.max(1, hoursPerDay) * 60;
   return Math.round(((minutes * rate) / dayMinutes) * 10) / 10;
-}
-
-type LeaveTerms = { id: string; annualQuota: unknown; accrualPerMonth: unknown; isCarryForward: boolean; maxCarryForward: unknown };
-
-/** The employee's balance row for a leave type and year, opened like a first application would. */
-async function ensureLeaveBalance(tx: Prisma.TransactionClient, employeeId: string, type: LeaveTerms, year: number) {
-  const existing = await tx.leaveBalance.findUnique({ where: { employeeId_leaveTypeId_year: { employeeId, leaveTypeId: type.id, year } } });
-  if (existing) return existing;
-  const [employee, prior] = await Promise.all([
-    tx.employee.findUnique({ where: { id: employeeId }, select: { dateOfJoining: true, createdAt: true } }),
-    tx.leaveBalance.findMany({ where: { employeeId, leaveTypeId: type.id, year: { lt: year } } }),
-  ]);
-  const opening = resolveOpeningBalance(
-    { annualQuota: Number(type.annualQuota), accrualPerMonth: Number(type.accrualPerMonth), isCarryForward: type.isCarryForward, maxCarryForward: Number(type.maxCarryForward) },
-    year,
-    employee?.dateOfJoining ?? new Date(Date.UTC(year, 0, 1)),
-    new Map(prior.map((b) => [b.year, { entitled: Number(b.entitled), carriedForward: Number(b.carriedForward), used: Number(b.used), pending: Number(b.pending) }])),
-    employee ? Math.max(employee.dateOfJoining.getUTCFullYear(), employee.createdAt.getUTCFullYear()) : year,
-  );
-  return tx.leaveBalance.create({ data: { employeeId, leaveTypeId: type.id, year, entitled: opening.entitled, carriedForward: opening.carriedForward } });
 }
 
 /**

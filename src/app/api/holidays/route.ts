@@ -6,12 +6,14 @@ import { currentMonth, parseDateOnly } from "@/lib/utils";
 import { getCompanySettings } from "@/lib/attendance";
 import { writeAudit } from "@/lib/audit";
 import { plantIdsFor } from "@/lib/plant-scope";
+import { permissionScope, requirePermission, scopeAtLeast } from "@/lib/permissions";
 
 /**
  * Holiday calendar — feeds the OT/late engines and the dashboard.
  * Company-wide holidays live in Holiday; a holiday for one plant only
  * (locationId) lives in PlantHoliday and applies to that plant's employees.
  * A plant holiday on a date that is already a company holiday is refused.
+ * Adding, changing and deleting holidays needs org.manage (ADMIN/HR by default).
  */
 
 type Session = Awaited<ReturnType<typeof requireAuth>>;
@@ -20,7 +22,8 @@ type Session = Awaited<ReturnType<typeof requireAuth>>;
 async function visiblePlants(session: Session): Promise<string[] | null> {
   const access = await plantIdsFor(session);
   if (access) return access;
-  if (["ADMIN", "HR"].includes(session.role)) return null;
+  // Holiday managers (org.manage; ADMIN/HR by default) see every plant's holidays.
+  if (scopeAtLeast(await permissionScope(session, "org.manage"), "COMPANY")) return null;
   if (!session.employeeId) return [];
   const own = await db.employee.findFirst({ where: { id: session.employeeId, companyId: session.companyId }, select: { locationId: true } });
   return own?.locationId ? [own.locationId] : [];
@@ -73,7 +76,8 @@ const createSchema = z.object({
 });
 
 export const POST = handle(async (req: Request) => {
-  const session = await requireAuth(["ADMIN", "HR"]);
+  const session = await requireAuth();
+  await requirePermission(session, "org.manage", "COMPANY");
   const parsed = createSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid holiday"));
 
@@ -115,7 +119,8 @@ const updateSchema = createSchema.extend({ id: z.string().min(1) });
 
 /** Rename a holiday, move its date or switch paid/unpaid. */
 export const PATCH = handle(async (req: Request) => {
-  const session = await requireAuth(["ADMIN", "HR"]);
+  const session = await requireAuth();
+  await requirePermission(session, "org.manage", "COMPANY");
   const parsed = updateSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid holiday"));
   const d = parsed.data;
@@ -151,7 +156,8 @@ export const PATCH = handle(async (req: Request) => {
 });
 
 export const DELETE = handle(async (req: Request) => {
-  const session = await requireAuth(["ADMIN", "HR"]);
+  const session = await requireAuth();
+  await requirePermission(session, "org.manage", "COMPANY");
   const id = new URL(req.url).searchParams.get("id");
   if (!id) return jsonError("Holiday id is required");
 

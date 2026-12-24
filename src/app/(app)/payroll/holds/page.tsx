@@ -109,12 +109,12 @@ export default function SalaryHoldsPage() {
         <div className="flex flex-wrap items-end gap-2">
           <Field label="Month">
             <div className="flex gap-1">
-              <input className="input" type="month" value={month} onChange={(e) => setMonth(e.target.value)} />
+              <input className="input" type="month" aria-label="Filter by month" value={month} onChange={(e) => setMonth(e.target.value)} />
               {month && <button className="btn-secondary" aria-label="All months" onClick={() => setMonth("")}><X size={14} /></button>}
             </div>
           </Field>
           <Field label="Status">
-            <select className="input" value={status} onChange={(e) => setStatus(e.target.value)}>
+            <select className="input" aria-label="Filter by status" value={status} onChange={(e) => setStatus(e.target.value)}>
               <option value="live">Withheld or waiting</option>
               <option value="">All</option>
               {view?.statuses.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}

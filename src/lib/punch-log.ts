@@ -24,21 +24,23 @@ import { plantIdsFor } from "./plant-scope";
 import {
   computePunchPair,
   getCompanySettings,
+  holidayOn,
   isDateInLockedPayroll,
-  isHoliday,
   PAYROLL_LOCKED_MESSAGE,
-  resolveShift,
+  resolveDay,
   type ResolvedSettings,
 } from "./attendance";
 import {
   computeLateArrival,
   graceMinutesForShift,
   inOvernightTail,
-  isPayrollWorkingDay,
   minutesSinceMidnight,
   parseHHMM,
   shiftWindow,
 } from "./rules";
+import { dayIsWeekOff, type DayShift } from "./shift-rotation";
+import { suspensionDays, type SuspensionDay } from "./discipline-pay";
+import { MAX_OPEN_CHECK_IN_MS, NIGHT_CHECKOUT_GRACE_MINUTES } from "./punch-window";
 import { addCalendarDays, dateOnlyInTimeZone, monthStart, zonedDateTimeToUtc } from "./utils";
 
 /** Most punches one ingest call may carry. */
@@ -48,14 +50,90 @@ export const MAX_CSV_LENGTH = 2_000_000;
 /** A machine clock may run slightly fast; later than this is refused. */
 export const FUTURE_TOLERANCE_MS = 5 * 60 * 1000;
 /** Same as punch.ts: an IN older than this is never closed by an OUT. */
-const MAX_OPEN_MS = 36 * 60 * 60 * 1000;
-/** Same as punch.ts NIGHT_CHECKOUT_GRACE_MINUTES (kept local to avoid an import cycle). */
-const NIGHT_GRACE_MINUTES = 12 * 60;
+const MAX_OPEN_MS = MAX_OPEN_CHECK_IN_MS;
+/** Same as the app checkout (punch-window.ts). */
+const NIGHT_GRACE_MINUTES = NIGHT_CHECKOUT_GRACE_MINUTES;
 
 export const NO_CHECK_IN_MESSAGE = "OUT punch with no check-in on this day or the previous night";
 export const ON_LEAVE_MESSAGE = "Approved leave exists for this day";
 export const INACTIVE_MESSAGE = "Employee is not active";
 export const ATTENDANCE_LOCKED_MESSAGE = "Attendance for this month is locked. Ask for the period to be unlocked first.";
+export const SUSPENDED_MESSAGE = "You are under suspension on this date";
+
+// ---------- Day facts shared by every punch path ----------
+
+/** The disciplinary suspension covering this calendar date, or null. */
+export async function suspensionOn(client: Pick<Prisma.TransactionClient, "disciplinaryCase">, companyId: string, employeeId: string, date: Date): Promise<SuspensionDay | null> {
+  return (await suspensionDays(client, companyId, employeeId, date, date))[0] ?? null;
+}
+
+/** Whether an approved half-day leave covers the date. */
+export async function approvedHalfDayLeave(client: Pick<Prisma.TransactionClient, "leaveRequest">, companyId: string, employeeId: string, date: Date): Promise<boolean> {
+  const leave = await client.leaveRequest.findFirst({
+    where: { employeeId, employee: { companyId }, status: "APPROVED", isHalfDay: true, startDate: { lte: date }, endDate: { gte: date } },
+    select: { id: true },
+  });
+  return !!leave;
+}
+
+/**
+ * The approved hour-extension request of a day, if any. Its decision (paid
+ * minutes and comp-off minutes) is final for that day's extra time: overtime
+ * recomputed later from punches must not pay the comp-off minutes again.
+ */
+export async function approvedHourExtension(client: Pick<Prisma.TransactionClient, "hourExtensionRequest">, companyId: string, employeeId: string, date: Date) {
+  return client.hourExtensionRequest.findFirst({
+    where: { companyId, employeeId, date, status: "APPROVED" },
+    select: { id: true, approvedMinutes: true, compOffMinutes: true, overtimeLogId: true },
+  });
+}
+
+/**
+ * Per-batch memo of day resolution (shift/rotation, holiday, suspension), so
+ * a machine upload with many punches of one employee and day resolves that
+ * day once instead of once per punch.
+ */
+export class DayCache {
+  private days = new Map<string, Promise<DayShift<ShiftType>>>();
+  private holidays = new Map<string, Promise<boolean>>();
+  private suspensions = new Map<string, Promise<SuspensionDay | null>>();
+  /** Lookups answered from the memo (for tests and logs). */
+  hits = 0;
+
+  private memo<T>(map: Map<string, Promise<T>>, key: string, load: () => Promise<T>): Promise<T> {
+    const found = map.get(key);
+    if (found) {
+      this.hits++;
+      return found;
+    }
+    const value = load();
+    value.catch(() => map.delete(key));
+    map.set(key, value);
+    return value;
+  }
+
+  day(companyId: string, employeeId: string, date: Date) {
+    return this.memo(this.days, `${employeeId}|${date.toISOString()}`, () => resolveDay(companyId, employeeId, date));
+  }
+
+  holiday(companyId: string, employeeId: string, date: Date) {
+    return this.memo(this.holidays, `${employeeId}|${date.toISOString()}`, async () => !!(await holidayOn(companyId, date, employeeId)));
+  }
+
+  suspension(companyId: string, employeeId: string, date: Date) {
+    return this.memo(this.suspensions, `${employeeId}|${date.toISOString()}`, () => suspensionOn(db, companyId, employeeId, date));
+  }
+}
+
+/**
+ * A machine punch on a suspension day is kept in the raw log (never dropped)
+ * but not applied to attendance; the log row is flagged with this reason.
+ */
+export class SuspendedPunchError extends ApiError {
+  constructor(caseNo: string) {
+    super(409, `${SUSPENDED_MESSAGE} (case ${caseNo}); punch kept in the log, not applied to attendance`);
+  }
+}
 
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
 
@@ -387,15 +465,22 @@ type Outcome = { status: PunchLogStatus; attendanceId: string | null; error: str
  * Apply PENDING logs to attendance, one transaction per log (in the given
  * order), so a refused day never blocks the rest of the batch.
  */
-export async function processPunchLogs(companyId: string, ids: string[]): Promise<Map<string, Outcome>> {
+export async function processPunchLogs(companyId: string, ids: string[], cache: DayCache = new DayCache()): Promise<Map<string, Outcome>> {
   const results = new Map<string, Outcome>();
   if (!ids.length) return results;
   const settings = await getCompanySettings(companyId);
   for (const id of ids) {
     let outcome: Outcome;
     try {
-      outcome = await processOne(companyId, id, settings);
+      outcome = await processOne(companyId, id, settings, cache);
     } catch (error) {
+      if (error instanceof SuspendedPunchError) {
+        // Flagged, not dropped: the raw punch stays for HR to see.
+        outcome = { status: "IGNORED", attendanceId: null, error: error.message };
+        await db.punchLog.updateMany({ where: { id, companyId, status: "PENDING" }, data: { status: "IGNORED", error: outcome.error, processedAt: new Date() } });
+        results.set(id, outcome);
+        continue;
+      }
       const readable = describeWriteRefusal(error);
       if (!readable) logError("punch-log", error, { companyId, punchLogId: id });
       outcome = { status: "ERROR", attendanceId: null, error: readable ?? "Could not apply this punch; HR can correct the day" };
@@ -406,7 +491,7 @@ export async function processPunchLogs(companyId: string, ids: string[]): Promis
   return results;
 }
 
-async function processOne(companyId: string, id: string, settings: ResolvedSettings): Promise<Outcome> {
+async function processOne(companyId: string, id: string, settings: ResolvedSettings, cache: DayCache): Promise<Outcome> {
   return db.$transaction(async (tx) => {
     const log = await tx.punchLog.findFirst({ where: { id, companyId } });
     if (!log || log.status !== "PENDING" || !log.employeeId) {
@@ -417,7 +502,7 @@ async function processOne(companyId: string, id: string, settings: ResolvedSetti
     if (!employee || !["ACTIVE", "ON_LEAVE"].includes(employee.status)) throw new ApiError(409, INACTIVE_MESSAGE);
     const attendanceId = await applyPunchToDay(tx, {
       companyId, employeeId: log.employeeId, punchedAt: log.punchedAt,
-      direction: log.direction, source: log.source, settings,
+      direction: log.direction, source: log.source, settings, cache,
     });
     await tx.punchLog.update({ where: { id }, data: { status: "PROCESSED", attendanceId, error: null, processedAt: new Date() } });
     return { status: "PROCESSED" as const, attendanceId, error: null };
@@ -476,9 +561,9 @@ export function mergePunch(
 
 /** Apply one machine punch to its attendance day; returns the record id. */
 async function applyPunchToDay(tx: Prisma.TransactionClient, input: {
-  companyId: string; employeeId: string; punchedAt: Date; direction: PunchDirection; source: AttendanceSource; settings: ResolvedSettings;
+  companyId: string; employeeId: string; punchedAt: Date; direction: PunchDirection; source: AttendanceSource; settings: ResolvedSettings; cache: DayCache;
 }): Promise<string> {
-  const { companyId, employeeId, punchedAt: at, settings } = input;
+  const { companyId, employeeId, punchedAt: at, settings, cache } = input;
   const tz = settings.timezone;
   const today = dateOnlyInTimeZone(at, tz);
   const yesterday = addCalendarDays(today, -1);
@@ -488,7 +573,7 @@ async function applyPunchToDay(tx: Prisma.TransactionClient, input: {
   ]);
   const priorShift = yesterdayRecord?.shiftTypeId
     ? await tx.shiftType.findFirst({ where: { id: yesterdayRecord.shiftTypeId, companyId } })
-    : await resolveShift(companyId, employeeId, yesterday);
+    : (await cache.day(companyId, employeeId, yesterday)).shift;
   const plan = planPunch({
     punchedAt: at, direction: input.direction, minuteOfDay: minutesSinceMidnight(at, tz), today, yesterday,
     todayRecord, yesterdayRecord, priorShift,
@@ -497,10 +582,12 @@ async function applyPunchToDay(tx: Prisma.TransactionClient, input: {
   if (await isDateInLockedPayroll(companyId, plan.date)) throw new ApiError(409, PAYROLL_LOCKED_MESSAGE);
   const existing = plan.date.getTime() === today.getTime() ? todayRecord : yesterdayRecord;
   if (existing?.status === "ON_LEAVE") throw new ApiError(409, ON_LEAVE_MESSAGE);
+  const suspended = await cache.suspension(companyId, employeeId, plan.date);
+  if (suspended) throw new SuspendedPunchError(suspended.caseNo);
 
   const shift = existing?.shiftTypeId
     ? await tx.shiftType.findFirst({ where: { id: existing.shiftTypeId, companyId } })
-    : plan.date.getTime() === yesterday.getTime() ? priorShift : await resolveShift(companyId, employeeId, plan.date);
+    : plan.date.getTime() === yesterday.getTime() ? priorShift : (await cache.day(companyId, employeeId, plan.date)).shift;
   const merged = mergePunch({ checkInAt: existing?.checkInAt ?? null, checkOutAt: existing?.checkOutAt ?? null }, at, plan.role);
   if (existing && merged.checkInAt?.getTime() === existing.checkInAt?.getTime() && merged.checkOutAt?.getTime() === existing.checkOutAt?.getTime()) {
     return existing.id; // e.g. a second IN after the first: nothing changes.
@@ -513,6 +600,7 @@ async function applyPunchToDay(tx: Prisma.TransactionClient, input: {
     companyId, employeeId, date: plan.date, shift, settings,
     checkInAt: merged.checkInAt, checkOutAt: merged.checkOutAt,
     appliedGraceMinutes: record.appliedGraceMinutes ?? shift?.graceMinutes ?? settings.lateRules.graceMinutes,
+    cache,
   });
   await tx.attendanceRecord.update({
     where: { id: record.id },
@@ -534,11 +622,17 @@ type Pair = Awaited<ReturnType<typeof computePunchPair>>;
  * Status and minutes of a day from its check-in/out, exactly as the live
  * punch computes them: check-in only → late arrival; both → computePunchPair.
  */
-export async function computeDay(tx: Pick<Prisma.TransactionClient, "attendanceRecord" | "gatePass">, input: {
+export async function computeDay(tx: Pick<Prisma.TransactionClient, "attendanceRecord" | "gatePass" | "leaveRequest">, input: {
   companyId: string; employeeId: string; date: Date; shift: ShiftType | null; settings: ResolvedSettings;
   checkInAt: Date | null; checkOutAt: Date | null; appliedGraceMinutes?: number | null;
+  /** Batch memo of day resolution (machine ingest); a fresh one otherwise. */
+  cache?: DayCache;
 }) {
   const { companyId, employeeId, date, shift, settings } = input;
+  const cache = input.cache ?? new DayCache();
+  // An approved half-day leave covers the other half of the shift: no late
+  // arrival or early leave is counted and the day stays HALF_DAY.
+  const halfDay = !!(input.checkInAt && await approvedHalfDayLeave(tx, companyId, employeeId, date));
   const lateCount = await tx.attendanceRecord.count({
     where: { employeeId, companyId, status: "LATE", date: { gte: monthStart(date.toISOString().slice(0, 7)), lt: date } },
   });
@@ -550,13 +644,15 @@ export async function computeDay(tx: Pick<Prisma.TransactionClient, "attendanceR
       shift: shift && input.appliedGraceMinutes != null ? { ...shift, graceMinutes: input.appliedGraceMinutes } : shift,
       checkInAt: input.checkInAt, checkOutAt: input.checkOutAt,
     });
+    if (halfDay) Object.assign(pair, { status: "HALF_DAY", lateMinutes: 0, earlyLeaveMinutes: 0, isEscalation: false });
     return { ...pair, pair: pair as Pair | null };
   }
   if (input.checkInAt) {
-    const holiday = await isHoliday(companyId, date);
-    const weekOff = !holiday && !isPayrollWorkingDay(date, settings.weekOffDay, shift?.workingDays ?? 6, false);
+    // Employee-aware, like the app punch: plant holidays and rotation week-offs.
+    const holiday = await cache.holiday(companyId, employeeId, date);
+    const weekOff = !holiday && dayIsWeekOff(await cache.day(companyId, employeeId, date), date, settings.weekOffDay, shift?.workingDays ?? 6);
     let late = { lateMinutes: 0, isLate: false, isEscalation: false };
-    if (shift && !holiday && !weekOff) {
+    if (shift && !holiday && !weekOff && !halfDay) {
       const win = shiftWindow(shift.startTime, shift.endTime, shift.breakMinutes);
       late = computeLateArrival(parseHHMM(shift.startTime), input.checkInAt, {
         ...settings.lateRules,
@@ -564,7 +660,7 @@ export async function computeDay(tx: Pick<Prisma.TransactionClient, "attendanceR
       }, lateCount, settings.timezone, win.end);
     }
     return {
-      status: (holiday ? "HOLIDAY" : late.isLate ? "LATE" : "PRESENT") as Pair["status"] | "ABSENT",
+      status: (holiday ? "HOLIDAY" : halfDay ? "HALF_DAY" : late.isLate ? "LATE" : "PRESENT") as Pair["status"] | "ABSENT",
       lateMinutes: late.lateMinutes, earlyLeaveMinutes: 0, workedMinutes: 0, otMinutes: 0,
       notes: late.isEscalation ? `Late-mark escalation: ${lateCount + 1} this month` : null,
       pair: null as Pair | null,
@@ -586,6 +682,19 @@ export async function syncOvertime(tx: Prisma.TransactionClient, input: {
   const ot = input.computed?.otMinutes ?? 0;
   const paid = await tx.overtimeLog.findFirst({ where: { companyId, employeeId, date, status: "PAID" }, select: { id: true } });
   if (paid) return;
+  // HR already decided this day's extra time on an hour-extension request
+  // (paid minutes and/or comp-off). Recomputed punches never re-create or
+  // raise that overtime: comp-off minutes are not paid a second time.
+  const extension = await approvedHourExtension(tx, companyId, employeeId, date);
+  if (extension) {
+    const allowed = Math.max(0, ot - extension.compOffMinutes);
+    const decided = await tx.overtimeLog.findUnique({ where: { employeeId_date: { employeeId, date } } });
+    if (decided && decided.status !== "PAID" && decided.actualMinutes > allowed) {
+      if (allowed > 0) await tx.overtimeLog.update({ where: { id: decided.id }, data: { actualMinutes: allowed } });
+      else await tx.overtimeLog.delete({ where: { id: decided.id } });
+    }
+    return;
+  }
   const preApproved = await tx.overtimeLog.findFirst({ where: { employeeId, date, status: "APPROVED", plannedMinutes: { not: null } } });
   if (preApproved) {
     await tx.overtimeLog.update({

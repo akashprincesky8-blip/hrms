@@ -1,4 +1,3 @@
-import { teamScope } from "@/lib/workforce";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
@@ -8,8 +7,14 @@ import { getCompanySettings, isRangeInLockedPayroll, PAYROLL_LOCKED_MESSAGE } fr
 import { shiftWindow } from "@/lib/rules";
 import { writeAudit } from "@/lib/audit";
 import { parsePattern } from "@/lib/shift-rotation";
+import { permissionScope, requirePermission } from "@/lib/permissions";
+import { assertPlant, manageableEmployeeWhere, rosterEmployeeWhere } from "./_lib";
 
-/** Shift types + current roster in one payload. */
+/**
+ * Shift types + current roster in one payload. The roster lists only people
+ * the session may see (plant access, then the manager's team); changes need
+ * shifts.manage and stay within the user's plants.
+ */
 export const GET = handle(async (req: Request) => {
   const session = await requireAuth();
   const shiftTypes = await db.shiftType.findMany({
@@ -19,13 +24,13 @@ export const GET = handle(async (req: Request) => {
   });
 
   const isApprover = ["ADMIN", "HR", "MANAGER"].includes(session.role);
-  const canManage = ["ADMIN", "HR"].includes(session.role);
+  const canManage = ["ADMIN", "HR"].includes(session.role) && (await permissionScope(session, "shifts.manage")) !== "NONE";
   const settings = await getCompanySettings(session.companyId);
   const today = dateOnlyInTimeZone(new Date(), settings.timezone);
   const page = parsePagination(new URL(req.url), {defaultPageSize:200,maxPageSize:500});
   if (!page) return jsonError("Invalid page or pageSize");
   const where = {
-      ...(isApprover ? { employee: { companyId: session.companyId, AND: teamScope(session) } } : { employeeId: session.employeeId ?? "" }),
+      ...(isApprover ? { employee: await rosterEmployeeWhere(session) } : { employeeId: session.employeeId ?? "" }),
       OR: [{ endDate: null }, { endDate: { gte: today } }],
     };
   const total = await db.shiftAssignment.count({where});
@@ -94,6 +99,7 @@ const bodySchema = z.union([createSchema, assignSchema, updateSchema, deleteType
 
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR"]);
+  await requirePermission(session, "shifts.manage", "PLANT");
   const parsed = bodySchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError("Invalid data");
 
@@ -101,6 +107,7 @@ export const POST = handle(async (req: Request) => {
   if (d.action === "create") {
     if (d.startTime === d.endTime || !shiftWindow(d.startTime, d.endTime, d.breakMinutes).scheduledMinutes) return jsonError("Shift length must exceed its unpaid break");
     if (!(await ownPlant(session.companyId, d.locationId))) return jsonError("The plant does not belong to this company", 400);
+    await assertPlant(session, d.locationId);
     const shiftType = await db.$transaction(async (tx) => {
     const shiftType = await tx.shiftType.create({
       data: {
@@ -129,7 +136,7 @@ export const POST = handle(async (req: Request) => {
 
   // action === "assign": both employee and shift must belong to this company.
   const [employee, shift] = await Promise.all([
-    db.employee.findFirst({ where: { id: d.employeeId, companyId: session.companyId }, select: { id: true } }),
+    db.employee.findFirst({ where: { AND: [await manageableEmployeeWhere(session), { id: d.employeeId }] }, select: { id: true } }),
     db.shiftType.findFirst({ where: { id: d.shiftTypeId, companyId: session.companyId }, select: { id: true } }),
   ]);
   if (!employee || !shift) return jsonError("Employee or shift not found", 404);
@@ -143,7 +150,7 @@ export const POST = handle(async (req: Request) => {
     // both create overlapping roster entries.
     await tx.$queryRaw`SELECT id FROM "Employee" WHERE id = ${d.employeeId} AND "companyId" = ${session.companyId} FOR UPDATE`;
     const rows = await tx.shiftAssignment.findMany({
-      where: { employeeId: d.employeeId, employee: { companyId: session.companyId, AND: teamScope(session) }, OR: [{ endDate: null }, { endDate: { gte: startDate } }] },
+      where: { employeeId: d.employeeId, employee: { companyId: session.companyId }, OR: [{ endDate: null }, { endDate: { gte: startDate } }] },
       orderBy: { startDate: "asc" },
     });
     if (rows.some((row) => row.startDate >= startDate) || rows.length > 1) {
@@ -183,12 +190,14 @@ async function workedInLockedPayroll(companyId: string, shiftTypeId: string) {
 async function updateShiftType(session: Session, d: z.infer<typeof updateSchema>) {
   const current = await db.shiftType.findFirst({ where: { id: d.id, companyId: session.companyId } });
   if (!current) return jsonError("Shift not found", 404);
+  await assertPlant(session, current.locationId);
   const next = {
     startTime: d.startTime ?? current.startTime, endTime: d.endTime ?? current.endTime, breakMinutes: d.breakMinutes ?? current.breakMinutes,
     graceMinutes: d.graceMinutes ?? current.graceMinutes, workingDays: d.workingDays ?? current.workingDays, isNightShift: d.isNightShift ?? current.isNightShift,
   };
   if (next.startTime === next.endTime || !shiftWindow(next.startTime, next.endTime, next.breakMinutes).scheduledMinutes) return jsonError("Shift length must exceed its unpaid break");
   if (!(await ownPlant(session.companyId, d.locationId))) return jsonError("The plant does not belong to this company", 400);
+  await assertPlant(session, d.locationId);
   const timingChanged = (Object.keys(next) as (keyof typeof next)[]).some((key) => next[key] !== current[key]);
   // Payroll already processed reads hours, grace and working days from the
   // shift type: changing them would silently rewrite closed months.
@@ -209,6 +218,7 @@ async function deleteShiftType(session: Session, id: string) {
     include: { _count: { select: { assignments: true, employees: true, attendance: true, overtimeLogs: true, siteAssignments: true } } },
   });
   if (!shift) return jsonError("Shift not found", 404);
+  await assertPlant(session, shift.locationId);
   const used = Object.values(shift._count).some((n) => n > 0);
   if (used) return jsonError("This shift is in use (roster, default shift, attendance, overtime or site duty) and cannot be deleted", 409);
   // Rotation patterns reference shift types by id inside JSON (no foreign key).
@@ -230,8 +240,9 @@ async function deleteShiftType(session: Session, id: string) {
 async function changeAssignment(session: Session, d: z.infer<typeof editAssignmentSchema> | z.infer<typeof deleteAssignmentSchema>) {
   const settings = await getCompanySettings(session.companyId);
   const today = dateOnlyInTimeZone(new Date(), settings.timezone);
+  const manageable = await manageableEmployeeWhere(session);
   const result = await db.$transaction(async (tx) => {
-    const row = await tx.shiftAssignment.findFirst({ where: { id: d.id, employee: { companyId: session.companyId, AND: teamScope(session) } } });
+    const row = await tx.shiftAssignment.findFirst({ where: { id: d.id, employee: manageable } });
     if (!row) throw new ApiError(404, "Assignment not found");
     await tx.$queryRaw`SELECT id FROM "Employee" WHERE id = ${row.employeeId} AND "companyId" = ${session.companyId} FOR UPDATE`;
     if (row.startDate < today) throw new ApiError(409, "This assignment has already started; assign a new shift from a future date instead");

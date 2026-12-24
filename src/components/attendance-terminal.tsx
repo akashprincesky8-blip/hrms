@@ -25,6 +25,11 @@ import KioskScreen from "@/app/clock/kiosk";
 import { Badge } from "@/components/ui";
 import { fmtDate, fmtMinutes, fmtTime } from "@/lib/utils";
 import { secondsLeft, TERMINAL_EXTRA_TIME_SECONDS, terminalAutoEndSeconds } from "@/lib/terminal-session";
+import { canCloseOpenCheckIn } from "@/lib/punch-window";
+import { minutesInTimeZone } from "@/lib/utils";
+
+/** New PINs have 6 to 8 digits; older 4-digit PINs still sign in until reset. */
+const NEW_PIN_MIN = 6;
 
 type Mode = "pin" | "kiosk";
 
@@ -32,6 +37,9 @@ interface Identified {
   /** Empty when the terminal already holds a punch session for this employee. */
   challenge?: string;
   employee: { code: string; name: string };
+  /** Set when the PIN used is shorter than new PINs (still valid until reset). */
+  pinUpgrade?: boolean;
+  notice?: string;
 }
 
 interface TodayState {
@@ -148,7 +156,9 @@ export default function AttendanceTerminal({
     setError("");
     setResult(null);
     try {
-      const data = await post<Identified>("/api/attendance/terminal", { action: "identify", code: code.trim(), pin });
+      // A terminal opened as /attendance-app?company=CODE only signs in that company's employees.
+      const companyCode = new URLSearchParams(window.location.search).get("company")?.trim();
+      const data = await post<Identified>("/api/attendance/terminal", { action: "identify", code: code.trim(), pin, ...(companyCode ? { companyCode } : {}) });
       const session = await post<{ user: { employeeId?: string; name: string } }>("/api/attendance/terminal", { action: "sign-in", challenge: data.challenge });
       setSignedInAs(session.user.name);
       setIdentified(data);
@@ -165,10 +175,20 @@ export default function AttendanceTerminal({
 
   /** Read today's record for the signed-in employee (scoped to their session). */
   async function loadToday(): Promise<TodayState> {
-    const data = await api<{ todayRecord: { checkInAt: string | null; checkOutAt: string | null; lateMinutes: number; status: string } | null; openRecord: { checkInAt: string | null; checkOutAt: string | null; lateMinutes: number; status: string } | null }>(
-      "/api/attendance?self=1",
-    );
-    const record = data.openRecord ?? data.todayRecord;
+    type Row = { date: string; checkInAt: string | null; checkOutAt: string | null; lateMinutes: number; status: string; shiftType?: { startTime: string; endTime: string } | null };
+    const data = await api<{ todayRecord: Row | null; openRecord: Row | null; today?: string; timezone?: string }>("/api/attendance?self=1");
+    // An open check-in from yesterday that a checkout can no longer close (a
+    // forgotten day-shift checkout) is HR's to regularize: offer today's
+    // check-in instead of a checkout the server would refuse.
+    const open = data.openRecord;
+    const nowDate = new Date();
+    const closable = open && data.today && data.timezone
+      ? canCloseOpenCheckIn(
+        { date: new Date(open.date), checkInAt: open.checkInAt ? new Date(open.checkInAt) : null, checkOutAt: open.checkOutAt ? new Date(open.checkOutAt) : null, shift: open.shiftType ?? null },
+        new Date(`${data.today}T00:00:00.000Z`), nowDate, minutesInTimeZone(nowDate, data.timezone),
+      )
+      : !!open;
+    const record = (closable ? open : null) ?? data.todayRecord;
     return {
       checkedInAt: record?.checkInAt ?? null,
       checkedOutAt: record?.checkOutAt ?? null,
@@ -236,7 +256,7 @@ export default function AttendanceTerminal({
 
   const [slip, setSlip] = useState<{ token: string | null; message?: string; employee?: { code: string; name: string } } | null>(null);
   const [resetOpen, setResetOpen] = useState(false);
-  const [resetForm, setResetForm] = useState({ token: "", pin: "", confirmPin: "" });
+  const [resetForm, setResetForm] = useState({ token: "", pin: "", confirmPin: "", code: "" });
   const [resetDone, setResetDone] = useState(false);
 
   /** Ask for an attendance slip: HR confirms it at the desk, then set a new PIN. */
@@ -244,11 +264,12 @@ export default function AttendanceTerminal({
     setError("");
     setBusy("status");
     try {
+      const slipCode = (forCode ?? identified?.employee.code ?? code).trim();
       const data = await post<{ token: string | null; message?: string; employee?: { code: string; name: string } }>("/api/attendance/sheet", {
-        code: (forCode ?? identified?.employee.code ?? code).trim(),
+        code: slipCode,
       });
       setSlip(data);
-      setResetForm((f) => ({ ...f, token: data.token ?? "" }));
+      setResetForm((f) => ({ ...f, token: data.token ?? "", code: slipCode }));
       setResetOpen(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not create a slip");
@@ -258,14 +279,14 @@ export default function AttendanceTerminal({
 
   async function resetPin() {
     setError("");
-    if (resetForm.pin.length < 4) return setError("Choose a PIN of 4 to 8 digits");
+    if (resetForm.pin.length < NEW_PIN_MIN) return setError(`Choose a PIN of ${NEW_PIN_MIN} to 8 digits`);
     if (resetForm.pin !== resetForm.confirmPin) return setError("The two PINs do not match");
     setBusy("extra");
     try {
-      await post("/api/attendance/sheet", { action: "reset", token: resetForm.token, pin: resetForm.pin });
+      await post("/api/attendance/sheet", { action: "reset", token: resetForm.token, pin: resetForm.pin, code: resetForm.code });
       setResetDone(true);
       setSlip(null);
-      setResetForm({ token: "", pin: "", confirmPin: "" });
+      setResetForm({ token: "", pin: "", confirmPin: "", code: "" });
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not change the PIN");
     }
@@ -361,6 +382,12 @@ export default function AttendanceTerminal({
                 </div>
                 <Badge tone={today?.status === "LATE" ? "amber" : today?.checkedInAt ? "green" : "slate"}>{today?.status ?? (today?.checkedInAt ? "CHECKED IN" : "NOT CHECKED IN")}</Badge>
               </div>
+
+              {identified.pinUpgrade && (
+                <p role="note" className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                  {identified.notice ?? `Your PIN is shorter than ${NEW_PIN_MIN} digits. It still works, but ask HR for a new ${NEW_PIN_MIN}-digit PIN.`}
+                </p>
+              )}
 
               {!result && (
                 <>
@@ -497,7 +524,8 @@ export default function AttendanceTerminal({
                 <div className="grid gap-2 sm:grid-cols-2">
                   <input
                     className="input tracking-[0.2em]"
-                    placeholder="New 4–8 digit PIN"
+                    placeholder="New 6–8 digit PIN"
+                    aria-label="New PIN (6 to 8 digits)"
                     type="password"
                     inputMode="numeric"
                     maxLength={8}
@@ -507,6 +535,7 @@ export default function AttendanceTerminal({
                   <input
                     className="input tracking-[0.2em]"
                     placeholder="Repeat PIN"
+                    aria-label="Repeat the new PIN"
                     type="password"
                     inputMode="numeric"
                     maxLength={8}

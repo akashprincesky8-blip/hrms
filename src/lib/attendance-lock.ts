@@ -7,6 +7,7 @@ import { startApproval } from "./approvals";
 import { permissionScope } from "./permissions";
 import { plantIdsFor } from "./plant-scope";
 import { currentMonth, monthEnd, monthStart } from "./utils";
+import { attendanceSuspensions } from "./attendance-suspension";
 
 /**
  * Monthly attendance lock.
@@ -26,7 +27,10 @@ import { currentMonth, monthEnd, monthStart } from "./utils";
  *
  * While LOCKED the database (migration 20261224010000_attendance_lock_guard)
  * refuses changes to AttendanceRecord, RegularizationRequest, LateAdjustment
- * and AttendanceCorrection rows of that month, except payroll's own writes.
+ * and AttendanceCorrection rows of that month, and (migration
+ * 20261229020000_attendance_ops) OvertimeLog and HourExtensionRequest rows,
+ * except payroll's own writes. Routes check `lockedAttendanceMonth` first to
+ * answer with a plain 409 before doing any work.
  *
  * Plant vs company rule: a month is locked EITHER company-wide OR plant by
  * plant, decided by the first period prepared for that month. A company-wide
@@ -153,15 +157,17 @@ async function serializeMonth(tx: Tx, companyId: string, month: string) {
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`hrms-attendance-period:${companyId}:${month}`}, 0))`;
 }
 
-export type ExceptionKind = "REGULARIZATION" | "LATE_ADJUSTMENT" | "LEAVE" | "OVERTIME" | "GATE_PASS" | "INCOMPLETE_PUNCH";
+export type ExceptionKind = "REGULARIZATION" | "LATE_ADJUSTMENT" | "LEAVE" | "OVERTIME" | "HOUR_EXTENSION" | "GATE_PASS" | "INCOMPLETE_PUNCH" | "SUSPENSION";
 
 export const EXCEPTION_LABELS: Record<ExceptionKind, string> = {
   REGULARIZATION: "Pending regularization",
   LATE_ADJUSTMENT: "Pending late adjustment",
   LEAVE: "Pending leave",
   OVERTIME: "Pending overtime",
+  HOUR_EXTENSION: "Pending hour extension",
   GATE_PASS: "Open gate pass",
   INCOMPLETE_PUNCH: "Incomplete punch",
+  SUSPENSION: "Attendance on a suspension day",
 };
 
 const EXCEPTION_LINKS: Record<ExceptionKind, string> = {
@@ -169,9 +175,14 @@ const EXCEPTION_LINKS: Record<ExceptionKind, string> = {
   LATE_ADJUSTMENT: "/attendance",
   LEAVE: "/leave",
   OVERTIME: "/overtime",
+  HOUR_EXTENSION: "/attendance",
   GATE_PASS: "/field",
   INCOMPLETE_PUNCH: "/attendance",
+  SUSPENSION: "/attendance/corrections",
 };
+
+/** Statuses that count a day as worked; a suspension day may not carry them. */
+export const WORKED_STATUSES = ["PRESENT", "LATE", "HALF_DAY"] as const;
 
 export interface ExceptionItem {
   kind: ExceptionKind;
@@ -194,9 +205,12 @@ const iso = (date: Date) => date.toISOString().slice(0, 10);
 
 /**
  * Everything that must be resolved before a month can be prepared or locked,
- * for the period's scope: pending regularizations, late adjustments, leave
- * and overtime, gate passes not closed, and punches with an IN and no OUT (or
- * the reverse). Mirrors the checks payroll itself refuses to run with.
+ * for the period's scope: pending regularizations, late adjustments, leave,
+ * overtime and hour extensions, gate passes not closed, punches with an IN
+ * and no OUT (or the reverse), and days of a disciplinary suspension that
+ * still carry punches or a worked status (payroll pays those days as
+ * suspension, so the register must not show them worked). Mirrors the checks
+ * payroll itself refuses to run with.
  */
 export async function collectExceptions(client: Client, companyId: string, month: string, locationId: string | null): Promise<ExceptionReport> {
   const { start, lastDay, end } = monthRange(month);
@@ -209,6 +223,7 @@ export async function collectExceptions(client: Client, companyId: string, month
   const lateWhere: Prisma.LateAdjustmentWhereInput = { status: "PENDING", date: days, attendance: { companyId, employee } };
   const leaveWhere: Prisma.LeaveRequestWhereInput = { status: "PENDING", startDate: { lte: end }, endDate: { gte: start }, employee };
   const otWhere: Prisma.OvertimeLogWhereInput = { companyId, status: { in: [...otStatuses] }, date: days, employee };
+  const extensionWhere: Prisma.HourExtensionRequestWhereInput = { companyId, status: "PENDING", date: days, employee };
   const passWhere: Prisma.GatePassWhereInput = { status: { in: ["PENDING", "APPROVED"] }, returnAt: null, date: days, attendance: { companyId, employee } };
   const punchWhere: Prisma.AttendanceRecordWhereInput = { companyId, date: days, employee, OR: [{ checkInAt: { not: null }, checkOutAt: null }, { checkInAt: null, checkOutAt: { not: null } }] };
 
@@ -218,16 +233,29 @@ export async function collectExceptions(client: Client, companyId: string, month
   const lates = await client.lateAdjustment.findMany({ where: lateWhere, select: { id: true, date: true, requestedMinutes: true, attendance: { select: { employee: { select: employeeSelect } } } }, orderBy: { date: "asc" }, take: LIST_LIMIT });
   const leaves = await client.leaveRequest.findMany({ where: leaveWhere, select: { id: true, startDate: true, endDate: true, days: true, employee: { select: employeeSelect } }, orderBy: { startDate: "asc" }, take: LIST_LIMIT });
   const overtime = await client.overtimeLog.findMany({ where: otWhere, select: { id: true, date: true, actualMinutes: true, status: true, employee: { select: employeeSelect } }, orderBy: { date: "asc" }, take: LIST_LIMIT });
+  const extensions = await client.hourExtensionRequest.findMany({ where: extensionWhere, select: { id: true, date: true, requestedMinutes: true, employee: { select: employeeSelect } }, orderBy: { date: "asc" }, take: LIST_LIMIT });
   const passes = await client.gatePass.findMany({ where: passWhere, select: { id: true, date: true, kind: true, status: true, exitAt: true, attendance: { select: { employee: { select: employeeSelect } } } }, orderBy: { date: "asc" }, take: LIST_LIMIT });
   const punches = await client.attendanceRecord.findMany({ where: punchWhere, select: { id: true, date: true, checkInAt: true, employee: { select: employeeSelect } }, orderBy: { date: "asc" }, take: LIST_LIMIT });
+  // Suspension days (company-wide list, then narrowed to the scope) that still
+  // carry punches or a worked status.
+  const suspensions = await attendanceSuspensions(client, { companyId, employeeId: null, companyWide: true, from: start, to: lastDay });
+  const suspendedIds = suspensions.suspendedEmployees.map((s) => s.employeeId);
+  const suspendedWorked = suspendedIds.length
+    ? (await client.attendanceRecord.findMany({
+      where: { companyId, date: days, employeeId: { in: suspendedIds }, employee, OR: [{ checkInAt: { not: null } }, { status: { in: [...WORKED_STATUSES] } }] },
+      select: { id: true, date: true, status: true, employeeId: true, employee: { select: employeeSelect } }, orderBy: { date: "asc" },
+    })).filter((r) => suspensions.isSuspended(r.employeeId, r.date))
+    : [];
   const total = (rows: unknown[], count: () => Promise<number>) => (rows.length < LIST_LIMIT ? Promise.resolve(rows.length) : count());
   const counts = [
     await total(regularizations, () => client.regularizationRequest.count({ where: regularizationWhere })),
     await total(lates, () => client.lateAdjustment.count({ where: lateWhere })),
     await total(leaves, () => client.leaveRequest.count({ where: leaveWhere })),
     await total(overtime, () => client.overtimeLog.count({ where: otWhere })),
+    await total(extensions, () => client.hourExtensionRequest.count({ where: extensionWhere })),
     await total(passes, () => client.gatePass.count({ where: passWhere })),
     await total(punches, () => client.attendanceRecord.count({ where: punchWhere })),
+    suspendedWorked.length,
   ];
 
   const item = (kind: ExceptionKind, id: string, who: EmployeeBrief, date: Date, detail: string): ExceptionItem => ({
@@ -239,17 +267,19 @@ export async function collectExceptions(client: Client, companyId: string, month
     ...lates.map((r) => item("LATE_ADJUSTMENT", r.id, r.attendance.employee, r.date, `${r.requestedMinutes} min requested`)),
     ...leaves.map((r) => item("LEAVE", r.id, r.employee, r.startDate, `${iso(r.startDate)} to ${iso(r.endDate)} (${String(r.days)} day(s))`)),
     ...overtime.map((r) => item("OVERTIME", r.id, r.employee, r.date, `${r.actualMinutes} min, ${r.status === "AUTO_DRAFT" ? "not submitted" : "awaiting approval"}`)),
+    ...extensions.map((r) => item("HOUR_EXTENSION", r.id, r.employee, r.date, `${r.requestedMinutes} min extra time awaiting review`)),
     ...passes.map((r) => item("GATE_PASS", r.id, r.attendance.employee, r.date, `${r.kind}: ${r.status === "PENDING" ? "awaiting approval" : r.exitAt ? "out, not returned" : "approved, not closed"}`)),
     ...punches.map((r) => item("INCOMPLETE_PUNCH", r.id, r.employee, r.date, r.checkInAt ? "IN without OUT" : "OUT without IN")),
+    ...suspendedWorked.slice(0, LIST_LIMIT).map((r) => item("SUSPENSION", r.id, r.employee, r.date, `Suspended, but marked ${r.status.toLowerCase().replace("_", " ")}; correct the day`)),
   ];
-  const [REGULARIZATION, LATE_ADJUSTMENT, LEAVE, OVERTIME, GATE_PASS, INCOMPLETE_PUNCH] = counts;
-  const byKind = { REGULARIZATION, LATE_ADJUSTMENT, LEAVE, OVERTIME, GATE_PASS, INCOMPLETE_PUNCH };
+  const [REGULARIZATION, LATE_ADJUSTMENT, LEAVE, OVERTIME, HOUR_EXTENSION, GATE_PASS, INCOMPLETE_PUNCH, SUSPENSION] = counts;
+  const byKind = { REGULARIZATION, LATE_ADJUSTMENT, LEAVE, OVERTIME, HOUR_EXTENSION, GATE_PASS, INCOMPLETE_PUNCH, SUSPENSION };
   return { items, counts: byKind, total: counts.reduce((sum, n) => sum + n, 0) };
 }
 
 /** "3 pending leave, 1 incomplete punch" */
-export function summarizeExceptions(counts: Record<ExceptionKind, number>): string {
-  return (Object.keys(counts) as ExceptionKind[]).filter((kind) => counts[kind] > 0).map((kind) => `${counts[kind]} × ${EXCEPTION_LABELS[kind].toLowerCase()}`).join(", ");
+export function summarizeExceptions(counts: Partial<Record<ExceptionKind, number>>): string {
+  return (Object.keys(counts) as ExceptionKind[]).filter((kind) => (counts[kind] ?? 0) > 0).map((kind) => `${counts[kind]} × ${EXCEPTION_LABELS[kind].toLowerCase()}`).join(", ");
 }
 
 /** A 409 that carries the exception list, so the API can return it. */
@@ -543,6 +573,34 @@ export async function applyUnlockOutcome(tx: Tx, request: ApprovalRequest, outco
     status: "HR_PREPARED", verificationsJson: [], lockedAt: null, lockedById: null, requestedAt: null, requestedById: null, unlockCount: { increment: 1 },
   });
   await recordTransition(tx, { period: updated, from: "LOCKED", to: "HR_PREPARED", action: "UNLOCKED", userId: actor.userId, reason: actor.comment, meta: { approvalRequestId: request.id, unlockCount: updated.unlockCount } });
+}
+
+// ---------------------------------------------------------------- row writes
+
+/**
+ * The month ("YYYY-MM") when an employee's day falls in a LOCKED attendance
+ * period (company-wide, or the employee's plant), else null. The same rule as
+ * the database guard; routes call it to refuse early with a clear message.
+ */
+export async function lockedAttendanceMonth(client: Pick<Tx, "employee" | "attendancePeriod">, companyId: string, employeeId: string, date: Date): Promise<string | null> {
+  const month = date.toISOString().slice(0, 7);
+  const employee = await client.employee.findFirst({ where: { id: employeeId, companyId }, select: { locationId: true } });
+  const locked = await client.attendancePeriod.findFirst({
+    where: { companyId, month, status: "LOCKED", OR: [{ locationId: null }, ...(employee?.locationId ? [{ locationId: employee.locationId }] : [])] },
+    select: { id: true },
+  });
+  return locked ? month : null;
+}
+
+/** The 409 text for a locked month (same wording as the API's mapping of the database refusal). */
+export function attendanceLockedMessage(month: string) {
+  return `Attendance for ${month} is locked. Ask HR to request an unlock first.`;
+}
+
+/** Throw 409 when the employee's day is in a locked attendance month. */
+export async function assertAttendanceOpen(client: Pick<Tx, "employee" | "attendancePeriod">, companyId: string, employeeId: string, date: Date) {
+  const month = await lockedAttendanceMonth(client, companyId, employeeId, date);
+  if (month) throw new ApiError(409, attendanceLockedMessage(month));
 }
 
 // ---------------------------------------------------------------- payroll

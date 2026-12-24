@@ -70,7 +70,7 @@ test.describe.serial("Invoices & Tally", () => {
     await page.getByRole("tab", { name: "Tally sync" }).click();
     // localhost:9000 is not running in the sandbox → the status card shows the
     // reachability verdict (refused / no listener / resolved-but-closed…).
-    await expect(page.getByText(/no listener|listening on|connection failed|could not reach|resolve/i).first()).toBeVisible();
+    await expect(page.getByText(/no listener|listening on|connection( to \S+)? failed|could not reach|resolve|not enabled/i).first()).toBeVisible();
     await expect(page.getByText(/pending voucher/i)).toBeVisible();
     // Masters/Vouchers XML export buttons exist
     await expect(page.getByRole("button", { name: /masters xml/i })).toBeVisible();

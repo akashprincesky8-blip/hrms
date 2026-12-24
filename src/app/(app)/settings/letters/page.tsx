@@ -78,7 +78,12 @@ export default function LetterTemplatesPage() {
     return res.warnings.length ? `Saved (version ${res.template.version}). Check these placeholders: ${res.warnings.join(", ")}` : `Saved (version ${res.template.version}).`;
   });
 
-  const remove = () => run(async () => {
+  const remove = () => {
+    if (!draft.id) return;
+    if (!window.confirm(`Delete template "${draft.name}"? A template already used for letters is deactivated instead.`)) return;
+    return removeConfirmed();
+  };
+  const removeConfirmed = () => run(async () => {
     if (!draft.id) return "";
     const res = await del<{ deleted: boolean; deactivated: boolean }>(`/api/letters/templates/${draft.id}`);
     await load();

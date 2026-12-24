@@ -128,8 +128,20 @@ async function main() {
   // Production mode refuses short/default session secrets, so a prod demo
   // gets a random per-run secret (sessions reset when the demo restarts).
   // It is for speed only — the seeded passwords make it unfit for real use.
+  // Production passkeys fail closed without WEBAUTHN_RP_ID; the demo (and the
+  // CI e2e run) is served on localhost, so that is its relying party.
   const serverEnv = prod
-    ? { ...process.env, NODE_ENV: "production", SESSION_SECRET: process.env.SESSION_SECRET?.length >= 32 ? process.env.SESSION_SECRET : randomBytes(48).toString("base64") }
+    ? {
+        ...process.env,
+        NODE_ENV: "production",
+        SESSION_SECRET: process.env.SESSION_SECRET?.length >= 32 ? process.env.SESSION_SECRET : randomBytes(48).toString("base64"),
+        WEBAUTHN_RP_ID: process.env.WEBAUTHN_RP_ID || "localhost",
+        // With an rpID set the expected origin defaults to https://<rpID>; the demo is plain http.
+        WEBAUTHN_ORIGIN: process.env.WEBAUTHN_ORIGIN || (process.env.WEBAUTHN_RP_ID ? undefined : `http://localhost:${process.env.PORT || 3000}`),
+        // The demo runs next to a local Tally (localhost:9000), which production
+        // mode otherwise refuses as a loopback target.
+        TALLY_ALLOW_LOOPBACK: process.env.TALLY_ALLOW_LOOPBACK || "true",
+      }
     : process.env;
   const dev = spawn(process.execPath, binArgs("next", [prod ? "start" : "dev"]), { stdio: "inherit", cwd: root, env: serverEnv });
 

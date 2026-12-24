@@ -2,19 +2,52 @@ import { z } from "zod";
 import { db } from "@/lib/db";
 import { ApiError, handle, issueMessage, jsonError, requireAuth } from "@/lib/api";
 import { getCompanySettings } from "@/lib/attendance";
-import { permissionScope } from "@/lib/permissions";
+import type { PermissionScope } from "@prisma/client";
+import { permissionScope, requirePermission, scopeAtLeast } from "@/lib/permissions";
 import { plantIdsFor } from "@/lib/plant-scope";
 import { monthSchema } from "@/lib/validation";
 import { currentMonth } from "@/lib/utils";
 import {
   PERIOD_STATUSES, PERIOD_STATUS_LABELS, EXCEPTION_LABELS, LockExceptionsError, canManagePeriod, collectExceptions, missingDepartments,
   payrollUnlockBlock, preparePeriod, readVerifications, requestLock, requestUnlock, requiredDepartments, scopeConflict, transitionError,
-  verifyCapacities, verifyDepartment,
+  verifyCapacities, verifyDepartment, type VerifyCapacity,
 } from "@/lib/attendance-lock";
 
 function previousMonth(month: string): string {
   const [y, m] = month.split("-").map(Number);
   return m === 1 ? `${y - 1}-12` : `${y}-${String(m - 1).padStart(2, "0")}`;
+}
+
+type Session = Awaited<ReturnType<typeof requireAuth>>;
+
+/**
+ * `attendance.verify` decides who may sign off a department other than as
+ * its head: signing for a manager's own team needs TEAM, signing on behalf
+ * (HR/Admin with attendance.lock) needs PLANT or COMPANY. Defaults (ADMIN/HR
+ * COMPANY, MANAGER TEAM) keep every sign-off that was possible before. A
+ * department head always signs their own department: that comes from
+ * Department.headEmployeeId, not from a role.
+ */
+function verifyAllowed(capacity: VerifyCapacity, scope: PermissionScope): boolean {
+  if (capacity === "HEAD") return true;
+  return scopeAtLeast(scope, capacity === "MANAGER" ? "TEAM" : "PLANT");
+}
+
+/**
+ * `attendance.unlock` for this scope, with the same plant rules as
+ * attendance.lock (canManagePeriod): the whole company needs COMPANY and no
+ * plant restriction; a plant needs access to that plant (PLANT = the user's
+ * own plant).
+ */
+async function unlockAllowed(session: Session, scope: PermissionScope, locationId: string | null): Promise<boolean> {
+  if (scope === "NONE") return false;
+  const plants = await plantIdsFor(session);
+  if (locationId === null) return scope === "COMPANY" && plants === null;
+  if (plants) return plants.includes(locationId);
+  if (scope === "COMPANY") return true;
+  if (scope !== "PLANT" || !session.employeeId) return false;
+  const own = await db.employee.findFirst({ where: { id: session.employeeId, companyId: session.companyId }, select: { locationId: true } });
+  return own?.locationId === locationId;
 }
 
 async function peopleNames(companyId: string, userIds: (string | null | undefined)[]) {
@@ -27,7 +60,8 @@ async function peopleNames(companyId: string, userIds: (string | null | undefine
 /**
  * The lock workflow for one month and scope (?month=YYYY-MM&locationId=<plant>;
  * no locationId = the whole company). Visible to holders of attendance.lock,
- * managers and department heads; people who can only sign off see the
+ * of attendance.verify at TEAM or wider (managers by default) and department
+ * heads; people who can only sign off see the
  * departments they may sign and those departments' exceptions.
  */
 export const GET = handle(async (req: Request) => {
@@ -40,9 +74,11 @@ export const GET = handle(async (req: Request) => {
   const month = parsedMonth.data;
   const locationId = url.searchParams.get("locationId")?.trim() || null;
 
-  const lockScope = await permissionScope(session, "attendance.lock");
+  const [lockScope, verifyScope, unlockScope] = await Promise.all([
+    permissionScope(session, "attendance.lock"), permissionScope(session, "attendance.verify"), permissionScope(session, "attendance.unlock"),
+  ]);
   const isHead = session.employeeId ? (await db.department.count({ where: { companyId, headEmployeeId: session.employeeId } })) > 0 : false;
-  if (lockScope === "NONE" && session.role !== "MANAGER" && !isHead) return jsonError("You do not have permission for this action", 403);
+  if (lockScope === "NONE" && !scopeAtLeast(verifyScope, "TEAM") && !isHead) return jsonError("You do not have permission for this action", 403);
 
   const allowedPlants = await plantIdsFor(session);
   const plants = await db.location.findMany({
@@ -51,6 +87,8 @@ export const GET = handle(async (req: Request) => {
   });
   const location = locationId ? await db.location.findFirst({ where: { id: locationId, companyId }, select: { id: true, name: true } }) : null;
   if (locationId && !location) return jsonError("Plant not found", 404);
+  // A user limited to some plants sees only those plants' periods.
+  if (locationId && allowedPlants && !allowedPlants.includes(locationId)) return jsonError("You do not have access to that plant", 403);
 
   const canManage = await canManagePeriod(session, locationId);
   const [period, monthPeriods, departments, payroll, lockSetting] = await Promise.all([
@@ -60,7 +98,8 @@ export const GET = handle(async (req: Request) => {
     db.payrollRun.findUnique({ where: { companyId_month: { companyId, month } }, select: { status: true, approvedAt: true, paidAt: true } }),
     db.companySettings.findUnique({ where: { companyId }, select: { attendanceLockRequired: true } }),
   ]);
-  const capacities = await verifyCapacities(db, session, month, locationId, departments, canManage);
+  const capacities = new Map([...(await verifyCapacities(db, session, month, locationId, departments, canManage))].filter(([, capacity]) => verifyAllowed(capacity, verifyScope)));
+  const canUnlock = canManage && (await unlockAllowed(session, unlockScope, locationId));
   const visibleDepartments = canManage ? departments : departments.filter((d) => capacities.has(d.id));
   const visibleIds = new Set(visibleDepartments.map((d) => d.id));
   const exceptions = canManage || visibleDepartments.length ? await collectExceptions(db, companyId, month, locationId) : null;
@@ -127,7 +166,7 @@ export const GET = handle(async (req: Request) => {
     can: {
       prepare: canManage && !transitionError("prepare", status) && !(period ? null : scopeConflict(locationId, monthPeriods, month)),
       requestLock: canManage && !transitionError("request-lock", status) && missing.length === 0,
-      requestUnlock: canManage && !transitionError("request-unlock", status) && !pendingUnlock && !payrollUnlockBlock(payroll, month),
+      requestUnlock: canUnlock && !transitionError("request-unlock", status) && !pendingUnlock && !payrollUnlockBlock(payroll, month),
     },
     unlockBlockedBy: status === "LOCKED" ? payrollUnlockBlock(payroll, month) : null,
     events: (period?.events ?? []).map((e) => ({
@@ -145,7 +184,11 @@ const actionSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("request-unlock"), ...target, reason: z.string().trim().min(10, "Give a reason of at least 10 characters for unlocking").max(500) }),
 ]);
 
-/** Workflow actions: prepare, verify (department sign-off), request-lock, request-unlock. */
+/**
+ * Workflow actions: prepare, verify (department sign-off, attendance.verify
+ * unless signing as the department head), request-lock, request-unlock
+ * (attendance.unlock in addition to attendance.lock).
+ */
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth();
   const parsed = actionSchema.safeParse(await req.json().catch(() => null));
@@ -155,12 +198,26 @@ export const POST = handle(async (req: Request) => {
     switch (body.action) {
       case "prepare":
         return Response.json({ period: await preparePeriod(session, body) });
-      case "verify":
+      case "verify": {
+        // attendance.verify (see verifyAllowed); the lock library still
+        // checks the capacity itself inside its transaction.
+        const departments = await requiredDepartments(db, session.companyId, body.month, body.locationId);
+        const dept = departments.find((d) => d.id === body.departmentId);
+        if (dept) {
+          const capacity = (await verifyCapacities(db, session, body.month, body.locationId, [dept], await canManagePeriod(session, body.locationId))).get(dept.id);
+          if (capacity && capacity !== "HEAD") await requirePermission(session, "attendance.verify", capacity === "MANAGER" ? "TEAM" : "PLANT");
+        }
         return Response.json({ period: await verifyDepartment(session, body) });
+      }
       case "request-lock":
         return Response.json(await requestLock(session, body));
-      case "request-unlock":
+      case "request-unlock": {
+        const scope = await requirePermission(session, "attendance.unlock", "PLANT");
+        if (!(await unlockAllowed(session, scope, body.locationId))) {
+          throw new ApiError(403, body.locationId ? "You cannot request an attendance unlock for this plant" : "You cannot request an attendance unlock for the whole company");
+        }
         return Response.json(await requestUnlock(session, body));
+      }
     }
   } catch (error) {
     if (error instanceof LockExceptionsError) return Response.json({ error: error.message, exceptions: error.exceptions }, { status: error.status });

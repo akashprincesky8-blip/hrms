@@ -2,6 +2,7 @@ import type { Prisma, PrismaClient } from "@prisma/client";
 import { ApiError } from "./errors";
 import { getCompanySettings } from "./attendance";
 import { ruleFor, type TdsPayload } from "./statutory-rules";
+import { NON_TAXABLE_LINES, taxableGrossOfLines } from "./payroll/taxable";
 
 /**
  * Income tax on salary (TDS u/s 192): rule resolution and the arithmetic.
@@ -45,6 +46,12 @@ export interface TaxRuleSet {
   surchargeSlabs?: { above: number; rate: number }[];
   /** Allowed sections: a number is the yearly limit, true = no limit, false/absent = not allowed. */
   sectionCaps?: Record<string, number | boolean>;
+  /**
+   * Professional tax deductible u/s 16(iii) in the year: a number = the most
+   * allowed, null = not deductible, undefined = the default (see
+   * professionalTaxAllowance).
+   */
+  professionalTaxCap?: number | null;
   source: string;
 }
 
@@ -118,6 +125,7 @@ function fromPayload(payload: TdsPayload, source: string): TaxRuleSet {
     cessRate: payload.cessRate,
     surchargeSlabs: payload.surchargeSlabs.map((s) => ({ above: s.above, rate: s.rate })),
     sectionCaps: Object.fromEntries(payload.sectionCaps.map((c) => [c.section, c.limit === null ? true : c.limit])),
+    ...(payload.professionalTaxCap !== undefined ? { professionalTaxCap: payload.professionalTaxCap } : {}),
     source,
   };
 }
@@ -174,6 +182,37 @@ export function allowedDeductions(rules: TaxRuleSet, items: { section: string; a
     total += bySection[section];
   }
   return { total, bySection };
+}
+
+/**
+ * Documented company default for the professional tax deduction u/s 16(iii)
+ * under the old regime when the published TDS rule does not state one
+ * (`professionalTaxCap`): 2,500 a year, the most a state may levy under
+ * Article 276(2) of the Constitution. Enter `professionalTaxCap` on the rule
+ * to use a different figure. The new regime (section 115BAC) allows no such
+ * deduction unless its rule says otherwise.
+ */
+export const DEFAULT_PT_DEDUCTION_CAP = 2500;
+
+/** Professional tax deductible from salary for the year under a rule. */
+export function professionalTaxAllowance(rules: TaxRuleSet, professionalTaxPaid: number): number {
+  const cap = rules.professionalTaxCap === undefined ? (rules.regime === "OLD" ? DEFAULT_PT_DEDUCTION_CAP : 0) : rules.professionalTaxCap ?? 0;
+  return rupee(Math.min(Math.max(0, Number(professionalTaxPaid) || 0), Math.max(0, cap)));
+}
+
+/**
+ * Everything that reduces taxable salary besides the standard deduction:
+ * the declared/verified items the rule allows, the employee PF contribution
+ * deducted by payroll (added to section 80C before the 80C limit, so it only
+ * counts where the rule allows 80C) and professional tax u/s 16(iii).
+ */
+export function salaryDeductions(rules: TaxRuleSet, input: { items: { section: string; amount: number }[]; employeePf?: number; professionalTax?: number }): {
+  total: number; bySection: Record<string, number>; professionalTax: number; employeePf: number;
+} {
+  const employeePf = Math.max(0, Number(input.employeePf) || 0);
+  const allowed = allowedDeductions(rules, employeePf > 0 ? [...input.items, { section: "80C", amount: employeePf }] : input.items);
+  const professionalTax = professionalTaxAllowance(rules, input.professionalTax ?? 0);
+  return { total: allowed.total + professionalTax, bySection: allowed.bySection, professionalTax, employeePf: rupee(employeePf) };
 }
 
 function slabTax(rules: TaxRuleSet, income: number): number {
@@ -304,6 +343,76 @@ export function countedItems(declaration: { status: string; itemsJson: Prisma.Js
   return [];
 }
 
+type DeclarationRow = { id?: string; regime: TaxRegimeName; status: string; itemsJson: Prisma.JsonValue; previousEmployerJson: Prisma.JsonValue | null };
+
+export interface DeclarationBasis {
+  regime: TaxRegimeName;
+  /** SUBMITTED or VERIFIED now. */
+  counts: boolean;
+  items: { section: string; amount: number }[];
+  previous: PreviousEmployer | null;
+  basis: string;
+}
+
+/**
+ * Regime and amounts that count for tax.
+ *  - SUBMITTED / VERIFIED: the declaration's regime; declared (SUBMITTED) or
+ *    verified (VERIFIED) amounts; the previous employer's figures.
+ *  - Reopened or sent back after an earlier submission (`lastCounted` is the
+ *    regime of the last SUBMITTED or VERIFIED version): that regime is kept,
+ *    so a reopen never flips the employee to the new regime mid-year; only
+ *    amounts HR verified earlier and that are still on the declaration count;
+ *    unverified amounts and previous-employer figures are dropped until it is
+ *    submitted again.
+ *  - Otherwise (no declaration, or never submitted): the new regime, nothing.
+ */
+export function declarationBasis(declaration: DeclarationRow | null, lastCounted: TaxRegimeName | null = null): DeclarationBasis {
+  if (!declaration) return { regime: "NEW", counts: false, items: [], previous: null, basis: "no declaration (new regime by default)" };
+  if (declaration.status === "SUBMITTED" || declaration.status === "VERIFIED") {
+    return {
+      regime: declaration.regime, counts: true, items: countedItems(declaration), previous: readPreviousEmployer(declaration.previousEmployerJson),
+      basis: declaration.status === "VERIFIED" ? "verified declaration" : "submitted declaration (not yet verified)",
+    };
+  }
+  const status = declaration.status.toLowerCase();
+  if (lastCounted) {
+    const items = readItems(declaration.itemsJson).filter((i) => i.verified != null).map((i) => ({ section: i.section, amount: i.verified ?? 0 }));
+    return { regime: lastCounted, counts: false, items, previous: null, basis: `${status} declaration: regime of the last submitted declaration kept (${lastCounted}); only amounts verified earlier count until it is submitted again` };
+  }
+  return { regime: "NEW", counts: false, items: [], previous: null, basis: `${status} declaration ignored (new regime by default)` };
+}
+
+/** Audit actions that record a declaration's regime when it counted. */
+const COUNTED_ACTIONS = ["TAX_DECLARATION_SUBMITTED", "TAX_DECLARATION_VERIFIED"];
+
+/**
+ * Regime of the last SUBMITTED or VERIFIED version of each declaration, from
+ * the declaration audit trail (meta.new.regime of the submit / verify
+ * entries). Only declarations that do not count now need it; one query.
+ */
+export async function lastCountedRegimes(client: Pick<Db, "auditLog">, companyId: string, declarations: (DeclarationRow & { id?: string })[]): Promise<Map<string, TaxRegimeName>> {
+  const ids = declarations.filter((d) => d.id && d.status !== "SUBMITTED" && d.status !== "VERIFIED").map((d) => d.id!);
+  const out = new Map<string, TaxRegimeName>();
+  if (!ids.length) return out;
+  const rows = await client.auditLog.findMany({
+    where: { companyId, entity: "TaxDeclaration", entityId: { in: ids }, action: { in: COUNTED_ACTIONS } },
+    select: { entityId: true, metaJson: true }, orderBy: { createdAt: "desc" },
+  });
+  for (const row of rows) {
+    if (!row.entityId || out.has(row.entityId)) continue;
+    const regime = (row.metaJson as { new?: { regime?: unknown } } | null)?.new?.regime;
+    if (regime === "OLD" || regime === "NEW") out.set(row.entityId, regime);
+  }
+  return out;
+}
+
+/** declarationBasis for one declaration, reading its audit trail when needed. */
+export async function loadDeclarationBasis(client: Pick<Db, "auditLog">, companyId: string, declaration: DeclarationRow | null): Promise<DeclarationBasis> {
+  if (!declaration) return declarationBasis(null);
+  const last = declaration.id ? (await lastCountedRegimes(client, companyId, [declaration])).get(declaration.id) ?? null : null;
+  return declarationBasis(declaration, last);
+}
+
 type Line = { code?: unknown; type?: unknown; amount?: unknown };
 function linesOf(componentsJson: Prisma.JsonValue): Line[] {
   const lines = (componentsJson as { lines?: unknown } | null)?.lines;
@@ -313,9 +422,16 @@ function lineAmount(componentsJson: Prisma.JsonValue, code: string): number {
   return linesOf(componentsJson).filter((l) => l?.code === code).reduce((sum, l) => sum + (Number(l.amount) || 0), 0);
 }
 
-/** Taxable salary on a payslip: gross earnings less the loss-of-pay deduction line. */
+/** Lines that reduce taxable salary (defined in src/lib/payroll/taxable.ts, shared with computePayroll). */
+export { NON_TAXABLE_LINES };
+
+/** Taxable salary on a payslip: gross earnings less the lines in NON_TAXABLE_LINES. */
 export function payslipTaxableGross(slip: { grossEarnings: Prisma.Decimal | number | string; componentsJson: Prisma.JsonValue }): number {
-  return Math.max(0, Number(slip.grossEarnings) - lineAmount(slip.componentsJson, "LOP"));
+  return taxableGrossOfLines(Number(slip.grossEarnings), linesOf(slip.componentsJson));
+}
+/** Employee PF and professional tax deducted on a payslip (for section 80C and 16(iii)). */
+export function payslipPfAndPt(slip: { componentsJson: Prisma.JsonValue }): { pf: number; pt: number } {
+  return { pf: lineAmount(slip.componentsJson, "PF"), pt: lineAmount(slip.componentsJson, "PT") };
 }
 /** TDS deducted on a payslip (its TDS deduction line). */
 export function payslipTds(slip: { componentsJson: Prisma.JsonValue }): number {
@@ -339,12 +455,13 @@ export async function fyPayslips(tx: Db, companyId: string, employeeId: string, 
 }
 
 /**
- * Everything payroll needs for an employee's TDS in `month`: the regime
- * (from a SUBMITTED or VERIFIED declaration; NEW otherwise), the deductions the
- * regime's rule allows (verified amounts when VERIFIED, declared amounts when
- * SUBMITTED, none otherwise), the previous employer's income and TDS from that
- * declaration, and year-to-date taxable gross and TDS from payslips of
- * completed/approved runs of the financial year before `month`.
+ * Everything payroll needs for an employee's TDS in `month`: the regime and
+ * counted amounts (declarationBasis: a SUBMITTED or VERIFIED declaration, or
+ * the regime of the last submitted one after a reopen; NEW otherwise), the
+ * deductions the regime's rule allows for those items, the previous
+ * employer's income and TDS, and year-to-date taxable gross, TDS, employee
+ * PF and professional tax from payslips of completed/approved runs of the
+ * financial year before `month`.
  *
  * `rules` is null when the regime has no rule (OLD without a published rule):
  * the caller must refuse to compute and show `source`.
@@ -353,10 +470,13 @@ export async function employeeTaxContext(tx: Db, companyId: string, employeeId: 
   regime: TaxRegimeName;
   declarationStatus: string | null;
   deductions: number;
+  items: { section: string; amount: number }[];
   previousEmployerIncome: number;
   previousEmployerTds: number;
   ytdGross: number;
   ytdTds: number;
+  ytdPf: number;
+  ytdPt: number;
   source: string;
   fy: string;
   rules: TaxRuleSet | null;
@@ -364,27 +484,25 @@ export async function employeeTaxContext(tx: Db, companyId: string, employeeId: 
   const fy = fyOf(month);
   const declaration = await tx.taxDeclaration.findFirst({
     where: { companyId, employeeId, fy },
-    select: { regime: true, status: true, itemsJson: true, previousEmployerJson: true },
+    select: { id: true, regime: true, status: true, itemsJson: true, previousEmployerJson: true },
   });
-  const counts = declaration && (declaration.status === "SUBMITTED" || declaration.status === "VERIFIED");
-  const regime: TaxRegimeName = counts ? declaration.regime : "NEW";
-  const rules = await taxRulesFor(tx, companyId, fy, regime);
-  const deductions = rules ? allowedDeductions(rules, countedItems(declaration)).total : 0;
-  const previous = counts ? readPreviousEmployer(declaration.previousEmployerJson) : null;
+  const basis = await loadDeclarationBasis(tx, companyId, declaration);
+  const rules = await taxRulesFor(tx, companyId, fy, basis.regime);
+  const deductions = rules ? allowedDeductions(rules, basis.items).total : 0;
   const slips = await fyPayslips(tx, companyId, employeeId, fy, month);
-  const basis = !declaration ? "no declaration (new regime by default)"
-    : declaration.status === "VERIFIED" ? "verified declaration"
-      : declaration.status === "SUBMITTED" ? "submitted declaration (not yet verified)"
-        : `${declaration.status.toLowerCase()} declaration ignored (new regime by default)`;
+  const sum = (f: (s: (typeof slips)[number]) => number) => Math.round(slips.reduce((total, s) => total + f(s), 0) * 100) / 100;
   return {
-    regime,
+    regime: basis.regime,
     declarationStatus: declaration?.status ?? null,
     deductions,
-    previousEmployerIncome: previous?.income ?? 0,
-    previousEmployerTds: previous?.tds ?? 0,
-    ytdGross: Math.round(slips.reduce((sum, s) => sum + payslipTaxableGross(s), 0) * 100) / 100,
-    ytdTds: Math.round(slips.reduce((sum, s) => sum + payslipTds(s), 0) * 100) / 100,
-    source: rules ? `${rules.source}; ${basis}` : `${missingRuleMessage(fy, regime)} (${basis})`,
+    items: basis.items,
+    previousEmployerIncome: basis.previous?.income ?? 0,
+    previousEmployerTds: basis.previous?.tds ?? 0,
+    ytdGross: sum(payslipTaxableGross),
+    ytdTds: sum(payslipTds),
+    ytdPf: sum((s) => payslipPfAndPt(s).pf),
+    ytdPt: sum((s) => payslipPfAndPt(s).pt),
+    source: rules ? `${rules.source}; ${basis.basis}` : `${missingRuleMessage(fy, basis.regime)} (${basis.basis})`,
     fy,
     rules,
   };

@@ -42,7 +42,12 @@ Most HR software is built for offices first and factories later. **Nypun HRMS st
 | **Payroll** | Monthly payroll run: salary structure components, OT pay at the applied multiplier, late-arrival deductions, LOP, India statutory deductions (PF, ESI, PT, TDS estimate) or global mode, HR/Admin payslip viewer, independent approval, payment records and Tally journal XML |
 | **Invoices & Tally** | GST sales invoicing with server-computed totals (proportional discount allocation, CGST+SGST vs IGST by GSTIN state, rupee round-off), GST tax-invoice PDF with amount in words, client ledger masters, Tally Prime 2.0/2.1 + ERP 9 XML exports and direct push to the Tally XML/HTTP server with SSRF-safe connection handling (see [docs/INTEGRATIONS.md](./docs/INTEGRATIONS.md)) |
 | **Employees** | Full master data: org (departments, designations, locations), statutory IDs (PAN/UAN/PF/ESI), bank details, employment types, login accounts, profile viewer, status management with soft-exit (history preserved), CSV export |
-| **Reports** | Attendance summary, late-arrival analysis, overtime analysis — per employee, per month, CSV export |
+| **Reports** | Attendance summary, late-arrival analysis, overtime analysis — per employee, per month, CSV export. **Report builder**: ad-hoc and saved reports over whitelisted datasets, always scoped to the runner's permissions, scheduled delivery as per-recipient snapshots |
+| **Control tower** | Live management tiles (workforce, attendance, approvals, payroll, PF/ESI/PT returns, compliance and expiries) per plant |
+| **People operations** | Recruitment (requisition → offer → employee), performance cycles, training & skills with certificate expiry, assets, disciplinary cases, letters from templates, encrypted documents, resignation & exit, full & final |
+| **Pay operations** | Increments, salary holds, leave encashment, insurance & benefits, canteen, tax declarations, TDS register and Form 16, statutory rules and PF ECR / ESI / PT returns (whole company or per establishment) |
+| **Plant & safety** | Visitor and vehicle passes, safety incident register, client sites and gate passes, punch machines, face kiosk and code + PIN terminal |
+| **Approvals & scheduler** | Configurable multi-step approval policies with delegation and SLA escalation; cron-driven jobs for reminders, device health, expiry alerts, approval SLA, scheduled reports, leave year end and comp-off expiry ([docs/SCHEDULER.md](./docs/SCHEDULER.md)) |
 | **Dashboard** | Today's present / late / leave / absent counts, 14-day attendance trend, OT hours, pending approvals with one-click review, announcements, next holiday |
 | **Admin console** | Settings for company profile, week-off, OT engine, late engine; manage departments, designations, holiday calendar and dashboard announcements; payslip print / save-as-PDF; payroll & employee CSV export |
 | **Platform** | Role-based access (Admin / HR / Manager / Employee), JWT sessions in httpOnly cookies, login rate limiting (10 attempts / 5 min), route-level error boundary + 404, audit-log data model, multi-company data model, Docker + CI |
@@ -99,8 +104,9 @@ Music in the tutorial and teaser: Sascha Ende, ende.app (CC BY 4.0).
 ```bash
 printf 'SESSION_SECRET=%s\nPOSTGRES_PASSWORD=%s\n' "$(openssl rand -base64 48)" "$(openssl rand -hex 24)" > .env   # hex: the password goes into DATABASE_URL unencoded
 docker compose up --build
-# optional demo data (never seed production):
-docker compose run --rm migrate npx prisma db seed
+# optional demo data for a throwaway evaluation stack only (never real data);
+# the container runs NODE_ENV=production, so the seed needs ALLOW_DEMO_SEED:
+docker compose run --rm -e ALLOW_DEMO_SEED=true migrate npx prisma db seed
 ```
 
 ### Option 3 — Manual
@@ -192,8 +198,8 @@ The engines are pure functions ([`src/lib/rules.ts`](./src/lib/rules.ts)) covere
 
 ## Module matrix
 
-- ✅ **Implemented** — Auth & RBAC, Platform administration (multi-organization), Employees, Attendance (late + geo, shared code/PIN terminal, face kiosk, passkeys), Overtime engine & extra-hour requests, Shifts & roster, Leave, Payroll (PF/ESI/PT/TDS, compensation versions, Tally journals), Full & final settlement with gratuity, **Invoices & Tally ERP integration**, Contractors & labour providers, Field operations, Expense claims & finance, Documents, Announcements & notifications, HR tasks, Reports, Dashboard, Settings & rule engines, PWA
-- 🔜 **On the roadmap** (data model already in `schema.prisma`) — Recruitment, Performance (goals/KRA/appraisals), Skills matrix & training, Asset management, Safety (incidents/PPE), Hindi localization, biometric device sync, WhatsApp notifications, offline punch queue
+- ✅ **Implemented** — Auth & RBAC with per-company permission overrides, Platform administration (multi-organization), Employees & org chart, Attendance (late + geo, attendance lock, corrections, punch machines, shared code/PIN terminal, face kiosk with server-side matching, passkeys), Overtime engine & extra-hour requests, Shifts & roster, Leave (monthly accrual, sandwich rule, comp-off credits, encashment), Payroll (PF/ESI/PT/TDS, compensation versions, increments, salary holds, Tally journals), Statutory rules & PF/ESI/PT returns, Tax declarations / TDS register / Form 16, Full & final settlement with gratuity, **Invoices & Tally ERP integration**, Contractors & labour providers, Field operations, Visitors & vehicles, Safety incidents, Recruitment, Performance, Training & skills, Assets, Disciplinary, Letters, Insurance & benefits, Canteen, Expense claims & finance, Documents & expiry alerts, Approvals engine, Announcements & notifications, HR tasks, Reports & report builder, Control tower, Scheduler jobs, Dashboard, Settings & rule engines, PWA
+- 🔜 **On the roadmap** — PPE stock, Hindi localization, biometric device sync, WhatsApp notifications, offline punch queue
 
 Full details: [docs/MODULES.md](./docs/MODULES.md) · Phased plan: [docs/ROADMAP.md](./docs/ROADMAP.md)
 
@@ -207,6 +213,11 @@ Full details: [docs/MODULES.md](./docs/MODULES.md) · Phased plan: [docs/ROADMAP
 | [docs/API.md](./docs/API.md) | REST endpoint reference |
 | [docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md) | Demo, Docker, Vercel, self-host, production checklist |
 | [docs/INTEGRATIONS.md](./docs/INTEGRATIONS.md) | Tally ERP connection, GST invoicing workflow, XML formats, safety model |
+| [docs/PAYROLL_RULES.md](./docs/PAYROLL_RULES.md) | Attendance and payroll operating guide, behaviour notes and compliance boundary |
+| [docs/STATUTORY_FILES.md](./docs/STATUTORY_FILES.md) | PF ECR, ESI, PT and LWF return files |
+| [docs/SCHEDULER.md](./docs/SCHEDULER.md) | Scheduled jobs, `/api/cron/run`, `CRON_SECRET` |
+| [docs/DEVICES.md](./docs/DEVICES.md) | Punch machines, face kiosk and shared terminal |
+| [docs/PLATFORM_ADMIN.md](./docs/PLATFORM_ADMIN.md) | Platform administration (organizations, modules) |
 | [CONTRIBUTING.md](./CONTRIBUTING.md) | Dev setup and conventions |
 
 ## License

@@ -125,6 +125,22 @@ describe("employee lifecycle", () => {
     expect((await exit((await person()).id)).status).toBe(403);
   });
 
+  it("runs the exit cleanup on a direct exit (PATCH and DELETE): leave after the last day is cancelled", async () => {
+    const type = await shared.db.leaveType.create({ data: { companyId: "c", name: "Casual", code: `CL${++seq}` } });
+    const later = addCalendarDays(today, 5);
+    const leaveFor = (employeeId: string) => shared.db.leaveRequest.create({ data: { employeeId, leaveTypeId: type.id, startDate: later, endDate: later, days: 1, reason: "Trip", status: "PENDING" } });
+    const viaPatch = await person();
+    const patchLeave = await leaveFor(viaPatch.id);
+    expect((await patch(viaPatch.id, { status: "EXITED" })).status).toBe(200);
+    const viaDelete = await person();
+    const deleteLeave = await leaveFor(viaDelete.id);
+    expect((await exit(viaDelete.id)).status).toBe(200);
+    for (const id of [patchLeave.id, deleteLeave.id]) {
+      expect((await shared.db.leaveRequest.findUniqueOrThrow({ where: { id } })).status).toBe("CANCELLED");
+      expect(await shared.db.auditLog.count({ where: { entityId: id, action: "LEAVE_CANCELLED_ON_EXIT" } })).toBe(1);
+    }
+  });
+
   it("refuses a rehire while a settlement is pending or approved", async () => {
     const leaver = await person();
     expect((await exit(leaver.id, { lastWorkingDay: "2024-06-30" })).status).toBe(200);

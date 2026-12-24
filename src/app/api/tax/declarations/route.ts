@@ -86,7 +86,7 @@ export const GET = handle(async (req) => {
     if (!row) return jsonError("Declaration not found", 404);
     if (row.employeeId !== session.employeeId) await assertVerifiable(session, row.employeeId);
     const docs = readItems(row.itemsJson).map((i) => i.documentId).filter((v): v is string => !!v);
-    const found = docs.length ? await db.document.findMany({ where: { id: { in: docs }, employeeId: row.employeeId }, select: { id: true, category: true, mime: true, uploadedAt: true } }) : [];
+    const found = docs.length ? await db.document.findMany({ where: { id: { in: docs }, companyId: session.companyId, ownerKind: "EMPLOYEE", employeeId: row.employeeId }, select: { id: true, category: true, mime: true, uploadedAt: true } }) : [];
     // Self view: an unreleased Form 16 Part A attached earlier must not be listed back to the employee.
     const hidden = canVerify ? new Set<string>() : await hiddenFromEmployee(db, found);
     const documents = found.filter((d) => !hidden.has(d.id));
@@ -125,7 +125,10 @@ export const GET = handle(async (req) => {
   const previous = declaration ? readPreviousEmployer(declaration.previousEmployerJson) : null;
   const gross = await projectedGross(db, session.companyId, employee, fy, today);
   const amounts = items.map((i) => ({ section: i.section, amount: declaration?.status === "VERIFIED" ? i.verified ?? 0 : i.declared }));
-  const projectionInput = { projectedAnnualGross: gross.projectedAnnualGross, items: amounts, previousEmployerIncome: previous?.income ?? 0, previousEmployerTds: previous?.tds ?? 0, tdsSoFar: gross.ytdTds };
+  const projectionInput = {
+    projectedAnnualGross: gross.projectedAnnualGross, items: amounts, previousEmployerIncome: previous?.income ?? 0, previousEmployerTds: previous?.tds ?? 0, tdsSoFar: gross.ytdTds,
+    employeePf: gross.projectedPf, professionalTax: gross.projectedPt,
+  };
   const ended = fyEnded(fy, today);
   return Response.json({
     fy, current, fyOptions: [shiftFy(current, -1), current, shiftFy(current, 1)],
@@ -136,7 +139,7 @@ export const GET = handle(async (req) => {
     sections: TAX_SECTIONS.map((value) => ({ value, label: TAX_SECTION_LABELS[value] })),
     allowed: { OLD: rules.OLD?.sectionCaps ?? null, NEW: rules.NEW?.sectionCaps ?? null },
     estimate: {
-      note: "Estimate only: salary for the months not yet paid is projected from your current monthly gross, and deductions use the amounts on this declaration. Actual TDS is computed by payroll every month.",
+      note: "Estimate only: salary for the months not yet paid is projected from your current monthly gross salary, and deductions use the amounts on this declaration plus the PF and professional tax payroll deducts (where the regime allows them). Actual TDS is computed by payroll every month.",
       paidMonths: gross.slips.length, projectedMonths: gross.futureMonths,
       OLD: projectRegime(rules.OLD, "OLD", fy, projectionInput),
       NEW: projectRegime(rules.NEW, "NEW", fy, projectionInput),

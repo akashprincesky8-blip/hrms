@@ -1,0 +1,16 @@
+-- Contractors / finance audit fixes (SQL only; schema.prisma unchanged).
+--
+-- Audit D12: "SupplierInvoice" carried the payroll period guard trigger, but
+-- hrms_guard_period_row() resolves the company through an "employeeId"
+-- column, which supplier invoices do not have. The company therefore always
+-- resolved to NULL and hrms_check_period() returned at once: the trigger never
+-- guarded anything and only added a row lookup to every write. Supplier
+-- invoices are not payroll inputs (approval needs the month's payroll to
+-- exist already), so the trigger is dropped rather than repaired.
+--
+-- Duplicate approvals (audit M12) are refused by the application inside a
+-- Serializable transaction (src/app/api/contractors/invoices/route.ts): a
+-- second invoice for the same provider and month is approved only when the
+-- reviewer marks it supplementary, so no unique index is added here (a
+-- supplementary invoice is legitimate and existing data may hold one).
+DROP TRIGGER IF EXISTS invoice_period_guard ON "SupplierInvoice";

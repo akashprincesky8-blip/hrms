@@ -1,13 +1,18 @@
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
+import { requirePermission } from "@/lib/permissions";
 import { parsePagination, paginationMeta } from "@/lib/validation";
 
 /**
- * GET: this company's audit trail (ADMIN only), newest first.
+ * GET: this company's audit trail, newest first, for holders of
+ * `audit.view` (default: ADMIN only; a company may grant it to other roles
+ * in Settings > Permissions). The log is company-wide, so the permission is
+ * on/off (COMPANY).
  * Supports ?entity=, ?action=, ?userId= filters plus page/pageSize.
  */
 export const GET = handle(async (req: Request) => {
-  const session = await requireAuth(["ADMIN"]);
+  const session = await requireAuth();
+  await requirePermission(session, "audit.view", "COMPANY");
   const url = new URL(req.url);
   const pagination = parsePagination(url, { defaultPageSize: 50, maxPageSize: 200 });
   if (!pagination) return jsonError("page and pageSize must be positive integers (pageSize ≤ 200)");

@@ -6,7 +6,7 @@ import { dateOnlySchema } from "@/lib/validation";
 import { plantIdsFor } from "@/lib/plant-scope";
 import { lifecycleMap, OPEN_STAGES } from "@/lib/lifecycle";
 import { createSeparation, HR_TYPES, noticeDaysPending, noticesOf, shortfallOf, TYPE_LABELS } from "@/lib/handlers/separation";
-import { employeeSelect, isHr, visibleEmployees } from "./_lib";
+import { employeeSelect, employeesFor, isHr, visibleEmployees } from "./_lib";
 
 const STAGES = ["REQUESTED", "NOTICE", "RELIEVED", "CLOSED", "WITHDRAWN"] as const;
 const TYPES = ["RESIGNATION", "TERMINATION", "RETIREMENT", "ABSCONDING", "END_OF_CONTRACT", "DEATH", "MUTUAL"] as const;
@@ -90,14 +90,15 @@ export const POST = handle(async (req) => {
   const parsed = createSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Check the separation details"));
   const d = parsed.data;
-  const session = await requireAuth(d.action === "resign" ? ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] : ["ADMIN", "HR"]);
+  const session = await requireAuth(["ADMIN", "HR", "MANAGER", "EMPLOYEE"]);
   let employeeId: string;
   if (d.action === "resign") {
     if (!session.employeeId) return jsonError("Your login is not linked to an employee record", 403);
     employeeId = session.employeeId;
   } else {
-    // HR acts only on employees of their plants.
-    const visible = await db.employee.findFirst({ where: { AND: [{ id: d.employeeId }, await visibleEmployees(session)] }, select: { id: true } });
+    // Needs separations.initiate / separations.absconding covering the employee (scope + plants).
+    const scope = await employeesFor(session, d.action === "absconding" ? "separations.absconding" : "separations.initiate");
+    const visible = await db.employee.findFirst({ where: { AND: [{ id: d.employeeId }, scope] }, select: { id: true } });
     if (!visible) return jsonError("Employee not found", 404);
     employeeId = visible.id;
   }

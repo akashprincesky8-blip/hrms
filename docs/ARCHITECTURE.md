@@ -28,6 +28,7 @@ Nypun HRMS is a single Next.js application (App Router) that serves both the use
 
 - **Sessions**: email + password (bcrypt hash) → signed JWT (`jose`, HS256) stored in an `httpOnly`, `sameSite=lax` cookie for 7 days. `secure` is enabled in production.
 - **Edge middleware** (`src/middleware.ts`) verifies the cookie for every page route and redirects to `/login`; API routes verify again server-side (`requireAuth`) — the middleware is UX, the API check is the security boundary.
+  - The middleware runs at the edge and cannot read the company's permission overrides (they live in PostgreSQL), so its page gates are by role. `/attendance/corrections` and `/attendance/devices` are sent to ADMIN and HR only: a manager who was granted the matching permission (`attendance.correct` or `devices.manage`) in Settings > Permissions is still redirected away from those pages, although the APIs behind them would accept the request. Grant such work to an HR login, or use the API, until the page gates read permissions.
 - **RBAC**: four roles — `ADMIN`, `HR`, `MANAGER`, `EMPLOYEE`.
   - Admin: everything + Settings (rule engines).
   - HR: employees, payroll runs, approvals, reports.
@@ -62,11 +63,14 @@ resolveShift(roster → employee default → company first shift)
 ```
 /clock (shared phone, activated once with a device key)
         → camera frame stays on the phone; face-api produces a 128-d descriptor
-        → local match against /api/punch/roster (device key only)
-        → POST /api/punch {identify}  → 90 s signed identity token
-        → POST /api/punch {punch}     → server recomputes the match (FaceAttempt)
-        → geofence of the DEVICE's own coordinates, not the employee's phone
-        → performCheckIn / performCheckOut  (identical to the PWA path)
+        → POST /api/punch {identify, descriptor}  (device key only)
+             server 1:N match against the company's templates (never sent to a device)
+             → 90 s signed identity token + single-use KIOSK punch code (slip, 2 min)
+        → POST /api/punch {punch, identity, slip, evidence, lat/lng/locatedAt}
+             slip checked, face re-checked (FaceAttempt)
+        → geofence of the DEVICE's fresh position (locatedAt ≤ 2 min) against its
+          registered coordinates (or its plant's), not the employee's phone
+        → performCheckIn / performCheckOut  (identical to the PWA path; slip consumed)
 ```
 
 `src/lib/punch.ts` holds the single punch pipeline shared by the PWA routes, the

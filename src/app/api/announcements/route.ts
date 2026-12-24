@@ -6,7 +6,8 @@ import { visibleAnnouncementsWhere, writeAudit } from "@/lib/audit";
 /** Company announcements — shown on every employee's dashboard. */
 
 export const GET = handle(async () => {
-  const session = await requireAuth();
+  // Staff only: labour-provider logins have their own portal and are not an announcement audience.
+  const session = await requireAuth(["ADMIN", "HR", "MANAGER", "EMPLOYEE"]);
   const announcements = await db.announcement.findMany({
     where: await visibleAnnouncementsWhere(session.companyId, session.employeeId ?? null, session.role),
     orderBy: { publishedAt: "desc" },

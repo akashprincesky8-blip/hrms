@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
 import { handle, issueMessage, jsonError, requireAuth } from "@/lib/api";
 import { dateOnlySchema } from "@/lib/validation";
@@ -8,15 +9,20 @@ import {
   NOTICE_STEPS, SEPARATION_ENTITY, TYPE_LABELS, declareAbsconding, noticeDaysPending, noticesOf, readTimeline, recordAbscondingNotice,
   relieveSeparation, shortfallOf, updateNoticeTerms, withdrawSeparation,
 } from "@/lib/handlers/separation";
-import { employeeSelect, isHr, visibleEmployees } from "../_lib";
+import { employeeSelect, employeesFor, isHr, visibleEmployees } from "../_lib";
+import type { Permission } from "@/lib/permissions";
 
 type Ctx = { params: Promise<{ id: string }> };
 
-async function findVisible(id: string, session: Parameters<typeof visibleEmployees>[0]) {
+async function findIn(id: string, session: { companyId: string }, employee: Prisma.EmployeeWhereInput) {
   return db.separation.findFirst({
-    where: { id, companyId: session.companyId, employee: await visibleEmployees(session) },
+    where: { id, companyId: session.companyId, employee },
     include: { employee: { select: employeeSelect } },
   });
+}
+
+async function findVisible(id: string, session: Parameters<typeof visibleEmployees>[0]) {
+  return findIn(id, session, await visibleEmployees(session));
 }
 
 /** One case with its timeline, approval history and settlement. */
@@ -63,26 +69,41 @@ const actionSchema = z.discriminatedUnion("action", [
 ]);
 
 /**
- * Case actions. withdraw: the employee (own resignation) or HR/ADMIN;
- * everything else HR/ADMIN only, never on their own case.
+ * Case actions, each needing its permission over the employee (scope and
+ * plants, checked on the case's employee):
+ *   terms     separations.initiate (absconding case: separations.absconding)
+ *   notice, declare  separations.absconding
+ *   relieve   separations.relieve
+ *   withdraw  the employee (own resignation), or separations.initiate
+ *             (absconding case: separations.absconding)
+ * Never on one's own case, except withdrawing one's own resignation.
  */
 export const PATCH = handle<Ctx>(async (req, ctx) => {
   const parsed = actionSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Check the separation details"));
   const d = parsed.data;
-  const session = await requireAuth(d.action === "withdraw" ? ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] : ["ADMIN", "HR"]);
+  const session = await requireAuth(["ADMIN", "HR", "MANAGER", "EMPLOYEE"]);
   const { id } = await ctx.params;
-  const separation = await findVisible(id, session);
-  if (!separation) return jsonError("Separation not found", 404);
-  if (d.action !== "withdraw" && separation.employeeId === session.employeeId) {
+  const seen = await findVisible(id, session);
+  if (!seen) return jsonError("Separation not found", 404);
+  const own = seen.employeeId === session.employeeId;
+  if (d.action !== "withdraw" && own) {
     return jsonError("Your own separation is handled by another HR user or administrator", 403);
   }
+  const absconding = seen.type === "ABSCONDING";
+  const permission: Permission | null =
+    d.action === "relieve" ? "separations.relieve"
+      : d.action === "notice" || d.action === "declare" ? "separations.absconding"
+        : d.action === "withdraw" && own && seen.type === "RESIGNATION" ? null
+          : absconding ? "separations.absconding" : "separations.initiate";
+  // The action's own scope must cover this employee (404 like an unseen case).
+  if (permission && !(await findIn(id, session, await employeesFor(session, permission)))) return jsonError("Separation not found", 404);
   const result = await db.$transaction(async (tx) => {
     switch (d.action) {
       case "terms": return { separation: await updateNoticeTerms(tx, session, id, d) };
       case "notice": return { separation: await recordAbscondingNotice(tx, session, id, d) };
       case "declare": return { separation: await declareAbsconding(tx, session, id, d) };
-      case "withdraw": return { separation: await withdrawSeparation(tx, session, id, d.reason) };
+      case "withdraw": return { separation: await withdrawSeparation(tx, session, id, d.reason, { hr: permission != null }) };
       case "relieve": return relieveSeparation(tx, session, id, d);
     }
   });

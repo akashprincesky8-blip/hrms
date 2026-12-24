@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
@@ -25,7 +25,7 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { PwaRegister, InstallButton, NetworkStatus, SyncStatus, PushToggle, clearDeviceData } from "./pwa-register";
-import { toast } from "./ui";
+import { toast, useFocusTrap } from "./ui";
 import dynamic from "next/dynamic";
 
 // Floating AI widget: load after first paint so it stays off the critical
@@ -108,6 +108,34 @@ const BOTTOM: Record<string, string[]> = {
   HR: ["/dashboard", "/attendance", "/leave", "/employees"],
   ADMIN: ["/dashboard", "/attendance", "/employees", "/payroll"],
 };
+
+/**
+ * Mobile menu drawer: a modal dialog. Focus moves to its close button when
+ * it opens, Tab stays inside it, Escape or a tap outside closes it, and focus
+ * returns to the menu button afterwards.
+ */
+function MobileDrawer({ onClose, children }: { onClose: () => void; children: React.ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  useFocusTrap(ref, true);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onCloseRef.current(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+  return (
+    <div ref={ref} className="fixed inset-0 z-50 md:hidden" role="dialog" aria-modal="true" aria-label="Menu">
+      <div className="absolute inset-0 bg-slate-900/60" onClick={onClose} />
+      <aside className="absolute left-0 top-0 h-full w-72 max-w-[85vw] bg-gradient-to-b from-brand-800 to-brand-900 pb-[env(safe-area-inset-bottom)] pt-[env(safe-area-inset-top)]">
+        <button type="button" aria-label="Close menu" className="absolute right-2 top-[calc(env(safe-area-inset-top)+0.5rem)] grid h-11 w-11 place-items-center text-white/80" onClick={onClose}>
+          <X size={20} />
+        </button>
+        {children}
+      </aside>
+    </div>
+  );
+}
 
 export function AppShell({ user, children }: { user: SessionUser; children: React.ReactNode }) {
   const pathname = usePathname();
@@ -239,17 +267,7 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
       </aside>
 
       {/* Mobile menu (drawer) */}
-      {open && (
-        <div className="fixed inset-0 z-50 md:hidden" role="dialog" aria-modal="true" aria-label="Menu">
-          <div className="absolute inset-0 bg-slate-900/60" onClick={() => setOpen(false)} />
-          <aside className="absolute left-0 top-0 h-full w-72 max-w-[85vw] bg-gradient-to-b from-brand-800 to-brand-900 pb-[env(safe-area-inset-bottom)] pt-[env(safe-area-inset-top)]">
-            <button type="button" aria-label="Close menu" className="absolute right-2 top-[calc(env(safe-area-inset-top)+0.5rem)] grid h-11 w-11 place-items-center text-white/80" onClick={() => setOpen(false)}>
-              <X size={20} />
-            </button>
-            {sidebar}
-          </aside>
-        </div>
-      )}
+      {open && <MobileDrawer onClose={() => setOpen(false)}>{sidebar}</MobileDrawer>}
 
       {/* min-w-0 lets wide tables scroll inside their cards instead of
           stretching the whole layout past the viewport on mobile. */}

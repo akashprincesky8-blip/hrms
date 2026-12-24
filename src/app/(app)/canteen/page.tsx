@@ -218,7 +218,7 @@ function useSubmit(onDone: () => void) {
 function RecordDialog({ codes, onClose, onDone }: { codes: [string, string][]; onClose: () => void; onDone: () => void }) {
   const [form, setForm] = useState({ employeeId: "", date: todayISO(), mealCode: codes[0]?.[0] ?? "", quantity: "1" });
   const [options, setOptions] = useState<{ id: string; employeeCode: string; firstName: string; lastName: string }[]>([]);
-  useEffect(() => { api<{ employees: typeof options }>("/api/employees?view=options").then((r) => setOptions(r.employees)).catch(() => setOptions([])); }, []);
+  useEffect(() => { api<{ employees: typeof options }>("/api/employees?view=options&for=canteen.record").then((r) => setOptions(r.employees)).catch(() => setOptions([])); }, []);
   const { busy, run, errorView } = useSubmit(onDone);
   return (
     <Modal open onClose={onClose} title="Record a meal">

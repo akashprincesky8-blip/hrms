@@ -11,7 +11,7 @@ import DelegationPanel from "./delegation-panel";
 interface Summary {
   id: string; module: string; moduleLabel: string; title: string; description: string | null;
   requesterUserId: string | null; status: string; currentLevel: number; levelIndex: number; levelCount: number;
-  dueAt: string | null; decidedAt: string | null; createdAt: string; onBehalfOf?: string | null;
+  dueAt: string | null; decidedAt: string | null; createdAt: string; onBehalfOf?: string | null; fallback?: string | null;
 }
 interface Person { name: string; role: string }
 interface Inbox { viewer: { userId: string; role: string }; waiting: Summary[]; mine: Summary[]; people: Record<string, Person> }
@@ -23,7 +23,7 @@ interface Action { id: string; level: number; actorUserId: string; onBehalfOf: s
 interface Detail {
   request: Summary & { amount: string | null; days: string | null; isDefaultPolicy: boolean; steps: Step[]; actions: Action[] };
   people: Record<string, Person>;
-  canDecide: boolean; onBehalfOf: string | null; canCancel: boolean;
+  canDecide: boolean; onBehalfOf: string | null; fallback?: string | null; canCancel: boolean;
 }
 
 type Tab = "waiting" | "mine" | "delegations";
@@ -110,6 +110,7 @@ export default function ApprovalsPage() {
                           {r.status === "PENDING" && <> · level {r.levelIndex} of {r.levelCount}</>}
                           {" · "}{fmtInstantDate(r.createdAt)}
                           {r.onBehalfOf && <> · on behalf of {name(r.onBehalfOf)}</>}
+                          {r.fallback && <> · no listed approver is available</>}
                         </p>
                         {r.description && <p className="mt-0.5 truncate text-xs text-slate-400">{r.description}</p>}
                       </div>
@@ -258,6 +259,7 @@ function ApprovalDrawer({ id, onClose, onChanged }: { id: string; onClose: () =>
         {r && r.status === "PENDING" && (detail.canDecide || detail.canCancel) && (
           <div className="space-y-3 border-t border-slate-100 p-4">
             {detail.canDecide && detail.onBehalfOf && <p className="text-xs text-slate-500">You are deciding on behalf of {person(detail.onBehalfOf)}.</p>}
+            {detail.canDecide && detail.fallback && <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-900">None of this level&apos;s approvers can decide it any more (they left, were deactivated or already approved an earlier level), so you decide it as an administrator. This is recorded in the audit log.</p>}
             <Field label={detail.canDecide ? "Comment (required to reject)" : "Reason for cancelling"}>
               <textarea className="input" rows={3} maxLength={1000} value={comment} onChange={(e) => setComment(e.target.value)} />
             </Field>

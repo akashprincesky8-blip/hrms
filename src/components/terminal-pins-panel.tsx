@@ -115,7 +115,7 @@ export default function TerminalPinsPanel({ canManage }: { canManage: boolean })
         <div className="mb-3 flex flex-wrap items-center gap-2">
           <div className="relative flex-1">
             <Search size={15} className="pointer-events-none absolute left-2 top-2.5 text-slate-400" />
-            <input className="input pl-8" placeholder="Search code or name" value={q} onChange={(e) => setQ(e.target.value)} />
+            <input className="input pl-8" aria-label="Search employees by code or name" placeholder="Search code or name" value={q} onChange={(e) => setQ(e.target.value)} />
           </div>
           <Badge tone="green">{data.summary.withPin} with PIN</Badge>
           <Badge tone="amber">{data.summary.total - data.summary.withPin} waiting</Badge>
@@ -172,7 +172,7 @@ export default function TerminalPinsPanel({ canManage }: { canManage: boolean })
                             className="btn-secondary"
                             disabled={busy === row.employeeCode}
                             onClick={() => {
-                              const pin = window.prompt("New 4–8 digit PIN, or leave blank to generate one:");
+                              const pin = window.prompt("New 6–8 digit PIN, or leave blank to generate one:");
                               if (pin === null) return; // Cancel
                               void issue(row, pin || undefined);
                             }}
@@ -195,13 +195,16 @@ export default function TerminalPinsPanel({ canManage }: { canManage: boolean })
           </div>
         )}
 
+        <p className="mt-2 text-xs text-slate-500">
+          New PINs have 6 to 8 digits. PINs issued earlier with 4 digits keep working until they are reset; reset them to move those workers to a 6-digit PIN.
+        </p>
         {!canManage && <p className="mt-2 text-xs text-slate-500">Only Admin or HR can issue or reset a PIN.</p>}
       </Card>
 
       <Card title="Forgot-PIN slip" subtitle="A worker shows the slip token from the terminal; you confirm it here and they set a new PIN themselves.">
         <div className="flex flex-wrap items-end gap-2">
           <Field label="Slip token">
-            <input className="input font-mono uppercase tracking-widest" value={slip} onChange={(e) => setSlip(e.target.value.toUpperCase())} placeholder="ABCD2345" />
+            <input className="input font-mono uppercase tracking-widest" aria-label="Slip token" value={slip} onChange={(e) => setSlip(e.target.value.toUpperCase())} placeholder="ABCD2345" />
           </Field>
           <button className="btn-primary" disabled={slip.trim().length < 6} onClick={() => void confirmSlip()}>
             <CheckCircle2 size={15} /> Confirm slip

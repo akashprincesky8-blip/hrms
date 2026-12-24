@@ -48,6 +48,7 @@ export default function AttendanceCorrectionsPage() {
   const [date, setDate] = useState(todayISO());
   const [timezone, setTimezone] = useState("Asia/Kolkata");
   const [current, setCurrent] = useState<Current | null | undefined>(undefined);
+  const [suspension, setSuspension] = useState<{ caseNo: string } | null>(null);
   const [dayHistory, setDayHistory] = useState<Correction[]>([]);
   const [history, setHistory] = useState<Correction[]>([]);
   const [month, setMonth] = useState(currentMonth());
@@ -64,7 +65,8 @@ export default function AttendanceCorrectionsPage() {
     const d = params.get("date");
     if (e) setEmployeeId(e);
     if (d && /^\d{4}-\d{2}-\d{2}$/.test(d)) setDate(d);
-    api<{ employees: Option[] }>("/api/employees?view=options")
+    // Only the people this user may correct (attendance.correct scope + plants).
+    api<{ employees: Option[] }>("/api/employees?view=options&for=attendance.correct")
       .then((data) => setOptions(data.employees))
       .catch((err) => setError(err instanceof Error ? err.message : "Failed to load employees"))
       .finally(() => setLoading(false));
@@ -89,11 +91,12 @@ export default function AttendanceCorrectionsPage() {
     setError(null);
     setMsg(null);
     try {
-      const data = await api<{ current: Current | null; corrections: Correction[]; timezone: string }>(
+      const data = await api<{ current: Current | null; corrections: Correction[]; timezone: string; suspension?: { caseNo: string } | null }>(
         `/api/attendance/corrections?employeeId=${encodeURIComponent(employeeId)}&date=${date}`,
       );
       setTimezone(data.timezone);
       setCurrent(data.current);
+      setSuspension(data.suspension ?? null);
       setDayHistory(data.corrections);
       setForm({ checkIn: clock(data.current?.checkInAt, data.timezone), checkOut: clock(data.current?.checkOutAt, data.timezone), status: "", reason: "" });
     } catch (e) {
@@ -154,7 +157,7 @@ export default function AttendanceCorrectionsPage() {
           <Field label="Search employee" hint={`${options.length} employees`}>
             <div className="relative">
               <Search size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" aria-hidden />
-              <input className="input pl-8" placeholder="Code or name" value={query} onChange={(e) => setQuery(e.target.value)} />
+              <input className="input pl-8" placeholder="Code or name" aria-label="Search employee" value={query} onChange={(e) => setQuery(e.target.value)} />
             </div>
           </Field>
           <Field label="Employee">
@@ -178,6 +181,11 @@ export default function AttendanceCorrectionsPage() {
             Now: <b>{describe(current, timezone)}</b>
             {current?.shift && <span className="text-slate-400"> · shift {current.shift.name} {current.shift.startTime}–{current.shift.endTime}</span>}
           </p>
+          {suspension && (
+            <p role="note" className="mb-3 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800">
+              Under disciplinary suspension on this day (case {suspension.caseNo}). The day cannot have punches or be marked present, late or half day; clear the punches or mark it absent.
+            </p>
+          )}
           <div className="grid gap-3 sm:grid-cols-3">
             <Field label="Check-in" hint="Empty = no check-in">
               <input type="time" className="input" value={form.checkIn} onChange={(e) => setForm({ ...form, checkIn: e.target.value })} />

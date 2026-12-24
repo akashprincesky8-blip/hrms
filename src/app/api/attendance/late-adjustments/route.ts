@@ -3,7 +3,10 @@ import { db } from "@/lib/db";
 import { ApiError, handle, jsonError, requireAuth } from "@/lib/api";
 import { writeAudit } from "@/lib/audit";
 import { getCompanySettings } from "@/lib/attendance";
+import { permissionScope, requirePermission } from "@/lib/permissions";
+import { scopedEmployeeWhere } from "@/lib/plant-scope";
 import { remainingLate } from "@/lib/payroll-inputs";
+import { withTxRetry } from "@/lib/tx-retry";
 import { monthEnd, monthStart } from "@/lib/utils";
 import { validMonth } from "@/lib/validation";
 
@@ -20,14 +23,21 @@ const review = z.object({
 });
 const shiftType = { select: { graceMinutes: true, name: true, startTime: true } };
 
+/**
+ * Late-minute adjustments: the employee asks for late minutes of a worked day
+ * to be waived; a reviewer holding attendance.correct (ADMIN/HR by default,
+ * within their plant access) decides.
+ */
 export const GET = handle(async (req) => {
-  const { companyId, role, employeeId } = await requireAuth();
+  const session = await requireAuth();
+  const { companyId, employeeId } = session;
   const month = new URL(req.url).searchParams.get("month") ?? "";
   if (!validMonth(month)) return jsonError("Select a valid month");
-  const canReview = new URL(req.url).searchParams.get("self")!=="1" && ["ADMIN", "HR"].includes(role);
+  const scope = new URL(req.url).searchParams.get("self") === "1" || session.role === "CONTRACTOR" ? "NONE" : await permissionScope(session, "attendance.correct");
+  const canReview = scope !== "NONE" && scope !== "OWN";
   const requests = await db.lateAdjustment.findMany({
     where: {
-      attendance: { companyId },
+      attendance: { companyId, ...(canReview ? { employee: await scopedEmployeeWhere(session, scope) } : {}) },
       date: { gte: monthStart(month), lte: monthEnd(month) },
       ...(canReview ? {} : { employeeId: employeeId ?? "" }),
     },
@@ -61,7 +71,7 @@ export const POST = handle(async (req) => {
   const parsed = submission.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError("Provide the attendance record, positive whole minutes and a reason");
   const { attendanceId, requestedMinutes, reason } = parsed.data;
-  const request = await db.$transaction(
+  const request = await withTxRetry(() => db.$transaction(
     async (tx) => {
       const settings = await getCompanySettings(companyId, tx);
       if (!settings.lateRules.allowRegularization) throw new ApiError(403, "Adjustments disabled");
@@ -102,19 +112,22 @@ export const POST = handle(async (req) => {
       return saved;
     },
     { isolationLevel: "Serializable" },
-  );
+  ));
   return Response.json({ request }, { status: 201 });
 });
 
 export const PATCH = handle(async (req) => {
-  const { companyId, employeeId, sub } = await requireAuth(["ADMIN", "HR"]);
+  const session = await requireAuth();
+  const scope = await requirePermission(session, "attendance.correct", "PLANT");
+  const { companyId, employeeId, sub } = session;
   const parsed = review.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError("Enter approved minutes (zero to reject) and a review note");
   const { id, approvedMinutes, note } = parsed.data;
-  await db.$transaction(
+  const reviewable = await scopedEmployeeWhere(session, scope);
+  await withTxRetry(() => db.$transaction(
     async (tx) => {
       const request = await tx.lateAdjustment.findFirst({
-        where: { id, attendance: { companyId } },
+        where: { id, attendance: { companyId, employee: reviewable } },
         include: { attendance: { include: { shiftType } } },
       });
       if (!request) throw new ApiError(404, "Request not found");
@@ -151,6 +164,6 @@ export const PATCH = handle(async (req) => {
       );
     },
     { isolationLevel: "Serializable" },
-  );
+  ));
   return Response.json({ ok: true });
 });

@@ -10,6 +10,7 @@ import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
 import { getBillingConfig } from "@/lib/billing-server";
 import { amountInWordsINR, clientStateCode, stateCodeFromGstin } from "@/lib/billing";
+import { requirePermission } from "@/lib/permissions";
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -23,7 +24,8 @@ const fmtINR = (n: NumericValue) =>
 const d = (x: Date | string | null) => (x ? new Date(x).toLocaleDateString("en-IN", { timeZone: "UTC" }) : "-");
 
 export const GET = handle<Ctx>(async (_req, ctx) => {
-  const session = await requireAuth(["ADMIN", "HR", "MANAGER"]);
+  const session = await requireAuth();
+  await requirePermission(session, "invoices.view", "COMPANY");
   const { id } = await ctx.params;
 
   const invoice = await db.invoice.findUnique({

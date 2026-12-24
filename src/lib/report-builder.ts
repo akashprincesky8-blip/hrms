@@ -926,8 +926,10 @@ export async function runReport(options: {
   const outputKeys = config.groupBy ? [...config.groupBy.fields, ...config.groupBy.aggregates.map((a) => a.column).filter((c): c is string => !!c)] : config.columns;
   const needed = [...new Set(outputKeys)].map((key) => columnOf(ds, key)!);
   const limit = Math.max(1, Math.min(options.limit ?? ROW_CAP, ROW_CAP));
-  const take = config.groupBy ? ROW_CAP : limit;
-  const source = await ds.find(client, { where, select: selectFor(needed.flatMap((c) => c.paths)), orderBy: ds.orderBy, take: take + 1 });
+  // Sorting and grouping work on the whole (capped) set: cutting to the
+  // preview limit first would sort only the first rows in default order.
+  const take = config.groupBy || config.sort ? ROW_CAP : limit;
+  const source = await ds.find(client, { where, select: selectFor(needed.flatMap((c) => c.paths)), orderBy: sourceOrderBy(ds, config), take: take + 1 });
   let truncated = source.length > take;
   if (truncated) source.length = take;
   const refs = await resolveRefs(client, session.companyId, needed, source);
@@ -987,6 +989,22 @@ export async function runReport(options: {
 }
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
+
+/**
+ * Source order for a run. A plain (non-grouped) sort on a column stored in
+ * one static path is pushed into the query ahead of the dataset order, so
+ * when more rows exist than ROW_CAP the rows read are the first in the
+ * requested order. Computed and id-resolved columns are sorted in memory only.
+ */
+export function sourceOrderBy(ds: DatasetDef, config: Pick<ReportConfig, "groupBy" | "sort">): Record<string, unknown>[] {
+  if (!config.sort || config.groupBy) return ds.orderBy;
+  const c = columnOf(ds, config.sort.column);
+  if (!c || c.get || c.ref || c.paths.length !== 1) return ds.orderBy;
+  const parts = c.paths[0].split(".");
+  let order: unknown = config.sort.dir === "desc" ? "desc" : "asc";
+  for (const part of [...parts].reverse()) order = { [part]: order };
+  return [order as Record<string, unknown>, ...ds.orderBy];
+}
 
 function compareValues(a: Value, b: Value): number {
   if (a == null && b == null) return 0;

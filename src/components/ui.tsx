@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -52,13 +52,14 @@ export function ToastHost() {
     };
   }, []);
 
-  if (items.length === 0) return null;
+  // The live region stays mounted (empty) so the first toast is announced;
+  // errors are alerts (assertive), the rest polite status messages.
   return (
     <div aria-live="polite" className="pointer-events-none fixed right-4 top-4 z-[100] flex w-[min(92vw,360px)] flex-col gap-2">
       {items.map((item) => (
         <div
           key={item.id}
-          role="status"
+          role={item.kind === "error" ? "alert" : "status"}
           className={cn(
             "pointer-events-auto rounded-xl border px-4 py-3 text-sm shadow-lg",
             item.kind === "error" && "border-red-200 bg-red-50 text-red-700",
@@ -115,40 +116,97 @@ export function Badge({ children, tone = "slate" }: {
   );
 }
 
-export function Modal({ open, onClose, title, children, wide }: {
+const FOCUSABLE = 'a[href], area[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), iframe, [contenteditable="true"], [tabindex]:not([tabindex="-1"])';
+
+/** Keyboard-reachable elements inside `root`, in tab order (visible ones only). */
+export function focusableWithin(root: HTMLElement): HTMLElement[] {
+  return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((el) => !el.hasAttribute("inert") && el.getAttribute("aria-hidden") !== "true" && (el.offsetParent !== null || el === document.activeElement));
+}
+
+/**
+ * Keep keyboard focus inside `ref` while `active`: Tab and Shift+Tab wrap
+ * around, and focus that escapes (a click on the page behind, a script) is
+ * pulled back. Focus moves into the container when the trap starts (onto
+ * the container itself when it is focusable, e.g. a dialog with
+ * tabIndex={-1}, else its first control) and back to whatever had it before
+ * when it ends.
+ */
+export function useFocusTrap(ref: RefObject<HTMLElement | null>, active: boolean) {
+  useEffect(() => {
+    const root = ref.current;
+    if (!active || !root) return;
+    const previouslyFocused = document.activeElement as HTMLElement | null;
+    if (!root.contains(document.activeElement)) (root.hasAttribute("tabindex") ? root : focusableWithin(root)[0] ?? root).focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Tab") return;
+      const items = focusableWithin(root);
+      if (items.length === 0) { e.preventDefault(); root.focus(); return; }
+      const first = items[0];
+      const last = items[items.length - 1];
+      const current = document.activeElement as HTMLElement | null;
+      if (e.shiftKey && (current === first || current === root || !root.contains(current))) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && (current === last || !root.contains(current))) { e.preventDefault(); first.focus(); }
+    };
+    const onFocusIn = (e: FocusEvent) => {
+      if (e.target instanceof Node && !root.contains(e.target)) (focusableWithin(root)[0] ?? root).focus();
+    };
+    document.addEventListener("keydown", onKey);
+    document.addEventListener("focusin", onFocusIn);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("focusin", onFocusIn);
+      previouslyFocused?.focus?.();
+    };
+  }, [ref, active]);
+}
+
+export function Modal({ open, onClose, title, children, wide, dirty = false }: {
   open: boolean;
   onClose: () => void;
   title: string;
   children: ReactNode;
   wide?: boolean;
+  /**
+   * The form inside has unsaved changes: Escape and a click on the backdrop
+   * then keep the dialog open (the close button still discards). Default false.
+   */
+  dirty?: boolean;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
+  const [blocked, setBlocked] = useState(false);
   // Callers pass inline arrow functions, so onClose changes on every render.
   // Keep it in a ref: if the effect depended on it, each keystroke in a form
   // inside the modal would re-run the effect and steal focus from the input.
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+  // Dismissal by Escape / backdrop; refused (with a hint) while dirty.
+  const dismissRef = useRef(() => {
+    if (dirtyRef.current) setBlocked(true);
+    else onCloseRef.current();
+  });
+  useFocusTrap(panelRef, open);
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onCloseRef.current();
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") dismissRef.current(); };
     window.addEventListener("keydown", onKey);
-    // Lock background scroll (mobile) and move focus into the dialog so
-    // keyboard/screen-reader users land inside it; restore on close.
+    // Lock background scroll (mobile); the focus trap moves focus inside
+    // the dialog for keyboard/screen-reader users and restores it on close.
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
-    const previouslyFocused = document.activeElement as HTMLElement | null;
-    panelRef.current?.focus();
     return () => {
       window.removeEventListener("keydown", onKey);
       document.body.style.overflow = previousOverflow;
-      previouslyFocused?.focus?.();
+      setBlocked(false);
     };
   }, [open]);
+  useEffect(() => { if (!dirty) setBlocked(false); }, [dirty]);
 
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-      <div className="absolute inset-0 bg-slate-900/50 backdrop-blur-sm" onClick={onClose} />
+      <div className="absolute inset-0 bg-slate-900/50 backdrop-blur-sm" onClick={() => dismissRef.current()} />
       <div
         ref={panelRef}
         tabIndex={-1}
@@ -163,6 +221,11 @@ export function Modal({ open, onClose, title, children, wide }: {
             <X size={16} />
           </button>
         </div>
+        {blocked && (
+          <p role="status" className="border-b border-amber-100 bg-amber-50 px-4 py-2 text-xs text-amber-800">
+            You have unsaved changes. Save them, or use the close button to discard them.
+          </p>
+        )}
         <div className="p-4">{children}</div>
       </div>
     </div>

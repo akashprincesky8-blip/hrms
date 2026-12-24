@@ -28,7 +28,7 @@ interface Rule {
   createdAt: string;
 }
 interface Group { kind: RuleKind; state: string | null; rules: Rule[] }
-interface ListResponse { groups: Group[]; people: Record<string, string>; me: { id: string; role: string } }
+interface ListResponse { groups: Group[]; people: Record<string, string>; me: { id: string; role: string; canPublish?: boolean } }
 
 type Action = "review" | "reopen" | "discard" | "publish" | "retire" | "new-version";
 interface Pending { action: Action; rule: Rule }
@@ -47,7 +47,7 @@ const CONFIRM: Record<Action, { title: string; verb: string; body: string }> = {
   review: { title: "Mark as reviewed", verb: "Mark reviewed", body: "Confirm you have compared every value and the effective dates with the cited notification." },
   reopen: { title: "Send back to draft", verb: "Send back", body: "The review is cleared and the author can edit the rule again." },
   discard: { title: "Discard draft", verb: "Discard", body: "The draft is deleted. This is recorded in the audit log." },
-  publish: { title: "Publish rule", verb: "Publish", body: "Payroll will use this rule from its effective date. An earlier published version of the same rule is closed the day before. Published rules cannot be edited; corrections need a new version." },
+  publish: { title: "Publish rule", verb: "Publish", body: "Payroll will use this rule from its effective date. An earlier published version of the same rule is closed the day before. Published rules cannot be edited; corrections need a new version. An income tax rule can be published during the year: payroll keeps the tax already deducted and spreads the difference over the remaining months." },
   retire: { title: "Retire rule", verb: "Retire", body: "Give a last day to stop the rule after that date, or leave it blank to withdraw the rule completely. Processed payroll months cannot be changed." },
   "new-version": { title: "New version", verb: "Create draft", body: "Copies this rule into a new draft that you can edit, review and publish." },
 };
@@ -271,9 +271,10 @@ export default function CompliancePage() {
   );
 }
 
-function Actions({ rule, me, onEdit, onAsk }: { rule: Rule; me: { id: string; role: string }; onEdit: () => void; onAsk: (a: Action) => void }) {
+function Actions({ rule, me, onEdit, onAsk }: { rule: Rule; me: { id: string; role: string; canPublish?: boolean }; onEdit: () => void; onAsk: (a: Action) => void }) {
   const author = rule.createdById === me.id;
-  const admin = me.role === "ADMIN";
+  // Publishing and retiring need compliance.rules.publish (administrators by default).
+  const admin = me.canPublish ?? me.role === "ADMIN";
   const buttons: { label: string; run: () => void; show: boolean; primary?: boolean }[] = [
     { label: "Edit", run: onEdit, show: rule.status === "DRAFT" && author },
     { label: "Mark reviewed", run: () => onAsk("review"), show: rule.status === "DRAFT" && !author, primary: true },

@@ -274,7 +274,7 @@ function EnrolDialog({ plans, planId, canEnrolOthers, selfId, onClose, onDone }:
   const [dependants, setDependants] = useState<Dependant[]>([]);
   const [options, setOptions] = useState<{ id: string; employeeCode: string; firstName: string; lastName: string }[]>([]);
   useEffect(() => {
-    if (canEnrolOthers) api<{ employees: typeof options }>("/api/employees?view=options").then((r) => setOptions(r.employees)).catch(() => setOptions([]));
+    if (canEnrolOthers) api<{ employees: typeof options }>("/api/employees?view=options&for=benefits.enrol").then((r) => setOptions(r.employees)).catch(() => setOptions([]));
   }, [canEnrolOthers]);
   const plan = plans.find((p) => p.id === form.planId);
   const max = plan?.maxDependants ?? 0;

@@ -36,6 +36,8 @@ interface Policy {
 export default function OvertimePage() {
   const [logs, setLogs] = useState<OtLog[]>([]);
   const [pending, setPending] = useState<OtLog[]>([]);
+  const [pendingPage, setPendingPage] = useState(1);
+  const [pendingMeta, setPendingMeta] = useState({ total: 0, totalPages: 1 });
   const [policy, setPolicy] = useState<Policy | null>(null);
   const [monthApprovedMinutes, setMonthApprovedMinutes] = useState(0);
   const [isApprover, setIsApprover] = useState(false);
@@ -49,11 +51,14 @@ export default function OvertimePage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await api<{ logs: OtLog[]; pending: OtLog[]; policy: Policy; monthApprovedMinutes: number; isApprover: boolean }>(
-        `/api/overtime?month=${month}`
+      const data = await api<{ logs: OtLog[]; pending: OtLog[]; pendingMeta: { total: number; totalPages: number }; policy: Policy; monthApprovedMinutes: number; isApprover: boolean }>(
+        `/api/overtime?month=${month}&page=${pendingPage}`
       );
       setLogs(data.logs);
       setPending(data.pending);
+      setPendingMeta(data.pendingMeta);
+      // The last item of the last page was reviewed: step back a page.
+      if (pendingPage > data.pendingMeta.totalPages) setPendingPage(data.pendingMeta.totalPages);
       setPolicy(data.policy);
       setMonthApprovedMinutes(data.monthApprovedMinutes);
       setIsApprover(data.isApprover);
@@ -62,7 +67,7 @@ export default function OvertimePage() {
       setError(e instanceof Error ? e.message : "Failed to load");
     }
     setLoading(false);
-  }, [month]);
+  }, [month, pendingPage]);
 
   useEffect(() => {
     load();
@@ -99,7 +104,7 @@ export default function OvertimePage() {
           <p className="text-sm text-slate-500">Auto-detected from punches, capped and approval-controlled</p>
         </div>
         <div className="flex gap-2">
-          <input type="month" value={month} onChange={(e) => setMonth(e.target.value)} className="input w-44" />
+          <input type="month" aria-label="Month" value={month} onChange={(e) => { setMonth(e.target.value); setPendingPage(1); }} className="input w-44" />
           <button className="btn-primary" onClick={() => setReqOpen(true)}>
             <Plus size={15} /> Request OT
           </button>
@@ -144,8 +149,8 @@ export default function OvertimePage() {
       )}
 
       {/* Approvals */}
-      {isApprover && pending.length > 0 && (
-        <Card title={`Pending approvals (${pending.length})`}>
+      {isApprover && pendingMeta.total > 0 && (
+        <Card title={`Pending approvals (${pendingMeta.total})`}>
           <div className="divide-y divide-slate-100">
             {pending.map((p) => (
               <div key={p.id} className="flex flex-wrap items-center gap-3 py-2.5">
@@ -166,6 +171,13 @@ export default function OvertimePage() {
               </div>
             ))}
           </div>
+          {pendingMeta.totalPages > 1 && (
+            <div className="mt-3 flex items-center justify-end gap-2 text-xs text-slate-500">
+              <span>Page {pendingPage} of {pendingMeta.totalPages}</span>
+              <button className="btn-secondary !py-1" disabled={pendingPage <= 1} onClick={() => setPendingPage((p) => p - 1)}>Previous</button>
+              <button className="btn-secondary !py-1" disabled={pendingPage >= pendingMeta.totalPages} onClick={() => setPendingPage((p) => p + 1)}>Next</button>
+            </div>
+          )}
         </Card>
       )}
 

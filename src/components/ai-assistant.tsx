@@ -18,30 +18,17 @@ interface Msg {
   sig?: string;
 }
 
-const APPROVER_CHIPS = [
-  "How many employees are absent today?",
-  "What needs my approval?",
-  "Which department has the most late marks this month?",
-  "How much overtime is logged this month?",
-];
-
-const EMPLOYEE_CHIPS = [
-  "What is my leave balance?",
-  "How many days did I come late this month?",
-  "When is the next holiday?",
-  "How many hours have I worked this month?",
-];
-
 export function AiAssistant({ role }: { role: string }) {
   const [open, setOpen] = useState(false);
+  // Suggested questions come from the server, matched to the data snapshot
+  // the caller's role and access actually get, so every chip can be answered.
+  const [chips, setChips] = useState<string[]>([]);
   const [messages, setMessages] = useState<Msg[]>([]);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-
-  const chips = role === "EMPLOYEE" ? EMPLOYEE_CHIPS : APPROVER_CHIPS;
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
@@ -50,6 +37,15 @@ export function AiAssistant({ role }: { role: string }) {
   useEffect(() => {
     if (open) inputRef.current?.focus();
   }, [open]);
+
+  useEffect(() => {
+    if (!open || chips.length || role === "CONTRACTOR") return;
+    const controller = new AbortController();
+    api<{ suggestions: string[] }>("/api/ai/assistant", { signal: controller.signal })
+      .then((data) => { if (!controller.signal.aborted) setChips(data.suggestions); })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, [open, chips.length, role]);
 
   async function send(text: string) {
     const question = text.trim();
@@ -70,6 +66,9 @@ export function AiAssistant({ role }: { role: string }) {
     }
     setBusy(false);
   }
+
+  // Provider logins have no HR data to ask about; the API refuses them too.
+  if (role === "CONTRACTOR") return null;
 
   return (
     <>
@@ -107,7 +106,7 @@ export function AiAssistant({ role }: { role: string }) {
           </div>
 
           <div ref={scrollRef} role="log" aria-live="polite" className="flex-1 space-y-3 overflow-y-auto bg-slate-50 px-3 py-3">
-            {messages.length === 0 && !busy && (
+            {messages.length === 0 && !busy && chips.length > 0 && (
               <div className="space-y-2">
                 <p className="px-1 text-xs text-slate-500">Try asking:</p>
                 {chips.map((c) => (

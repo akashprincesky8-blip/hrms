@@ -4,6 +4,7 @@ import { z } from "zod";
 import { db } from "@/lib/db";
 import { ApiError, handle, jsonError, requireAuth } from "@/lib/api";
 import { writeAudit } from "@/lib/audit";
+import { allOf, approverEmployeeWhere } from "@/lib/plant-scope";
 
 /**
  * PINs for the shared attendance terminal.
@@ -14,19 +15,23 @@ import { writeAudit } from "@/lib/audit";
  * stored. Nobody can read a PIN back — a forgotten one is reset.
  *
  * `GET`  → who has terminal access, and who is still waiting for a PIN.
- * `POST` `{employeeCode, pin?}` → set or reset (a random 4-digit PIN when the
+ * `POST` `{employeeCode, pin?}` → set or reset (a random 6-digit PIN when the
  *        body omits it), and revoke any existing session of that account.
  * `DELETE ?employeeCode=` → revoke terminal access immediately.
+ *
+ * New PINs have 6 to 8 digits. PINs issued earlier with 4 or 5 digits keep
+ * working at the terminal until they are reset. Every list and lookup is
+ * limited to the plants the HR user may access.
  */
 export const GET = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR"]);
   const q = new URL(req.url).searchParams.get("q")?.trim().toLowerCase() ?? "";
   const employees = await db.employee.findMany({
-    where: {
-      companyId: session.companyId,
-      status: { in: ["ACTIVE", "ON_LEAVE"] },
-      ...(q ? { OR: [{ employeeCode: { contains: q, mode: "insensitive" } }, { firstName: { contains: q, mode: "insensitive" } }, { lastName: { contains: q, mode: "insensitive" } }] } : {}),
-    },
+    where: allOf(
+      { companyId: session.companyId, status: { in: ["ACTIVE", "ON_LEAVE"] } },
+      q ? { OR: [{ employeeCode: { contains: q, mode: "insensitive" } }, { firstName: { contains: q, mode: "insensitive" } }, { lastName: { contains: q, mode: "insensitive" } }] } : {},
+      await approverEmployeeWhere(session),
+    ),
     select: {
       id: true,
       employeeCode: true,
@@ -55,21 +60,27 @@ export const GET = handle(async (req: Request) => {
       withPin: rows.filter((r) => r.hasPin).length,
       withoutLogin: rows.filter((r) => !r.hasLogin).length,
     },
+    policy: { minPinLength: MIN_PIN, maxPinLength: MAX_PIN, shortPinsValidUntilReset: true },
   });
 });
 
+const MIN_PIN = 6;
+const MAX_PIN = 8;
 const bodySchema = z.object({
   employeeCode: z.string().trim().min(1).max(40),
-  /** 4–8 digits; omitted means "generate one and show it once". */
-  pin: z.string().trim().regex(/^\d{4,8}$/, "Use 4 to 8 digits").optional(),
+  /** 6–8 digits; omitted means "generate one and show it once". */
+  pin: z.string().trim().regex(/^\d{6,8}$/, "Use 6 to 8 digits").optional(),
 });
 
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR"]);
   const parsed = bodySchema.safeParse(await req.json().catch(() => null));
-  if (!parsed.success) return jsonError(parsed.error.issues[0]?.message ?? "Enter an employee code and a 4–8 digit PIN");
+  if (!parsed.success) return jsonError(parsed.error.issues[0]?.message ?? "Enter an employee code and a 6–8 digit PIN");
   const employee = await db.employee.findFirst({
-    where: { companyId: session.companyId, employeeCode: parsed.data.employeeCode.trim().toUpperCase(), status: { in: ["ACTIVE", "ON_LEAVE"] } },
+    where: allOf(
+      { companyId: session.companyId, employeeCode: parsed.data.employeeCode.trim().toUpperCase(), status: { in: ["ACTIVE", "ON_LEAVE"] } },
+      await approverEmployeeWhere(session),
+    ),
     select: { id: true, employeeCode: true, firstName: true, lastName: true, user: { select: { id: true } } },
   });
   if (!employee) throw new ApiError(404, "Employee not found or not active");
@@ -105,7 +116,7 @@ export const DELETE = handle(async (req: Request) => {
   const code = new URL(req.url).searchParams.get("employeeCode")?.trim().toUpperCase();
   if (!code) return jsonError("Employee code missing");
   const employee = await db.employee.findFirst({
-    where: { companyId: session.companyId, employeeCode: code },
+    where: allOf({ companyId: session.companyId, employeeCode: code }, await approverEmployeeWhere(session)),
     select: { id: true, user: { select: { id: true } } },
   });
   if (!employee?.user) throw new ApiError(404, "Employee or login not found");
@@ -127,14 +138,14 @@ export const DELETE = handle(async (req: Request) => {
   return Response.json({ ok: true });
 });
 
-/** 4-digit PIN that avoids repeats (1111) and simple runs (1234, 4321). */
+/** 6-digit PIN that avoids repeats (111111) and simple runs (123456, 654321). */
 function pickPin() {
   for (let attempt = 0; attempt < 50; attempt++) {
-    const value = String(randomInt(1000, 10000));
+    const value = String(randomInt(100000, 1000000));
     const digits = [...value].map(Number);
     const ascending = digits.every((d, i) => i === 0 || d === digits[i - 1] + 1);
     const descending = digits.every((d, i) => i === 0 || d === digits[i - 1] - 1);
-    if (new Set(digits).size >= 3 && !ascending && !descending) return value;
+    if (new Set(digits).size >= 4 && !ascending && !descending) return value;
   }
-  return String(randomInt(1000, 10000));
+  return String(randomInt(100000, 1000000));
 }

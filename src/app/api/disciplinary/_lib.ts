@@ -6,6 +6,33 @@ import { db } from "@/lib/db";
 import { approvalHistory, approvalPeople, companyToday } from "@/lib/approvals";
 import { permissionScope } from "@/lib/permissions";
 import { caseAccess, caseInclude, canManageCase, DISCIPLINARY_ENTITY, presentCase, type Viewer } from "@/lib/disciplinary";
+import { fineApprovalNotice, fineDecisionWarning, loadDisciplinePolicy } from "@/lib/discipline-pay";
+import { wagesOn } from "@/lib/encashment";
+
+/**
+ * Warnings for a fine at decision time against the employee's contracted
+ * monthly gross wages today: `decider` (fineDecisionWarning in
+ * src/lib/discipline-pay.ts, with the figures) for the person deciding, and
+ * `approvers` (fineApprovalNotice, no wage figures) stored on the approval so
+ * its approvers see it in the inbox. Without verified wages both say that the
+ * cap cannot be checked. Never blocks the decision.
+ */
+export async function fineWarnings(companyId: string, employeeId: string, fineAmount: number): Promise<{ decider: string | null; approvers: string | null }> {
+  const { policy } = await loadDisciplinePolicy(db, companyId);
+  let monthlyWages: number;
+  try {
+    monthlyWages = (await wagesOn(db, employeeId, await companyToday(db, companyId))).gross;
+  } catch {
+    const unchecked = `The employee's salary is not set up, so the fine could not be checked against the ${policy.fineCapPercent}% monthly cap. Payroll recovers at most that share of each month's wages.`;
+    return { decider: unchecked, approvers: unchecked };
+  }
+  return { decider: fineDecisionWarning({ fineAmount, monthlyWages, policy }), approvers: fineApprovalNotice({ fineAmount, monthlyWages, policy }) };
+}
+
+/** The decider's warning only (see fineWarnings). */
+export async function fineWarning(companyId: string, employeeId: string, fineAmount: number): Promise<string | null> {
+  return (await fineWarnings(companyId, employeeId, fineAmount)).decider;
+}
 
 export async function loadCase(session: Viewer, id: string) {
   const kase = await db.disciplinaryCase.findFirst({ where: { id, companyId: session.companyId }, include: caseInclude });

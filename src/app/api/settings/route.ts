@@ -10,6 +10,9 @@ import { DEFAULT_OT_RULES, DEFAULT_LATE_RULES, DEFAULT_PAYROLL_RULES } from "@/l
 import { statutoryTerms } from "@/lib/payroll-inputs";
 import { writeAudit } from "@/lib/audit";
 import { biometricPolicySchema, resolveBiometricPolicy } from "@/lib/biometrics";
+import { requirePermission } from "@/lib/permissions";
+import { assertCompanyWide } from "@/lib/plant-scope";
+import { publicLocation } from "../locations/_lib";
 
 /** Monthly attendance lock and punch de-duplication (defaults when the company has no settings row). */
 function attendanceLockSettings(row?: { attendanceLockRequired: boolean; duplicatePunchMinutes: number } | null) {
@@ -25,13 +28,18 @@ export const GET = handle(async () => {
   const settings = await getCompanySettings(session.companyId);
   if (session.role === "MANAGER") {
     // Managers may view policy settings read-only, but billingJson holds the
-    // bank/GSTIN/Tally endpoint and locations hold precise geo-fence coords.
+    // bank/GSTIN/Tally endpoint, locations hold geo-fence coordinates and
+    // statutory registrations (the same serializer as GET /api/locations),
+    // and the plan, trial and paid-until dates are the platform's business.
     const { locations, settings: companySettings, ...companyRest } = company ?? { locations: [], settings: null };
+    const { platformPlanId: _plan, trialEndsAt: _trial, paidUntil: _paid, billingCycle: _cycle, createdByPlatformAdminId: _creator, ...companyPublic } =
+      companyRest as typeof companyRest & { platformPlanId?: unknown; trialEndsAt?: unknown; paidUntil?: unknown; billingCycle?: unknown; createdByPlatformAdminId?: unknown };
+    void [_plan, _trial, _paid, _cycle, _creator];
     const safeSettings = companySettings ? { ...companySettings, billingJson: {} } : companySettings;
     return Response.json({
       company: {
-        ...companyRest,
-        locations: locations.map(({ geoLat: _lat, geoLng: _lng, ...rest }) => { void _lat; void _lng; return rest; }),
+        ...companyPublic,
+        locations: locations.map((location) => publicLocation(location)),
         settings: safeSettings,
       },
       settings,
@@ -101,6 +109,9 @@ const payrollRulesSchema = z.object({
   // Company policy: a payslip below the notified minimum wage blocks
   // completing and approving the run (default: warning only).
   minWage: z.strictObject({ block: z.boolean() }).optional(),
+  // Company policy: total deductions at most this percent of the month's
+  // wages; optional deductions beyond it are deferred (default 50, rules.ts).
+  maxDeductionPercent: z.number().min(1).max(100).optional(),
 });
 
 const leadDays = z.number().int().min(0).max(3650);
@@ -148,11 +159,20 @@ const patchSchema = z.object({
 });
 
 export const PATCH = handle(async (req: Request) => {
-  const session = await requireAuth(["ADMIN"]);
+  // settings.manage (administrators by default); company-wide, so a user
+  // limited to some plants cannot hold it in practice.
+  const session = await requireAuth();
+  await requirePermission(session, "settings.manage", "COMPANY");
+  if (session.role !== "ADMIN") await assertCompanyWide(session, "Company settings");
   const parsed = patchSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError("Invalid settings");
 
   const d = parsed.data;
+  // The Tally endpoint is a server-side connection target: administrators only.
+  if (d.billing && session.role !== "ADMIN") {
+    const before = (await db.companySettings.findUnique({ where: { companyId: session.companyId }, select: { billingJson: true } }))?.billingJson as { tallyEndpoint?: string } | null;
+    if ((d.billing.tallyEndpoint ?? "") !== (before?.tallyEndpoint ?? "")) return jsonError("Only an administrator can change the Tally endpoint", 403);
+  }
   const current = await getCompanySettings(session.companyId);
   const company = await db.company.findUniqueOrThrow({ where: { id: session.companyId }, select: { country: true } });
   if (d.payrollRules && company.country === "IN" && JSON.stringify(statutoryTerms({ ...current.payrollRules, ...d.payrollRules })) !== JSON.stringify(statutoryTerms(current.payrollRules))) {

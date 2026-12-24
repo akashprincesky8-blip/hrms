@@ -9,7 +9,7 @@ import { ErrorNote, MODE_LABEL, RESULT_LABEL, RESULT_TONE, STAGE_TONE, fmtDateTi
 
 interface Application {
   id: string; candidateName: string; email: string; phone: string | null; source: string | null; stage: string; stageLabel: string;
-  rating: number | null; notes: string | null; appliedAt: string; noticeDays: number | null; resumeUrl: string | null; rejectReason: string | null;
+  rating: number | null; notes: string | null; appliedAt: string; noticeDays: number | null; resumeUrl: string | null; resumeDocumentId?: string | null; canUploadResume?: boolean; rejectReason: string | null;
   currentCtc: number | null; expectedCtc: number | null; opening: { id: string; title: string; isOpen: boolean };
   interviews: { id: string; round: number; result: string; scheduledAt: string; rating: number | null }[];
   liveOffer: { id: string; status: string } | null; nextStages: string[]; canOffer: boolean;
@@ -180,6 +180,29 @@ function CandidateDetail({ id, onClose, onChanged, onMakeOffer }: { id: string; 
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const app = data?.application;
+  const [uploading, setUploading] = useState(false);
+
+  /** Upload a resume file to the encrypted documents store, linked to this candidate. */
+  async function uploadResume(file: File | undefined) {
+    if (!file) return;
+    setUploading(true);
+    setActionError(null);
+    try {
+      const body = new FormData();
+      body.set("ownerKind", "CANDIDATE");
+      body.set("jobApplicationId", id);
+      body.set("category", "Resume");
+      body.set("type", "OTHER");
+      body.set("file", file);
+      const res = await fetch("/api/documents", { method: "POST", body });
+      if (!res.ok) throw new Error(((await res.json().catch(() => null)) as { error?: string } | null)?.error ?? "Upload failed");
+      toast.success("Resume uploaded");
+      await reload();
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : "Upload failed");
+    }
+    setUploading(false);
+  }
 
   async function move(stage: string, why?: string) {
     setBusy(true);
@@ -209,6 +232,13 @@ function CandidateDetail({ id, onClose, onChanged, onMakeOffer }: { id: string; 
                 <p className="text-xs text-slate-500">{app.opening.title} · applied {fmtDate(app.appliedAt)}{app.source ? ` · ${app.source}` : ""}{app.noticeDays != null ? ` · notice ${app.noticeDays} days` : ""}</p>
                 {(app.currentCtc != null || app.expectedCtc != null) && <p className="text-xs text-slate-500">CTC now {app.currentCtc != null ? fmtMoney(app.currentCtc) : "—"} · expected {app.expectedCtc != null ? fmtMoney(app.expectedCtc) : "—"}</p>}
                 {app.resumeUrl && <a href={app.resumeUrl} target="_blank" rel="noopener noreferrer nofollow" className="inline-flex items-center gap-1 text-xs font-medium text-brand-700 hover:underline">Resume <ExternalLink size={12} /></a>}
+                {app.resumeDocumentId && <a href={`/api/documents?id=${encodeURIComponent(app.resumeDocumentId)}`} download className="ml-2 inline-flex items-center gap-1 text-xs font-medium text-brand-700 hover:underline">Uploaded resume</a>}
+                {app.canUploadResume && (
+                  <label className="mt-1 block text-xs text-slate-500">
+                    {app.resumeDocumentId ? "Replace resume file" : "Upload resume file"} (PDF, JPEG or PNG, up to 3 MB)
+                    <input type="file" aria-label="Resume file" className="mt-1 block text-xs" accept="application/pdf,image/jpeg,image/png" disabled={uploading} onChange={(e) => { void uploadResume(e.target.files?.[0]); e.target.value = ""; }} />
+                  </label>
+                )}
                 {app.notes && <p className="mt-1 whitespace-pre-wrap text-xs text-slate-500">{app.notes}</p>}
                 {app.rejectReason && <p className="mt-1 text-xs text-red-700">Rejected: {app.rejectReason}</p>}
               </div>

@@ -111,6 +111,23 @@ export function auditChanges(before: Record<string, unknown>, after: Record<stri
   return changes;
 }
 
+/** Pay, bank and statutory fields (and statutory applicability) a manager never receives. */
+export const MANAGER_HIDDEN = [
+  "baseSalary", "bankName", "bankAccount", "bankIfsc", "panNumber", "uanNumber", "pfNumber", "esiNumber",
+  "pfApplicable", "epsEligible", "higherPensionOpted", "ptExempt", "salary",
+] as const;
+
+/**
+ * An employee row as a manager may see it: no pay, bank or statutory fields,
+ * and the plant as id and name only (no registrations or coordinates).
+ */
+export function stripForManager<T extends { location?: { id: string; name: string } | null }>(employee: T): Omit<T, (typeof MANAGER_HIDDEN)[number]> {
+  const safe: Record<string, unknown> = { ...employee };
+  for (const key of MANAGER_HIDDEN) delete safe[key];
+  safe.location = employee.location ? { id: employee.location.id, name: employee.location.name } : null;
+  return safe as Omit<T, (typeof MANAGER_HIDDEN)[number]>;
+}
+
 /** Names of sensitive fields that were given a value, for the creation audit. */
 export function sensitiveFieldsSet(input: Record<string, unknown>) {
   return [...SENSITIVE].filter((key) => normalise(input[key]) !== null && !(key === "baseSalary" && Number(input[key]) === 0));

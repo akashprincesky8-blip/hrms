@@ -67,6 +67,10 @@ export interface FilingEmployee {
   separationType?: string | null;
   /** Current plant state, used when the payslip does not record one. */
   state?: string | null;
+  /** Employee.pfApplicable: false = not a PF member (a PF deduction is then reported with a warning). */
+  pfApplicable?: boolean | null;
+  /** Employee.epsEligible: false = no EPS; the whole employer share goes to EPF. */
+  epsEligible?: boolean | null;
   /**
    * Plant the payslip was calculated at (Payslip.locationId), else the
    * employee's current plant for payslips from before Stage 6 (see
@@ -221,6 +225,12 @@ export interface PfRates {
   epsRate: number;
   edliRate: number | null;
   adminChargesRate: number | null;
+  /**
+   * Minimum EPF administrative charges per month for the establishment, when
+   * the published PF rule payload carries one (`adminChargesMinimum`); null =
+   * no minimum applied (the charge is the rate times EPF wages).
+   */
+  adminChargesMinimum?: number | null;
   wageCeiling: number;
   ceilingApplies: boolean;
 }
@@ -237,8 +247,10 @@ export const DEFAULT_EPS_RATE = 8.33;
 export function resolvePfRates(rule: (RuleRef & { payload: PfPayload }) | null, payroll: Pick<PayrollRules, "pfEmployeeRate" | "pfWageCeiling">) {
   if (rule) {
     const p = rule.payload;
+    const minimum = (p as { adminChargesMinimum?: unknown }).adminChargesMinimum;
     return {
-      rates: { employeeRate: p.employeeRate, employerRate: p.employerRate, epsRate: p.epsRate, edliRate: p.edliRate, adminChargesRate: p.adminChargesRate, wageCeiling: p.wageCeiling, ceilingApplies: p.ceilingApplies } satisfies PfRates,
+      rates: { employeeRate: p.employeeRate, employerRate: p.employerRate, epsRate: p.epsRate, edliRate: p.edliRate, adminChargesRate: p.adminChargesRate,
+        adminChargesMinimum: typeof minimum === "number" && Number.isFinite(minimum) && minimum > 0 ? minimum : null, wageCeiling: p.wageCeiling, ceilingApplies: p.ceilingApplies } satisfies PfRates,
       source: sourceOf(rule, "PF"),
       assumptions: [] as string[],
     };
@@ -281,7 +293,9 @@ const UAN_RE = /^\d{12}$/;
  * Members are employees with a PF deduction line this month. EPF wages are
  * the wages payroll computed contributions on (capped at the ceiling when the
  * rule says so); EPS and EDLI wages are capped at the ceiling; EPS is nil for
- * a member who reached 58 before the month began. EE share is the PF amount
+ * a member who reached 58 before the month began or who is not EPS-eligible
+ * (Employee.epsEligible false; payroll stores EPS wages 0 for them, and for
+ * a higher-pension member EPS wages above the ceiling). EE share is the PF amount
  * actually deducted; EPS = EPS wages × EPS rate and the difference = EPF
  * wages × employer rate - EPS, each rounded to whole rupees as EPFO does.
  */
@@ -301,6 +315,7 @@ export function buildPfEcr(slips: FilingSlip[], ctx: FilingContext, pf: ReturnTy
     const e = slip.employee;
     const deducted = lineAmount(slip.lines, "PF");
     if (deducted <= 0) { skipped++; continue; }
+    if (e.pfApplicable === false) errors.push({ ...who(e), message: "PF was deducted on this payslip although the employee is now marked PF not applicable; the file reports what was deducted. Check the employee record.", blocking: false });
     const uan = (e.uanNumber ?? "").replace(/\s+/g, "");
     if (!uan) { errors.push({ ...who(e), message: "PF was deducted but the employee has no UAN. Generate or link the UAN, add it to the employee record and regenerate.", blocking: true }); continue; }
     if (!UAN_RE.test(uan)) { errors.push({ ...who(e), message: "UAN must be exactly 12 digits; correct it on the employee record.", blocking: true }); continue; }
@@ -314,7 +329,8 @@ export function buildPfEcr(slips: FilingSlip[], ctx: FilingContext, pf: ReturnTy
     let eps = num(st?.epsWages) ?? Math.min(pfGross, rates.wageCeiling);
     const edli = num(st?.edliWages) ?? Math.min(pfGross, rates.wageCeiling);
     const at58 = birthdayAt(e.dateOfBirth, 58);
-    if (at58 === null) errors.push({ ...who(e), message: "No date of birth on record: EPS was included without checking the age-58 limit.", blocking: false });
+    if (e.epsEligible === false) eps = 0;
+    else if (at58 === null) errors.push({ ...who(e), message: "No date of birth on record: EPS was included without checking the age-58 limit.", blocking: false });
     else if (at58 <= first) eps = 0;
     else if (at58 <= last) errors.push({ ...who(e), message: "Turns 58 during this month: EPS is shown for the full month; EPFO limits EPS to the days before the 58th birthday, so check this line before upload.", blocking: false });
 
@@ -353,7 +369,8 @@ export function buildPfEcr(slips: FilingSlip[], ctx: FilingContext, pf: ReturnTy
       employerContribution: sum(rows.map((r) => r.epsContribution + r.epfEpsDifference)),
       ncpDays: sum(rows.map((r) => r.ncpDays)),
       edliCharges: rates.edliRate === null ? null : rupees((edliWagesTotal * rates.edliRate) / 100),
-      adminCharges: rates.adminChargesRate === null ? null : rupees((epfWagesTotal * rates.adminChargesRate) / 100),
+      adminCharges: rates.adminChargesRate === null ? null
+        : Math.max(rows.length && rates.adminChargesMinimum ? rupees(rates.adminChargesMinimum) : 0, rupees((epfWagesTotal * rates.adminChargesRate) / 100)),
       assumptions: pf.assumptions,
       rates,
       skippedWithoutPf: skipped,

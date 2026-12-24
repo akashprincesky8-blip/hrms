@@ -2,11 +2,12 @@
  * Presence gate for punches.
  *
  * A punch is accepted only when every enabled requirement is satisfied:
- *   1. an optional server-issued, single-use punch slip (proves this device
- *      asked to punch this employee a moment ago),
+ *   1. a server-issued, single-use punch slip (proves this device asked to
+ *      punch this employee a moment ago; mandatory for office devices),
  *   2. face evidence re-checked on the server against the enrolled template,
  *   3. a WebAuthn assertion from the device's own fingerprint/face unlock,
- *   4. an authorised operator when one employee verifies another.
+ *   4. an authorised operator when one employee verifies another (a manager,
+ *      unless named on the verifier allowlist, only for their own team).
  *
  * Nothing is trusted from the client: the face similarity is recomputed and a
  * passkey assertion is cryptographically verified before the punch commits.
@@ -58,12 +59,8 @@ export async function issuePunchSlip(input: {
   return { token, expiresAt: expiresAt.toISOString(), employeeId: input.employeeId, moment: input.moment };
 }
 
-/** Consume a slip exactly once, inside the caller's transaction. */
-export async function consumePunchSlip(
-  tx: Prisma.TransactionClient,
-  input: { companyId: string; employeeId: string; moment: "IN" | "OUT"; token?: string | null },
-) {
-  if (!input.token) return null;
+/** Check a slip's signature, owner, action and expiry (no database access). */
+function verifySlipToken(input: { companyId: string; employeeId: string; moment: "IN" | "OUT"; token: string }) {
   const [encoded, signature] = input.token.split(".");
   if (!encoded || !signature) throw new ApiError(400, "Invalid punch code. Scan again.");
   let raw: string;
@@ -85,6 +82,35 @@ export async function consumePunchSlip(
   if (!expires || !nonce || Number(expires) < Date.now()) {
     throw new ApiError(400, "The punch code expired. Scan again.");
   }
+}
+
+/**
+ * Validate a slip without using it up: signed for this employee and action,
+ * unexpired, unused, and (for an office device) issued to a device. The
+ * kiosk runs this before any attendance rule so even a "missed check-in"
+ * report needs a genuine, fresh code.
+ */
+export async function assertPunchSlipUsable(input: { companyId: string; employeeId: string; moment: "IN" | "OUT"; token: string; kiosk?: boolean }) {
+  verifySlipToken(input);
+  const slip = await db.punchVerification.findFirst({ where: { tokenHash: hash(input.token), companyId: input.companyId } });
+  if (!slip || slip.consumedAt) throw new ApiError(400, "This punch code was already used. Scan again.");
+  if (input.kiosk && slip.purpose !== "KIOSK") throw new ApiError(400, "This punch code was not issued to an office device. Scan again.");
+  return slip;
+}
+
+/** Use up a slip outside a punch (e.g. a reported missed check-in); false if it was already used. */
+export async function burnPunchSlip(companyId: string, token: string) {
+  const claimed = await db.punchVerification.updateMany({ where: { tokenHash: hash(token), companyId, consumedAt: null }, data: { consumedAt: new Date() } });
+  return claimed.count === 1;
+}
+
+/** Consume a slip exactly once, inside the caller's transaction. */
+export async function consumePunchSlip(
+  tx: Prisma.TransactionClient,
+  input: { companyId: string; employeeId: string; moment: "IN" | "OUT"; token?: string | null },
+) {
+  if (!input.token) return null;
+  verifySlipToken({ ...input, token: input.token });
   const claimed = await tx.punchVerification.updateMany({
     where: { tokenHash: hash(input.token), companyId: input.companyId, consumedAt: null },
     data: { consumedAt: new Date() },
@@ -174,6 +200,11 @@ export async function verifyPresence(input: PresenceGateInput): Promise<Presence
     if (input.policy.supervisorIds.length && !(input.operatorUserId && input.policy.supervisorIds.includes(input.operatorUserId))) {
       throw new ApiError(403, "This employee is not authorised as a presence verifier");
     }
+    // Without an allowlist a manager verifies only their own team (HR and
+    // Admin may verify anyone in the company).
+    if (!input.policy.supervisorIds.length && input.operatorRole === "MANAGER") {
+      await assertManagerTeam(input.companyId, input.operatorEmployeeId!, input.employeeId);
+    }
   }
 
   const needsFace = input.policy.faceRequired || isBuddy || !!input.deviceRequiresFace;
@@ -244,6 +275,12 @@ export async function verifyPresence(input: PresenceGateInput): Promise<Presence
     // client-reported stationId is informational.
     source: input.deviceCode ? "FACE_KIOSK" : "PWA",
   };
+}
+
+/** A manager may verify only a direct report. */
+export async function assertManagerTeam(companyId: string, managerEmployeeId: string, employeeId: string) {
+  const report = await db.employee.findFirst({ where: { id: employeeId, companyId, managerId: managerEmployeeId }, select: { id: true } });
+  if (!report) throw new ApiError(403, "A manager can only verify punches of their own team");
 }
 
 /** The kiosk may only punch for employees it is allowed to serve. */

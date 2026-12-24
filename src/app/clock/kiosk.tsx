@@ -9,6 +9,8 @@
  *
  * Design constraints:
  *  - The camera frame never leaves the device; only a 128-number descriptor.
+ *  - The device never holds face templates: the server identifies the face
+ *    (1:N), issues a single-use punch code, and re-checks the face on punch.
  *  - The device key lives in localStorage on this one device and is entered by
  *    an admin during setup. It is not an employee credential.
  *  - Every punch is re-verified on the server (template, geofence, shift rules,
@@ -17,14 +19,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Camera, CameraOff, CheckCircle2, Clock3, Fingerprint, Loader2, LogIn, LogOut, RefreshCw, ShieldCheck, XCircle } from "lucide-react";
 import { startAuthentication } from "@simplewebauthn/browser";
-import { captureFace, loadEnrolled, matchDescriptor, startCamera, stopCamera, type EnrolledFace, type FaceCapture } from "@/lib/face-client";
+import { captureFace, freshDevicePosition, loadEnrolled, startCamera, stopCamera, type FaceCapture, type KioskRosterEntry } from "@/lib/face-client";
 import { Badge } from "@/components/ui";
-import { todayISO } from "@/lib/utils";
 
 const KEY_STORAGE = "nypun.kiosk.key";
 
 interface KioskInfo {
-  device: { code: string; label: string; requireFace: boolean; allowBuddy: boolean };
+  device: { code: string; label: string; requireFace: boolean; allowBuddy: boolean; requiresLocation?: boolean };
   policy: { matchThreshold: number; minimumQuality: number; buddyPunch: boolean; passkeyRequired: boolean };
   timezone: string;
   today: string;
@@ -35,9 +36,17 @@ interface KioskInfo {
   rosterLimit?: number;
 }
 
-type PunchState = Record<string, { checkedIn: boolean; checkedOut: boolean }>;
+/** What the server answered for a scanned face. */
+interface Identified {
+  identity: string;
+  slip: string;
+  moment: "IN" | "OUT";
+  templateId: string;
+  similarity: number;
+  employee: { id: string; name: string; code: string };
+}
 
-type Phase = "idle" | "scanning" | "matched" | "saving" | "done" | "error";
+type Phase = "idle" | "scanning" | "saving" | "done" | "error";
 
 interface PunchResponse {
   ok: boolean;
@@ -53,10 +62,10 @@ export default function KioskScreen() {
   const [deviceKey, setDeviceKey] = useState("");
   const [keyDraft, setKeyDraft] = useState("");
   const [info, setInfo] = useState<KioskInfo | null>(null);
-  const [roster, setRoster] = useState<EnrolledFace[]>([]);
+  const [roster, setRoster] = useState<KioskRosterEntry[]>([]);
   const [phase, setPhase] = useState<Phase>("idle");
   const [message, setMessage] = useState("");
-  const [match, setMatch] = useState<{ employee: EnrolledFace; similarity: number; quality: number } | null>(null);
+  const [match, setMatch] = useState<{ employee: { name: string; code: string }; similarity: number } | null>(null);
   const [result, setResult] = useState<PunchResponse | null>(null);
   // Set after mount only, so the server render never disagrees with the browser clock.
   const [now, setNow] = useState<Date | null>(null);
@@ -134,28 +143,17 @@ export default function KioskScreen() {
       streamRef.current = await startCamera(videoRef.current);
       // Two short attempts: people blink, look down, or the first frame is dark.
       let captured: FaceCapture | null = null;
-      let best: { employee: EnrolledFace; similarity: number } | null = null;
-      for (let attempt = 0; attempt < 2 && !best; attempt++) {
-        captured = await captureFace(videoRef.current);
-        if (captured.quality < info.policy.minimumQuality) {
-          setMessage(`Hold still — image quality ${captured.quality}% (need ${info.policy.minimumQuality}%)`);
-          continue;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const frame = await captureFace(videoRef.current);
+        if (frame.quality >= info.policy.minimumQuality) {
+          captured = frame;
+          break;
         }
-        const found = matchDescriptor(captured.descriptor, roster, info.policy.matchThreshold);
-        best = found ? { employee: found.row, similarity: found.similarity } : null;
+        setMessage(`Hold still — image quality ${frame.quality}% (need ${info.policy.minimumQuality}%)`);
       }
       if (videoRef.current) stopCamera(videoRef.current);
-      if (!captured) throw new Error("Could not capture your face. Try again.");
-      if (!best) {
-        setPhase("error");
-        setMessage("Face not recognised. Ask HR to enrol your face, or use the HR/Manager verify option.");
-        return;
-      }
-      // Local match is only a shortcut; the server re-checks the descriptor
-      // against its own copy of the template before recording the punch.
-      setMatch({ employee: best.employee, similarity: best.similarity, quality: captured.quality });
-      setPhase("matched");
-      void submit(best.employee, captured, best.similarity);
+      if (!captured) throw new Error("Could not capture a clear face. Try again.");
+      await submit(captured);
     } catch (error) {
       if (videoRef.current) stopCamera(videoRef.current);
       setPhase("error");
@@ -165,28 +163,31 @@ export default function KioskScreen() {
     }
   }
 
-  async function submit(employee: EnrolledFace, captured: FaceCapture, similarity: number) {
+  async function submit(captured: FaceCapture) {
     if (!info) return;
     setPhase("saving");
+    const capturedAt = new Date().toISOString();
     try {
-      const identify = await callJson("/api/punch", {
+      // The server finds whose face this is and whether it is an IN or OUT,
+      // and issues the single-use punch code the punch below must carry.
+      const identified = (await callJson("/api/punch", {
         action: "identify",
-        employeeId: employee.employeeId,
-        similarity,
+        descriptor: captured.descriptor,
         quality: captured.quality,
-      });
-      // Re-read the punch state right before choosing IN/OUT: another device
-      // or the phone app may have punched, and the server computes it for the
-      // current date (a kiosk left running past midnight never uses a stale
-      // one). If the read fails, fall back to the last known state.
-      const fresh = await refreshStatus();
-      const moment = decideMoment(employee, fresh ?? todayState);
+        capturedAt,
+      })) as unknown as Identified;
+      setMatch({ employee: identified.employee, similarity: identified.similarity });
+      // A geofenced office needs this device's current position.
+      const position = info.device.requiresLocation ? await freshDevicePosition() : null;
+      if (info.device.requiresLocation && !position) {
+        throw new Error("This device needs its location to record punches. Allow location access and try again.");
+      }
       // Company policy may demand a passkey on every punch: fetch a
       // KIOSK_PUNCH challenge for this employee and let the authenticator
       // (this device's fingerprint/face unlock) produce the assertion.
       let passkey: unknown;
       if (info.policy.passkeyRequired) {
-        const res = await fetch(`/api/punch/passkey?code=${encodeURIComponent(employee.code)}`, {
+        const res = await fetch(`/api/punch/passkey?code=${encodeURIComponent(identified.employee.code)}`, {
           headers: { "x-device-key": deviceKey },
         });
         const data = await res.json().catch(() => ({})) as { error?: string; options?: Parameters<typeof startAuthentication>[0]["optionsJSON"] };
@@ -195,84 +196,28 @@ export default function KioskScreen() {
       }
       const punch = await callJson("/api/punch", {
         action: "punch",
-        identity: identify.identity,
-        moment,
+        identity: identified.identity,
+        slip: identified.slip,
+        moment: identified.moment,
         evidence: {
           method: "FACE",
           descriptor: captured.descriptor,
-          similarity,
           quality: captured.quality,
-          capturedAt: new Date().toISOString(),
-          templateId: employee.templateId,
+          capturedAt,
+          templateId: identified.templateId,
           stationId: info.device.code,
         },
+        ...(position ?? {}),
         ...(passkey ? { passkey } : {}),
       });
       setResult(punch as unknown as PunchResponse);
       setPhase("done");
-      // Keep the local in/out state in step with the server so the next person
-      // (or the same employee coming back) is not offered the wrong action.
-      setTodayState((all) => ({
-        ...all,
-        [employee.employeeId]: { checkedIn: true, checkedOut: moment === "OUT" },
-      }));
-      window.setTimeout(() => {
-        reset(true);
-        void refreshStatus();
-      }, 8000);
+      window.setTimeout(() => reset(true), 8000);
     } catch (error) {
       setPhase("error");
       setMessage(error instanceof Error ? error.message : "Punch failed");
     }
   }
-
-  /**
-   * The screen decides in/out from the employee's own record today, fetched by
-   * the device. The server still rejects an impossible sequence, so this is a
-   * convenience, not a security decision.
-   */
-  function decideMoment(employee: EnrolledFace, state: PunchState): "IN" | "OUT" {
-    return state[employee.employeeId]?.checkedIn && !state[employee.employeeId]?.checkedOut ? "OUT" : "IN";
-  }
-
-  const [todayState, setTodayState] = useState<PunchState>({});
-  const hasInfo = !!info;
-
-  /**
-   * Current state from the server. No date is sent: the server works it out
-   * for "now" in the company timezone, including an open night shift that
-   * started yesterday.
-   */
-  const refreshStatus = useCallback(async (): Promise<PunchState | null> => {
-    if (!deviceKey || !hasInfo) return null;
-    try {
-      const response = await fetch("/api/punch/status", { headers: { "x-device-key": deviceKey }, cache: "no-store" });
-      if (!response.ok) return null;
-      const data = (await response.json()) as { date?: string; rows: { employeeId: string; checkedIn: boolean; checkedOut: boolean }[] };
-      const state: PunchState = Object.fromEntries(data.rows.map((r) => [r.employeeId, { checkedIn: r.checkedIn, checkedOut: r.checkedOut }]));
-      setTodayState(state);
-      if (data.date) setInfo((current) => (current && current.today !== data.date ? { ...current, today: data.date! } : current));
-      return state;
-    } catch {
-      /* the kiosk keeps working; the server still rejects an impossible punch */
-      return null;
-    }
-  }, [deviceKey, hasInfo]);
-
-  useEffect(() => {
-    void refreshStatus();
-  }, [refreshStatus]);
-
-  // When the company-timezone date rolls over while the screen stays open,
-  // drop yesterday's flags and fetch the new day's state.
-  const timezone = info?.timezone;
-  const localDay = now && timezone ? todayISO(now, timezone) : null;
-  const lastDay = useRef<string | null>(null);
-  useEffect(() => {
-    if (!localDay) return;
-    if (lastDay.current && lastDay.current !== localDay) void refreshStatus();
-    lastDay.current = localDay;
-  }, [localDay, refreshStatus]);
 
   async function callJson(url: string, body: unknown) {
     const response = await fetch(url, {
@@ -351,7 +296,7 @@ export default function KioskScreen() {
             <p className="text-sm">{phase === "scanning" ? "Reading your face…" : "Recording your punch…"}</p>
           </div>
         )}
-        {phase === "matched" && match && (
+        {(phase === "saving" || phase === "done") && match && (
           <div className="absolute inset-x-0 bottom-0 bg-slate-900/80 p-3 text-white">
             <p className="text-lg font-semibold">{match.employee.name}</p>
             <p className="text-xs text-slate-300">{match.employee.code} · match {(match.similarity * 100).toFixed(0)}%</p>

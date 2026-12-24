@@ -83,7 +83,7 @@ export default function PlantsPage() {
       setStates(loc.states);
       setMinWageOptions(loc.minWageOptions ?? { industries: [], zones: [] });
       if (["ADMIN", "HR"].includes(me.user.role)) {
-        const opts = await api<{ employees: EmployeeOption[] }>("/api/employees?view=options");
+        const opts = await api<{ employees: EmployeeOption[] }>("/api/employees?view=options&for=plants.manage");
         setEmployees(opts.employees);
       }
       if (me.user.role === "ADMIN") setUsers((await api<{ users: AccessUser[] }>("/api/users/plants")).users);
@@ -144,6 +144,17 @@ export default function PlantsPage() {
     }
   }
 
+  /** Deactivate (or reactivate) a plant: its history stays linked to it. */
+  async function setActive(plant: Plant, isActive: boolean) {
+    try {
+      await patch(`/api/locations?id=${plant.id}`, { isActive });
+      toast.success(isActive ? `${plant.name} reactivated` : `${plant.name} deactivated`);
+      await load();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Could not update the plant");
+    }
+  }
+
   async function remove(plant: Plant) {
     if (!window.confirm(`Delete ${plant.name}? This cannot be undone.`)) return;
     try {
@@ -151,7 +162,13 @@ export default function PlantsPage() {
       toast.success("Plant deleted");
       await load();
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Could not delete the plant");
+      const message = e instanceof Error ? e.message : "Could not delete the plant";
+      // A plant with payslips, incidents, devices... is kept: offer to deactivate it.
+      if (plant.isActive && /deactivate it instead/i.test(message) && window.confirm(`${message}.\n\nDeactivate ${plant.name} now?`)) {
+        await setActive(plant, false);
+        return;
+      }
+      toast.error(message);
     }
   }
 
@@ -245,6 +262,7 @@ export default function PlantsPage() {
                       {isEditor && (
                         <>
                           <button onClick={() => open(p)} className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700" aria-label={`Edit ${p.name}`}><Pencil size={14} /></button>
+                          <button onClick={() => setActive(p, !p.isActive)} className="rounded px-1.5 py-1 text-xs text-slate-500 hover:bg-slate-100 hover:text-slate-700" aria-label={`${p.isActive ? "Deactivate" : "Reactivate"} ${p.name}`}>{p.isActive ? "Deactivate" : "Reactivate"}</button>
                           <button onClick={() => remove(p)} className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600" aria-label={`Delete ${p.name}`}><Trash2 size={14} /></button>
                         </>
                       )}

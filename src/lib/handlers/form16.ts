@@ -4,9 +4,10 @@ import { registerApprovalHandler } from "../approval-handlers";
 import { writeAudit } from "../audit";
 import { notifyEmployee, personName } from "../notify";
 import {
-  allowedDeductions, annualTax, countedItems, fyPayslips, fyQuarter, fyRange, missingRuleMessage, payslipTaxableGross, payslipTds,
-  readPreviousEmployer, taxRulesFor, taxableIncomeOf, type TaxRegimeName,
+  annualTax, countedItems, fyMonths, fyPayslips, fyQuarter, fyRange, loadDeclarationBasis, missingRuleMessage, payslipPfAndPt, payslipTaxableGross, payslipTds,
+  salaryDeductions, taxRulesFor, taxableIncomeOf, type TaxRegimeName,
 } from "../income-tax";
+import { paidSettlementTax, settlementTotals } from "../settlement-tax";
 
 /**
  * Form 16 for one employee and financial year.
@@ -47,9 +48,9 @@ export interface PartB {
   employee: { id: string; employeeCode: string; name: string; pan: string | null; designation: string | null; periodFrom: string; periodTo: string };
   regime: TaxRegimeName;
   declarationStatus: string | null;
-  salary: { section17_1: number; section17_2: number; section17_3: number; fromPreviousEmployer: number; total: number };
+  salary: { section17_1: number; section17_2: number; section17_3: number; fromPreviousEmployer: number; total: number; fromSettlement?: number };
   exemptionsSection10: { bySection: Record<string, number>; total: number };
-  deductionsSection16: { standardDeduction: number; total: number };
+  deductionsSection16: { standardDeduction: number; professionalTax?: number; total: number };
   incomeChargeableSalaries: number;
   houseProperty: { section24B: number };
   grossTotalIncome: number;
@@ -71,50 +72,72 @@ export async function buildPartB(tx: Tx, companyId: string, employeeId: string, 
       id: true, employeeCode: true, firstName: true, lastName: true, panNumber: true, dateOfJoining: true, dateOfLeaving: true,
       designation: { select: { title: true } },
       company: { select: { name: true, legalName: true, settings: { select: { billingJson: true } } } },
-      taxDeclarations: { where: { fy }, select: { regime: true, status: true, itemsJson: true, previousEmployerJson: true } },
+      taxDeclarations: { where: { fy }, select: { id: true, regime: true, status: true, itemsJson: true, previousEmployerJson: true } },
     },
   });
   if (!employee) throw new ApiError(404, "Employee not found");
   const slips = await fyPayslips(tx, companyId, employeeId, fy);
-  if (!slips.length) throw new ApiError(409, `No completed or approved payroll for ${employee.employeeCode} in FY ${fy}; there is nothing to certify`);
+  const settlements = (await paidSettlementTax(tx, companyId, [employeeId], fy)).get(employeeId) ?? [];
+  if (!slips.length && !settlements.length) throw new ApiError(409, `No completed or approved payroll for ${employee.employeeCode} in FY ${fy}; there is nothing to certify`);
 
   const declaration = employee.taxDeclarations[0] ?? null;
-  const counts = !!declaration && (declaration.status === "SUBMITTED" || declaration.status === "VERIFIED");
-  const regime: TaxRegimeName = counts ? declaration.regime : "NEW";
+  // Regime: the declaration's, or after a reopen the last submitted one (see declarationBasis).
+  const basis = await loadDeclarationBasis(tx, companyId, declaration);
+  const regime: TaxRegimeName = basis.regime;
   const rules = await taxRulesFor(tx, companyId, fy, regime);
   if (!rules) throw new ApiError(409, missingRuleMessage(fy, regime));
   // Only verified amounts reach a certificate.
   const verified = declaration?.status === "VERIFIED" ? countedItems(declaration) : [];
-  const allowed = allowedDeductions(rules, verified);
-  const previous = counts ? readPreviousEmployer(declaration.previousEmployerJson) : null;
+  const pfPaid = round(slips.reduce((s, p) => s + payslipPfAndPt(p).pf, 0));
+  const ptPaid = round(slips.reduce((s, p) => s + payslipPfAndPt(p).pt, 0));
+  // Employee PF counts under 80C and professional tax under 16(iii) where the rule allows them.
+  const allowed = salaryDeductions(rules, { items: verified, employeePf: pfPaid, professionalTax: ptPaid });
+  const previous = basis.counts ? basis.previous : null;
+  const settled = settlementTotals(settlements);
 
-  const salary17_1 = round(slips.reduce((s, p) => s + payslipTaxableGross(p), 0));
+  const fromSettlement = settled.gross;
+  const salary17_1 = round(slips.reduce((s, p) => s + payslipTaxableGross(p), 0) + fromSettlement);
   const fromPrevious = round(previous?.income ?? 0);
   const totalSalary = round(salary17_1 + fromPrevious);
   const pick = (sections: readonly string[]) => Object.fromEntries(Object.entries(allowed.bySection).filter(([k, v]) => sections.includes(k) && v > 0));
-  const exemptions = pick(SALARY_EXEMPTIONS);
-  const exemptTotal = Object.values(exemptions).reduce((s, v) => s + v, 0);
+  const exemptions: Record<string, number> = {
+    ...pick(SALARY_EXEMPTIONS),
+    ...(settled.exemptGratuity > 0 ? { "10(10) gratuity": settled.exemptGratuity } : {}),
+    ...(settled.exemptLeave > 0 ? { "10(10AA) leave encashment": settled.exemptLeave } : {}),
+  };
+  const exemptTotal = round(Object.values(exemptions).reduce((s, v) => s + v, 0));
   const standardDeduction = Math.min(rules.standardDeduction, Math.max(0, totalSalary - exemptTotal));
-  const chargeable = round(Math.max(0, totalSalary - exemptTotal - standardDeduction));
+  const professionalTax = Math.min(allowed.professionalTax, Math.max(0, totalSalary - exemptTotal - standardDeduction));
+  const chargeable = round(Math.max(0, totalSalary - exemptTotal - standardDeduction - professionalTax));
   const section24B = allowed.bySection["24B"] ?? 0;
   const viaSections = Object.fromEntries(Object.entries(allowed.bySection).filter(([k, v]) => !(SALARY_EXEMPTIONS as readonly string[]).includes(k) && !(HOUSE_PROPERTY as readonly string[]).includes(k) && v > 0));
   const viaTotal = Object.values(viaSections).reduce((s, v) => s + v, 0);
   const grossTotal = round(chargeable - section24B);
-  const taxable = Math.max(0, taxableIncomeOf({ rules, projectedAnnualGross: salary17_1, previousEmployerIncome: fromPrevious, deductions: allowed.total }));
+  const taxable = Math.max(0, taxableIncomeOf({ rules, projectedAnnualGross: salary17_1, previousEmployerIncome: fromPrevious, deductions: allowed.total + settled.exemptGratuity + settled.exemptLeave }));
   const tax = annualTax(rules, taxable);
 
+  // Settlement TDS falls in the quarter it was paid (the last quarter when paid after the year).
+  const months = fyMonths(fy);
+  const settlementQuarter = (month: string) => (months.includes(month) ? fyQuarter(month) : 4);
   const quarters = [1, 2, 3, 4].map((q) => {
     const inQuarter = slips.filter((s) => fyQuarter(s.payrollRun.month) === q);
-    return { quarter: `Q${q}`, months: inQuarter.map((s) => s.payrollRun.month), amount: round(inQuarter.reduce((s, p) => s + payslipTds(p), 0)) };
+    const fnf = settlements.filter((t) => settlementQuarter(t.paidMonth) === q);
+    return {
+      quarter: `Q${q}`,
+      months: [...new Set([...inQuarter.map((s) => s.payrollRun.month), ...fnf.map((t) => t.paidMonth)])].sort(),
+      amount: round(inQuarter.reduce((s, p) => s + payslipTds(p), 0) + fnf.reduce((s, t) => s + t.deducted, 0)),
+    };
   });
   const tdsTotal = round(quarters.reduce((s, q) => s + q.amount, 0));
   const previousTds = round(previous?.tds ?? 0);
   const billing = employee.company.settings?.billingJson as { companyAddress?: unknown } | null | undefined;
   const start = Number(fy.slice(0, 4));
   const notes = [
-    "Salary u/s 17(1) is gross earnings less loss of pay from payslips of completed or approved payroll runs; perquisites (17(2)) and profits in lieu of salary (17(3)) are not recorded by this system.",
-    declaration?.status === "VERIFIED" ? "Deductions and exemptions are the amounts HR verified on the employee's declaration, limited by the tax rule." : "No verified declaration: no deductions or exemptions are included.",
-    "Professional tax u/s 16(iii) and relief u/s 89 are not computed; check them before issuing.",
+    "Salary u/s 17(1) is gross earnings less loss of pay, late-arrival and unpaid gate-pass deductions and fine refunds, from payslips of completed or approved payroll runs; perquisites (17(2)) and profits in lieu of salary (17(3)) are not recorded by this system.",
+    ...(settlements.length ? [`Includes the paid full and final settlement: taxable components INR ${settled.gross.toFixed(2)} (exempt as entered by HR: gratuity INR ${settled.exemptGratuity.toFixed(2)}, leave encashment INR ${settled.exemptLeave.toFixed(2)}) and TDS INR ${settled.tds.toFixed(2)} deducted from it.`] : []),
+    declaration?.status === "VERIFIED" ? "Deductions and exemptions are the amounts HR verified on the employee's declaration, limited by the tax rule." : "No verified declaration: no declared deductions or exemptions are included.",
+    `Employee PF deducted by payroll (INR ${pfPaid.toFixed(2)}) is counted under section 80C and professional tax (INR ${ptPaid.toFixed(2)}) under section 16(iii) only where the tax rule allows them.`,
+    "Relief u/s 89 is not computed; check it before issuing.",
     `Tax rules: ${rules.source}.`,
   ];
   return {
@@ -134,9 +157,9 @@ export async function buildPartB(tx: Tx, companyId: string, employeeId: string, 
       periodTo: iso(employee.dateOfLeaving && employee.dateOfLeaving < endDate ? employee.dateOfLeaving : endDate),
     },
     regime, declarationStatus: declaration?.status ?? null,
-    salary: { section17_1: salary17_1, section17_2: 0, section17_3: 0, fromPreviousEmployer: fromPrevious, total: totalSalary },
+    salary: { section17_1: salary17_1, section17_2: 0, section17_3: 0, fromPreviousEmployer: fromPrevious, total: totalSalary, ...(fromSettlement ? { fromSettlement } : {}) },
     exemptionsSection10: { bySection: exemptions, total: exemptTotal },
-    deductionsSection16: { standardDeduction, total: standardDeduction },
+    deductionsSection16: { standardDeduction, professionalTax, total: round(standardDeduction + professionalTax) },
     incomeChargeableSalaries: chargeable,
     houseProperty: { section24B: -section24B },
     grossTotalIncome: grossTotal,

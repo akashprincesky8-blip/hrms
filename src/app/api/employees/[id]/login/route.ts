@@ -3,6 +3,8 @@ import bcrypt from "bcryptjs";
 import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth } from "@/lib/api";
 import { writeAudit } from "@/lib/audit";
+import { plantEmployeeFilter } from "@/lib/plant-scope";
+import { LOGIN_EMAIL_UNAVAILABLE } from "@/lib/employee-create";
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -16,14 +18,18 @@ export const POST = handle<Ctx>(async (_req, ctx) => {
   const { id } = await ctx.params;
   const temporaryPassword = `Np!${randomBytes(9).toString("base64url")}`;
   const passwordHash = await bcrypt.hash(temporaryPassword, 12);
+  // A plant-limited user creates logins only for employees of their plants.
+  const plant = await plantEmployeeFilter(session);
   const email = await db.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "Employee" WHERE id = ${id} FOR UPDATE`;
-    const employee = await tx.employee.findFirst({ where: { id, companyId: session.companyId } });
+    const employee = await tx.employee.findFirst({ where: { id, companyId: session.companyId, AND: [plant] } });
     if (!employee) throw new ApiError(404, "Employee not found");
     if (employee.userId) throw new ApiError(409, "This employee already has a login");
     if (employee.status === "EXITED") throw new ApiError(409, "Rehire the employee before creating a login");
     const email = employee.email.toLowerCase();
-    if (await tx.user.count({ where: { email } })) throw new ApiError(409, "Another login already uses this email");
+    // Logins are unique across companies: the message must not reveal that
+    // another organization uses this address.
+    if (await tx.user.count({ where: { email } })) throw new ApiError(409, LOGIN_EMAIL_UNAVAILABLE);
     const user = await tx.user.create({
       data: { email, passwordHash, role: "EMPLOYEE", companyId: session.companyId, mustChangePassword: true },
     });

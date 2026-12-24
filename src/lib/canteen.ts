@@ -16,7 +16,9 @@ import { addCalendarDays } from "./utils";
  *                       snapshotted when recorded. Payroll deducts the
  *                       unbilled rows of the month and stamps `payslipId`;
  *                       unbilled rows of earlier, already settled months
- *                       follow as arrears (canteenArrears).
+ *                       follow as arrears (canteenArrears). A full and final
+ *                       settlement recovers what is left and stamps
+ *                       `exitCaseId` instead; payroll never bills those.
  *
  * Rate for a consumption: the APPROVED meal of that code effective on the date
  * for the employee's plant; a plant-specific rate beats an all-plants one.
@@ -174,7 +176,8 @@ export function parseCanteenCsv(text: string): { rows: CanteenCsvRow[]; errors: 
 /**
  * Canteen amounts payroll deducts for a month, per employee id: every
  * consumption dated in [monthStart, monthEnd] not yet billed to a payslip
- * (`payslipId` null), with the row ids so payroll can stamp them.
+ * (`payslipId` null) and not recovered in a full and final settlement
+ * (`exitCaseId` null), with the row ids so payroll can stamp them.
  *
  * Called by the payroll engine inside its transaction; keep the signature.
  */
@@ -182,7 +185,7 @@ export async function canteenDeductions(tx: Tx, companyId: string, monthStart: D
   const from = new Date(Date.UTC(monthStart.getUTCFullYear(), monthStart.getUTCMonth(), monthStart.getUTCDate()));
   const to = new Date(Date.UTC(monthEnd.getUTCFullYear(), monthEnd.getUTCMonth(), monthEnd.getUTCDate()));
   const rows = await tx.canteenConsumption.findMany({
-    where: { companyId, payslipId: null, date: { gte: from, lte: to } },
+    where: { companyId, payslipId: null, exitCaseId: null, date: { gte: from, lte: to } },
     select: { id: true, employeeId: true, amount: true },
     orderBy: [{ employeeId: "asc" }, { date: "asc" }],
   });
@@ -200,7 +203,8 @@ export async function canteenDeductions(tx: Tx, companyId: string, monthStart: D
 const SETTLED_RUN_STATUSES = new Set(["COMPLETED", "LOCKED"]);
 
 /**
- * Canteen arrears: unbilled consumption (`payslipId` null) dated BEFORE
+ * Canteen arrears: unbilled consumption (`payslipId` null, and not recovered
+ * in a full and final settlement: `exitCaseId` null) dated BEFORE
  * `monthStart` that its own month's payroll will never bill, per employee. A
  * row qualifies only when its month's run is COMPLETED or LOCKED (entered
  * late, or left unbilled because it did not fit that month's pay) or that
@@ -215,7 +219,7 @@ const SETTLED_RUN_STATUSES = new Set(["COMPLETED", "LOCKED"]);
 export async function canteenArrears(tx: Tx, companyId: string, monthStart: Date): Promise<Map<string, { amount: number; entryIds: string[]; months: string[] }>> {
   const from = new Date(Date.UTC(monthStart.getUTCFullYear(), monthStart.getUTCMonth(), monthStart.getUTCDate()));
   const rows = await tx.canteenConsumption.findMany({
-    where: { companyId, payslipId: null, date: { lt: from } },
+    where: { companyId, payslipId: null, exitCaseId: null, date: { lt: from } },
     select: { id: true, employeeId: true, amount: true, date: true },
     orderBy: [{ employeeId: "asc" }, { date: "asc" }, { id: "asc" }],
   });

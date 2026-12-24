@@ -3,10 +3,12 @@ import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { gstinProblem } from "@/lib/billing";
 import { writeAudit } from "@/lib/audit";
+import { requirePermission } from "@/lib/permissions";
 
 /** GET: list billing clients (Tally ledger masters) for the company. */
 export const GET = handle(async (req: Request) => {
-  const session = await requireAuth(["ADMIN", "HR", "MANAGER"]);
+  const session = await requireAuth();
+  await requirePermission(session, "invoices.view", "COMPANY");
   const url = new URL(req.url);
   const type = url.searchParams.get("type");
   const search = url.searchParams.get("q")?.trim();
@@ -42,6 +44,7 @@ const clientSchema = z.object({
 
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR"]);
+  await requirePermission(session, "invoices.view", "COMPANY");
   const parsed = clientSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid client data"));
   const data = parsed.data;

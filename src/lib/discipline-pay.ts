@@ -29,10 +29,13 @@ import { todayISO } from "./utils";
  *   fineCapPercent          3   total fines in one wage period at most this
  *                               percent of that period's wages (Payment of
  *                               Wages Act s.8(3) convention).
- *   fineMaxMonths           (unset) when set, a fine is recovered only in the
- *                               first N payroll months from the month it was
- *                               imposed; anything left after that is reported,
- *                               not recovered.
+ *   fineMaxMonths           3   a fine is recovered only in the first N
+ *                               payroll months from the month it was imposed
+ *                               (3 months, about the 90 days of Payment of
+ *                               Wages Act s.8(6) convention); anything left
+ *                               after that is reported, not recovered. null =
+ *                               no limit (company choice). A stored policy
+ *                               without the key gets the default 3.
  *   suspensionSubsistence   firstDays 90 at firstPercent 50, later days at
  *                               laterPercent 75 of the per-day wage, counted in
  *                               calendar days from actionFrom across months
@@ -48,9 +51,12 @@ import { todayISO } from "./utils";
 type Tx = Prisma.TransactionClient;
 type Db = Pick<Tx, "disciplinaryCase">;
 
+/** Default recovery period of a fine, in payroll months (policy fineMaxMonths). */
+export const DEFAULT_FINE_MAX_MONTHS = 3;
+
 export const disciplinePolicySchema = z.strictObject({
   fineCapPercent: z.number().min(0).max(100).default(3),
-  fineMaxMonths: z.number().int().min(1).max(120).optional(),
+  fineMaxMonths: z.number().int().min(1).max(120).nullable().default(DEFAULT_FINE_MAX_MONTHS),
   suspensionSubsistence: z.strictObject({
     firstDays: z.number().int().min(0).max(3650).default(90),
     firstPercent: z.number().min(0).max(100).default(50),
@@ -80,6 +86,22 @@ const dateOnly = (d: Date | string) => {
   return new Date(Date.UTC(v.getUTCFullYear(), v.getUTCMonth(), v.getUTCDate()));
 };
 const paise = (n: number) => Math.round((n + Number.EPSILON) * 100);
+
+/**
+ * FineRecovery rows that count as recovered (or refunded): on payslips of
+ * COMPLETED / LOCKED runs (except `excludeRunId`, the run being recomputed),
+ * or settled in a full and final settlement that was not rejected (rejecting
+ * one deletes its rows; the status check is a guard). An exit case is
+ * PENDING, APPROVED, CLOSED (paid or recovered) or REJECTED.
+ */
+export function settledFineRecoveries(excludeRunId?: string): Prisma.FineRecoveryWhereInput {
+  return {
+    OR: [
+      { payslip: { payrollRun: { status: { in: ["COMPLETED", "LOCKED"] }, ...(excludeRunId ? { id: { not: excludeRunId } } : {}) } } },
+      { exitCaseId: { not: null }, exitCase: { status: { not: "REJECTED" } } },
+    ],
+  };
+}
 
 // ---------- Suspension ----------
 
@@ -169,7 +191,7 @@ export interface FineCase {
   caseNo: string;
   employeeId: string;
   fineAmount: number;
-  /** Recovered on payslips of COMPLETED / LOCKED runs other than the current one. */
+  /** Recovered on payslips of COMPLETED / LOCKED runs other than the current one, or in a full and final settlement. */
   recovered: number;
   outstanding: number;
   /** YYYY-MM-DD (company timezone) the fine was imposed: the decision, or the appeal decision that set it. */
@@ -179,7 +201,8 @@ export interface FineCase {
 /**
  * Decided FINE cases with an outstanding balance, per employee, oldest first.
  * Outstanding = fineAmount − recoveries on payslips of COMPLETED / LOCKED runs
- * (the current run's own rows are excluded: they are being recomputed).
+ * (the current run's own rows are excluded: they are being recomputed) and in
+ * full and final settlements not rejected (settledFineRecoveries).
  * Fines imposed after `lastDay` wait for a later month.
  */
 export async function loadFineCases(db: Db, companyId: string, employeeIds: string[], input: { lastDay: Date; timezone?: string; excludeRunId?: string }): Promise<Map<string, FineCase[]>> {
@@ -190,10 +213,7 @@ export async function loadFineCases(db: Db, companyId: string, employeeIds: stri
     select: {
       id: true, caseNo: true, employeeId: true, fineAmount: true, decidedAt: true, status: true,
       appeals: { select: { status: true, newAction: true, decidedOn: true } },
-      fineRecoveries: {
-        where: { payslip: { payrollRun: { status: { in: ["COMPLETED", "LOCKED"] }, ...(input.excludeRunId ? { id: { not: input.excludeRunId } } : {}) } } },
-        select: { amount: true },
-      },
+      fineRecoveries: { where: settledFineRecoveries(input.excludeRunId), select: { amount: true } },
     },
     orderBy: [{ decidedAt: "asc" }, { caseNo: "asc" }],
   });
@@ -224,15 +244,16 @@ function imposedDate(kase: { decidedAt: Date | null; appeals: { status: string; 
 export interface FineRefund { caseId: string; caseNo: string; employeeId: string; employeeCode: string; owed: number; netRecovered: number; amount: number }
 
 /**
- * Fines to pay back after an appeal. For each case with FineRecovery rows on
- * COMPLETED / LOCKED runs (other than the current one), the amount still owed
+ * Fines to pay back after an appeal. For each case with settled FineRecovery
+ * rows (COMPLETED / LOCKED runs other than the current one, or a full and
+ * final settlement not rejected: settledFineRecoveries), the amount still owed
  * is fineAmount while the case is a FINE, else 0 (appeal UPHELD -> NONE, or
  * MODIFIED to another action). When the net recovered (recoveries minus
  * earlier refunds, which are stored as negative rows) is more than that, the
  * excess is refunded. Cases under a pending appeal wait for its decision.
  */
 export async function loadFineRefunds(db: Db, companyId: string, input: { excludeRunId?: string } = {}): Promise<FineRefund[]> {
-  const settled = { payslip: { payrollRun: { status: { in: ["COMPLETED", "LOCKED"] as ("COMPLETED" | "LOCKED")[] }, ...(input.excludeRunId ? { id: { not: input.excludeRunId } } : {}) } } };
+  const settled = settledFineRecoveries(input.excludeRunId);
   const cases = await db.disciplinaryCase.findMany({
     where: { companyId, status: { not: "APPEALED" }, fineRecoveries: { some: settled } },
     select: {
@@ -278,7 +299,7 @@ export function allocateFines(cases: FineCase[], input: { month: string; wages: 
   for (const kase of cases) {
     const due = paise(kase.outstanding);
     if (due <= 0) continue;
-    if (input.policy.fineMaxMonths !== undefined && monthIndex(input.month) - monthIndex(kase.imposedOn.slice(0, 7)) >= input.policy.fineMaxMonths) {
+    if (input.policy.fineMaxMonths != null && monthIndex(input.month) - monthIndex(kase.imposedOn.slice(0, 7)) >= input.policy.fineMaxMonths) {
       warnings.push(`Fine of case ${kase.caseNo}: ${(due / 100).toFixed(2)} outstanding is not recovered; the recovery period of ${input.policy.fineMaxMonths} month(s) from ${kase.imposedOn} has ended`);
       continue;
     }
@@ -291,4 +312,45 @@ export function allocateFines(cases: FineCase[], input: { month: string; wages: 
     recoveries.push({ caseId: kase.caseId, caseNo: kase.caseNo, amount: take / 100, outstandingAfter: (due - take) / 100 });
   }
   return { recoveries, warnings, capPaise };
+}
+
+/**
+ * Warning for a fine at decision time (null when none): the fine is more than
+ * the policy cap (fineCapPercent) of the employee's monthly wages, so payroll
+ * can recover only that much a month; and, with a recovery period
+ * (fineMaxMonths), when even the cap over the whole period cannot recover it.
+ * `monthlyWages` is the employee's contracted monthly gross wages. The
+ * disciplinary decision route shows it to the decider; the decision stands.
+ */
+export function fineDecisionWarning(input: { fineAmount: number; monthlyWages: number; policy: DisciplinePolicy }): string | null {
+  const fine = paise(Math.max(0, input.fineAmount));
+  if (fine <= 0) return null;
+  const pct = input.policy.fineCapPercent;
+  const capPaise = Math.floor(Math.max(0, input.monthlyWages) * pct + Number.EPSILON);
+  if (fine <= capPaise) return null;
+  const monthly = (capPaise / 100).toFixed(2);
+  const months = input.policy.fineMaxMonths;
+  const base = `The fine of ${(fine / 100).toFixed(2)} is more than ${pct}% of the monthly wages of ${input.monthlyWages.toFixed(2)} (${monthly} a month), so payroll recovers it in instalments of at most ${monthly}`;
+  if (months == null) return `${base}.`;
+  if (capPaise * months >= fine) return `${base} over ${Math.ceil(fine / Math.max(1, capPaise))} month(s).`;
+  return `${base}; within the ${months}-month recovery period at most ${((capPaise * months) / 100).toFixed(2)} can be recovered and the rest will not be.`;
+}
+
+/**
+ * The fineDecisionWarning check worded for the approvers of the proposed fine
+ * (the DISCIPLINARY_ACTION inbox, which managers see): no wage figures, only
+ * that the fine is above the policy cap and how payroll will recover it.
+ * Null when the fine fits in one month's cap.
+ */
+export function fineApprovalNotice(input: { fineAmount: number; monthlyWages: number; policy: DisciplinePolicy }): string | null {
+  const fine = paise(Math.max(0, input.fineAmount));
+  if (fine <= 0) return null;
+  const pct = input.policy.fineCapPercent;
+  const capPaise = Math.floor(Math.max(0, input.monthlyWages) * pct + Number.EPSILON);
+  if (fine <= capPaise) return null;
+  const months = input.policy.fineMaxMonths;
+  const base = `The fine is more than the ${pct}% monthly fine cap of the employee's wages, so payroll recovers it in instalments`;
+  if (months == null) return `${base} over more than one month.`;
+  if (capPaise * months >= fine) return `${base} within the ${months}-month recovery period.`;
+  return `${base} and cannot recover all of it within the ${months}-month recovery period; the rest will not be recovered.`;
 }

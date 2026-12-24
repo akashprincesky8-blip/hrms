@@ -21,6 +21,13 @@ export interface ApprovalHandler {
   onCancelled?(tx: Prisma.TransactionClient, request: ApprovalRequest): Promise<void> | void;
   /** One-line summary for the inbox; never include salary amounts (managers see it). */
   describe?(request: ApprovalRequest): string;
+  /**
+   * User ids of other parties to the record (besides the requester and the
+   * subject) who must never decide its approval, e.g. the colleague in a
+   * shift swap. Called by startApproval inside the submitting transaction;
+   * they are removed from every step like the requester.
+   */
+  partiesOf?(tx: Prisma.TransactionClient, record: { companyId: string; entityType: string; entityId: string }): Promise<string[]> | string[];
 }
 
 // Shared through globalThis so a module evaluated twice (dev HMR, separate

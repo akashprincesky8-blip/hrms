@@ -1,5 +1,6 @@
 import type { PermissionScope, Prisma, Role } from "@prisma/client";
 import { db } from "./db";
+import { ApiError } from "./errors";
 
 /**
  * Plant (location) scoping.
@@ -115,4 +116,23 @@ export function normalizeStateCode(value: string): string | null {
   const code = value.trim().toUpperCase();
   const canonical = STATE_ALIASES[code] ?? code;
   return INDIAN_STATE_CODES.has(canonical) ? canonical : null;
+}
+
+/**
+ * Employees an approver may see or act on: the manager's team (managers) AND
+ * the plants the user may access (plant-restricted HR/admin). Apply it to list
+ * queries and to id lookups alike.
+ */
+export async function approverEmployeeWhere(session: PlantSession & { role: string; employeeId?: string | null }): Promise<Prisma.EmployeeWhereInput> {
+  const team: Prisma.EmployeeWhereInput = session.role !== "MANAGER" ? {} : !session.employeeId ? { id: { in: [] } } : { OR: [{ id: session.employeeId }, { managerId: session.employeeId }] };
+  return allOf(team, await plantEmployeeFilter(session));
+}
+
+/**
+ * Whole-company operations (payroll run, Tally journal, statutory rules) are
+ * refused for users limited to some plants: they would act on plants outside
+ * their access.
+ */
+export async function assertCompanyWide(session: PlantSession, what = "This action"): Promise<void> {
+  if (await plantIdsFor(session)) throw new ApiError(403, `${what} covers the whole company; your access is limited to some plants`);
 }

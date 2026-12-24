@@ -219,26 +219,28 @@ describe("payroll engine stage 3", () => {
   it("applies published PF, ESI, PT, LWF rules per plant state and records each source", () => {
     const e2 = slip("e2");
     expect(amount(e2, "PF")).toBe(1500); // 10% of the 15,000 ceiling
-    expect(e2.statutory).toMatchObject({ state: "MH", on: "2025-06-30", pfWages: 15000, pfEmployerShare: 550.5, eps: 1249.5, edli: 75, adminCharges: 75, pt: 210, lwfEmployee: 12, lwfEmployer: 36, esiCovered: true });
+    expect(e2.statutory).toMatchObject({ state: "MH", on: "2025-06-30", pfWages: 15000, pfEmployerShare: 550, eps: 1250, edli: 75, adminCharges: 75, pt: 210, lwfEmployee: 12, lwfEmployer: 36, esiCovered: true });
     expect(e2.statutory.rateSource).toMatchObject({ pf: "rule:r-pf v1", esi: "rule:r-esi v1", pt: "rule:r-pt v1", lwf: "rule:r-lwf v1", minWage: "not checked (rule:r-mw v1)" });
     expect(amount(e2, "PT")).toBe(210);
     expect(amount(e2, "LWF")).toBe(12);
     const esiWages = e2.statutory.esiWages as number;
     expect(esiWages).toBeGreaterThan(20000); // OT is ESI wages; leave encashment is not
     expect(esiWages).toBeLessThan(21000);
-    expect(amount(e2, "ESI")).toBe(Math.round(esiWages * 0.75) / 100);
-    expect(e2.statutory.esiEmployer).toBe(Math.round(esiWages * 3.25) / 100);
+    // ESI shares are rounded up to the rupee (audit M3).
+    expect(amount(e2, "ESI")).toBe(Math.ceil(Math.round(esiWages * 0.75) / 100));
+    expect(e2.statutory.esiEmployer).toBe(Math.ceil(Math.round(esiWages * 3.25) / 100));
     expect(e2.warnings?.some((w) => /Minimum wage not checked/.test(w))).toBe(true);
 
     // Female employee in Maharashtra: her own slabs.
     expect(amount(slip("e4"), "PT")).toBeUndefined();
     expect(slip("e4").statutory.rateSource.pt).toBe("rule:r-pt v1");
-    // Karnataka has no PT rule: company settings, no LWF.
-    expect(amount(slip("e3"), "PT")).toBe(200);
-    expect(slip("e3").statutory.rateSource).toMatchObject({ pt: "company settings", lwf: "company settings", minWage: "no published rule" });
+    // Karnataka has no PT rule: no PT (with a warning, audit M7), no LWF.
+    expect(amount(slip("e3"), "PT")).toBeUndefined();
+    expect(slip("e3").statutory.rateSource).toMatchObject({ pt: "not applied (no published PT rule for KA)", lwf: "company settings", minWage: "no published rule" });
+    expect(slip("e3").warnings).toContainEqual(expect.stringMatching(/Professional tax not applied: no published PT rule for KA/));
     expect(amount(slip("e3"), "LWF")).toBeUndefined();
     // ESI continues for the contribution period although 25,000 is above the ceiling.
-    expect(amount(slip("e5"), "ESI")).toBe(187.5);
+    expect(amount(slip("e5"), "ESI")).toBe(188); // 187.50 rounded up (audit M3)
     expect(slip("e5").statutory.esiCovered).toBe(true);
   });
 

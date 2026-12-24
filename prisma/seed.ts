@@ -24,6 +24,7 @@ import {
 } from "../src/lib/rules";
 import { computeTotals, DEFAULT_BILLING, nextInvoiceNumber } from "../src/lib/billing";
 import { dateOnlyInTimeZone, zonedDateTimeToUtc } from "../src/lib/utils";
+import { demoSeedRefusal } from "./seed-guard";
 
 /** The demo company's timezone. Punch instants are generated from wall-clock
  *  shift times in this zone, so the seed gives the same data on a UTC server
@@ -65,13 +66,10 @@ function atTime(day: Date, minutes: number) {
 
 async function main() {
   // This seed creates known-password demo logins (Admin@123 etc.). Refuse to
-  // run against a production environment unless explicitly opted in.
-  if (process.env.NODE_ENV === "production" && process.env.ALLOW_DEMO_SEED !== "true") {
-    throw new Error(
-      "Refusing to seed demo data in production (known passwords). " +
-      "Set ALLOW_DEMO_SEED=true only for a throwaway evaluation database.",
-    );
-  }
+  // run against anything but a database on this machine unless explicitly
+  // opted in (NODE_ENV alone is not a safe signal: a laptop can point at prod).
+  const refusal = demoSeedRefusal(process.env);
+  if (refusal) throw new Error(refusal);
   const existing = await db.company.findUnique({ where: { code: "NYPUN-DEMO" } });
   if (existing) {
     console.log("✅ Demo data already seeded (company NYPUN-DEMO exists). Nothing to do.");

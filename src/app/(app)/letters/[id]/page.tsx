@@ -10,7 +10,7 @@ import { fmtDate } from "@/lib/utils";
 
 interface Data {
   letter: {
-    id: string; kind: string; refNo: string; subject: string; body: string; issuedOn: string; recipient: string | null; issuedBy?: string | null;
+    id: string; kind: string; refNo: string; subject: string; body: string | null; bodyHidden?: boolean; issuedOn: string; recipient: string | null; issuedBy?: string | null;
     employee: { id: string; employeeCode: string; name: string; designation: string | null; plant: string | null } | null;
   };
   company: { name: string };
@@ -59,7 +59,11 @@ export default function LetterPage() {
           </p>
         )}
         <h1 className="mb-4 text-base font-semibold">{l.subject}</h1>
-        <div className="whitespace-pre-wrap break-words font-serif text-[15px] leading-relaxed">{l.body}</div>
+        {l.bodyHidden ? (
+          <p className="rounded-lg bg-slate-50 px-3 py-2 text-sm text-slate-600">The text of this letter states pay and is not shown to you.</p>
+        ) : (
+          <div className="whitespace-pre-wrap break-words font-serif text-[15px] leading-relaxed">{l.body}</div>
+        )}
       </article>
     </div>
   );

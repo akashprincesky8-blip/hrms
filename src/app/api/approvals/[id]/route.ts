@@ -68,7 +68,11 @@ export const GET = handle<Ctx>(async (_req, ctx) => {
     people,
     canDecide: capacity.allowed,
     onBehalfOf: capacity.allowed ? capacity.onBehalfOf : null,
-    canCancel: request.status === "PENDING" && (request.requesterUserId === session.sub || session.role === "ADMIN"),
+    /** The session decides a stuck level as an administrator (no listed approver can). */
+    fallback: capacity.allowed ? capacity.fallback ?? null : null,
+    // An administrator cannot cancel a request about themself raised by someone else (cancelApproval refuses it too).
+    canCancel: request.status === "PENDING" && (request.requesterUserId === session.sub
+      || (session.role === "ADMIN" && !(request.subjectEmployeeId && request.subjectEmployeeId === session.employeeId))),
   });
 });
 

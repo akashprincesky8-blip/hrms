@@ -108,8 +108,9 @@ describe("canteen arrears", () => {
   });
 
   it("bills arrears on their own payslip line, once", async () => {
-    shared.role = "HR"; shared.sub = "u";
-    const response = await call(runPayroll, send("POST", "/api/payroll/run", { month: "2025-06" }));
+    // May is a DRAFT, so June runs out of sequence: an administrator override (audit L2).
+    shared.role = "ADMIN"; shared.sub = "u";
+    const response = await call(runPayroll, send("POST", "/api/payroll/run", { month: "2025-06", force: true, reason: "May payroll is still a draft" }));
     expect(response.status, await response.clone().text()).toBe(200);
     const run = (await response.json()).run as { id: string; totalsJson: { canteenEntriesBilled: number } };
     expect(run.totalsJson.canteenEntriesBilled).toBe(4);

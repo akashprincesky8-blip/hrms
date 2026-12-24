@@ -7,7 +7,8 @@ import { scopedEmployeeWhere } from "@/lib/plant-scope";
 import { writeAudit } from "@/lib/audit";
 import { notifyEmployee } from "@/lib/notify";
 import { getCompanySettings, isDateInLockedPayroll, PAYROLL_LOCKED_MESSAGE, resolveShift } from "@/lib/attendance";
-import { computeDay, describeWriteRefusal, syncOvertime } from "@/lib/punch-log";
+import { WORKED_STATUSES } from "@/lib/attendance-lock";
+import { computeDay, describeWriteRefusal, suspensionOn, syncOvertime } from "@/lib/punch-log";
 import { inOvernightTail, parseHHMM } from "@/lib/rules";
 import { addCalendarDays, dateOnlyInTimeZone, parseDateOnly, zonedDateTimeToUtc } from "@/lib/utils";
 import { dateOnlySchema, monthSchema } from "@/lib/validation";
@@ -21,7 +22,8 @@ import { logError } from "@/lib/logger";
  * like a live punch (computePunchPair), the old and new values are kept in
  * AttendanceCorrection and the audit log. Refused inside a payroll month that
  * is processing or completed; an attendance-lock trigger refusal is reported
- * as such.
+ * as such. A day of disciplinary suspension cannot be given punches or a
+ * worked status (PRESENT, LATE, HALF_DAY): payroll pays it as suspension.
  *
  * `GET ?employeeId&date|month|from&to` — correction history; with
  * employeeId + date also the current record of that day.
@@ -100,6 +102,15 @@ export const POST = handle(async (req: Request) => {
     return jsonError("Corrected punches must already have happened");
   }
   if (checkOutAt && !checkInAt) return jsonError("Set a check-in together with the check-out");
+  const suspended = await suspensionOn(db, session.companyId, employee.id, date);
+  const worked = !!checkInAt || (WORKED_STATUSES as readonly string[]).includes(input.status ?? "");
+  if (suspended && worked) {
+    await writeAudit({
+      companyId: session.companyId, userId: session.sub, action: "ATTENDANCE_CORRECTION_REFUSED_SUSPENDED", entity: "Employee", entityId: employee.id,
+      meta: { date: input.date, caseNo: suspended.caseNo },
+    });
+    return jsonError(`${employee.firstName} ${employee.lastName} is under suspension on ${input.date} (case ${suspended.caseNo}); the day cannot have punches or be marked worked. Clear the punches or mark it absent instead.`, 409);
+  }
 
   try {
     const result = await db.$transaction(async (tx) => {
@@ -192,9 +203,11 @@ export const GET = handle(async (req: Request) => {
     ? await db.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId, date } }, include: { shiftType: { select: { name: true, startTime: true, endTime: true } } } })
     : undefined;
   const settings = await getCompanySettings(session.companyId);
+  const suspension = employeeId && date ? await suspensionOn(db, session.companyId, employeeId, date) : null;
   return Response.json({
     timezone: settings.timezone,
     current: current === undefined ? undefined : current && { ...snapshot(current), id: current.id, date: current.date, shift: current.shiftType },
+    ...(employeeId && date ? { suspension: suspension && { caseNo: suspension.caseNo } } : {}),
     corrections: rows.map((r) => {
       const e = byId.get(r.employeeId);
       return {

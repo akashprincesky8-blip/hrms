@@ -3,8 +3,9 @@ import { z } from "zod";
 import bcrypt from "bcryptjs";
 import { db } from "@/lib/db";
 import { applySessionCookie, signSession } from "@/lib/auth";
-import { handle, jsonError } from "@/lib/api";
-import { clientIp } from "@/lib/ratelimit";
+import { ApiError, handle, jsonError } from "@/lib/api";
+import { readJson } from "@/lib/body";
+import { clientIp, loginDelayMs, LOGIN_FAILURE_BUDGET } from "@/lib/ratelimit";
 import { releaseRateLimit, sharedRateLimit } from "@/lib/ratelimit-server";
 import { writeAudit } from "@/lib/audit";
 
@@ -22,8 +23,31 @@ const LOGIN_MAX_PER_EMAIL = 50; // failed attempts per email across all sources 
 // reveal whether an email is registered/active.
 const DUMMY_PASSWORD_HASH = "$2a$12$IpEUn6NXB/ndQMXfo/doTuXqTsrOMZhmZJSnGDZkk1gUF5ebVRyP2";
 
+/** Failure counters are only ever read against the budgets, never capped. */
+const UNCAPPED = Number.MAX_SAFE_INTEGER;
+const companyFailKey = (companyId: string) => `login-fail-company:${companyId}`;
+const GLOBAL_FAIL_KEY = "login-fail-global";
+
+/** True when this budget's failures in the window reached its limit (read only). */
+async function overBudget(key: string, limit: number) {
+  return !(await sharedRateLimit(key, limit, LOGIN_FAILURE_BUDGET.windowMs, { consume: false })).allowed;
+}
+
+/** Count one failed sign-in against the company (when known) and global budgets. */
+async function recordFailure(companyId: string | undefined) {
+  await Promise.all([
+    sharedRateLimit(GLOBAL_FAIL_KEY, UNCAPPED, LOGIN_FAILURE_BUDGET.windowMs),
+    companyId ? sharedRateLimit(companyFailKey(companyId), UNCAPPED, LOGIN_FAILURE_BUDGET.windowMs) : Promise.resolve(),
+  ]);
+}
+
 export const POST = handle(async (req: Request) => {
-  const body = bodySchema.safeParse(await req.json().catch(() => null));
+  // Unauthenticated: never buffer more than a small body.
+  const raw = await readJson(req, 16 * 1024).catch((error: unknown) => {
+    if (error instanceof ApiError && error.status === 413) throw error;
+    return null;
+  });
+  const body = bodySchema.safeParse(raw);
   if (!body.success) return jsonError("Email and password are required");
 
   const email = body.data.email.toLowerCase();
@@ -53,11 +77,28 @@ export const POST = handle(async (req: Request) => {
     include: { employee: true, company: { select: { isSuspended: true } } },
   });
 
+  // Spraying across many accounts never trips the per-email limits, so a
+  // company-wide and a global failure budget slow every attempt down once
+  // they are spent, and repeated failures on one email slow it down further.
+  // Nothing here locks an account: the right password still signs in, it
+  // just waits a few seconds while an attack is under way.
+  const [companyBusy, globalBusy] = await Promise.all([
+    user ? overBudget(companyFailKey(user.companyId), LOGIN_FAILURE_BUDGET.perCompany) : Promise.resolve(false),
+    overBudget(GLOBAL_FAIL_KEY, LOGIN_FAILURE_BUDGET.global),
+  ]);
+  const delay = loginDelayMs({
+    recentEmailFailures: Math.max(0, LOGIN_MAX_PER_EMAIL - emailLimit.remaining - 1),
+    companyOverBudget: companyBusy,
+    globalOverBudget: globalBusy,
+  });
+  if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+
   const passwordOk = await bcrypt.compare(
     body.data.password,
     user?.isActive ? user.passwordHash : DUMMY_PASSWORD_HASH,
   );
   if (!user?.isActive || !passwordOk) {
+    await recordFailure(user?.companyId);
     return jsonError("Invalid email or password", 401);
   }
   // Only someone who knows the password learns the organization is suspended.

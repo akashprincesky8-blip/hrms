@@ -4,8 +4,8 @@
  * On-device face engine (face-api / TFJS).
  *
  * The camera frame never leaves the browser: only the 128-number descriptor,
- * a quality score and a timestamp are sent to the server, where the match is
- * recomputed against the employee's enrolled template. Models are served from
+ * a quality score and a timestamp are sent to the server, which finds and
+ * checks the match itself against the enrolled templates (never sent here). Models are served from
  * this origin so the feature works offline on the office LAN and does not leak
  * user data to a third-party CDN.
  */
@@ -107,48 +107,42 @@ export async function captureEnrollmentSample(video: HTMLVideoElement): Promise<
 /** Longest time a single scan may hold the camera before it is released. */
 export const SCAN_TIMEOUT_MS = 20_000;
 
-export interface EnrolledFace {
+/**
+ * The 1:N matcher now runs on the server (see src/lib/face-match.ts); it is
+ * re-exported here only for code that already imports it from this module.
+ */
+export { matchDescriptor, type EnrolledFace } from "./face-match";
+
+/** One enrolled employee as the kiosk shows it: names and codes, never a face template. */
+export interface KioskRosterEntry {
   employeeId: string;
   code: string;
   name: string;
-  templateId: string;
-  vector: number[];
-}
-
-const SQUARED_MATCH_RADIUS = (threshold: number) => threshold * threshold;
-
-/**
- * Rank enrolled employees against a descriptor captured on this device.
- *
- * Matching happens locally so no camera frame ever leaves the phone. The
- * server still recomputes the match against its own copy of the template
- * before accepting a punch, so a tampered browser gains nothing.
- */
-export function matchDescriptor(descriptor: readonly number[], enrolled: readonly EnrolledFace[], threshold: number) {
-  const limit = SQUARED_MATCH_RADIUS(threshold);
-  let best: { row: EnrolledFace; similarity: number } | null = null;
-  for (const row of enrolled) {
-    if (row.vector.length !== descriptor.length) continue;
-    let sum = 0;
-    for (let i = 0; i < descriptor.length; i++) {
-      const d = descriptor[i] - row.vector[i];
-      sum += d * d;
-      if (sum >= limit && best) break;
-    }
-    const similarity = Number((1 - Math.sqrt(sum)).toFixed(4));
-    if (similarity < threshold) continue;
-    if (!best || similarity > best.similarity) best = { row, similarity };
-  }
-  return best;
 }
 
 /**
- * Local matcher cache. The roster is fetched once per shift change; it holds
- * descriptors only (never names for unenrolled colleagues, never records).
+ * Who is enrolled for this device, for the on-screen count. The server never
+ * sends stored face templates to a device: the kiosk posts the descriptor it
+ * captured and the server finds the match.
  */
-export async function loadEnrolled(deviceKey: string): Promise<EnrolledFace[]> {
+export async function loadEnrolled(deviceKey: string): Promise<KioskRosterEntry[]> {
   const res = await fetch("/api/punch/roster", { headers: { "x-device-key": deviceKey } });
   if (!res.ok) throw new Error("Could not load the enrolled roster for this device");
-  const body = (await res.json()) as { rows: EnrolledFace[] };
+  const body = (await res.json()) as { rows: KioskRosterEntry[] };
   return body.rows;
+}
+
+/**
+ * A fresh position of this device for a geofenced office (never a cached
+ * fix), or null when the browser cannot give one in time.
+ */
+export function freshDevicePosition(timeoutMs = 10_000): Promise<{ lat: number; lng: number; accuracy: number; locatedAt: string } | null> {
+  return new Promise((resolve) => {
+    if (typeof navigator === "undefined" || !navigator.geolocation) return resolve(null);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: pos.coords.accuracy, locatedAt: new Date(pos.timestamp || Date.now()).toISOString() }),
+      () => resolve(null),
+      { timeout: timeoutMs, enableHighAccuracy: true, maximumAge: 0 },
+    );
+  });
 }

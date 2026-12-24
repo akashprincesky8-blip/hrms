@@ -33,6 +33,10 @@ export const POST = handle(async (req: Request) => {
   const parsed = syncSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid sync request"));
   const { from, to, endpoint: endpointOverride, version: versionOverride } = parsed.data;
+  // The endpoint is a server-side connection target: only an administrator
+  // may point a push somewhere other than the endpoint saved in Settings
+  // (which only an administrator can change), so HR cannot probe the LAN.
+  if (endpointOverride?.trim() && session.role !== "ADMIN") return jsonError("Only an administrator can push to an endpoint other than the one in Settings", 403);
 
   const billing = await getBillingConfig(session.companyId);
   const endpoint = endpointOverride?.trim() || billing.tallyEndpoint?.trim();

@@ -18,8 +18,10 @@ body {
 
 /* Reusable primitives */
 @layer components {
+  /* 16px text on phones: iOS Safari zooms the page into any focused field
+     smaller than that. Desktop keeps the compact 14px. */
   .input {
-    @apply w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm
+    @apply w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base md:text-sm
       placeholder:text-slate-400 focus:border-brand-600 focus:outline-none
       focus:ring-2 focus:ring-brand-100 disabled:bg-slate-100;
   }

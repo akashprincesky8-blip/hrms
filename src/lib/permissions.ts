@@ -115,6 +115,7 @@ const CATALOGUE = {
   "finance.claims.submit": { label: "Submit expense claims and advance requests", group: "Finance", scopes: SELF, defaults: SELF_SERVICE },
   "finance.review": { label: "Review claims, advances and petty cash", group: "Finance", scopes: ORG, defaults: ADMIN_HR },
   "finance.pay": { label: "Pay out claims and advances", group: "Finance", scopes: ORG, defaults: ADMIN_ONLY },
+  "invoices.view": { label: "View client invoices and clients", group: "Finance", scopes: ON_OFF, defaults: g("COMPANY", "COMPANY", "COMPANY", "NONE"), description: "Managers can read all client invoices by default; set to None to hide them" },
 
   // Compliance
   "compliance.rules.view": { label: "View statutory rules", group: "Compliance", scopes: ON_OFF, defaults: ADMIN_HR },
@@ -156,7 +157,7 @@ const CATALOGUE = {
 
   // Gate
   "gate.passes.request": { label: "Request gate passes", group: "Gate", scopes: SELF, defaults: SELF_SERVICE },
-  "gate.passes.approve": { label: "Approve gate passes", group: "Gate", scopes: ALL, defaults: APPROVER },
+  "gate.passes.approve": { label: "Approve gate passes", group: "Gate", scopes: ALL, defaults: ADMIN_HR }, // managers have never reviewed gate passes (review needs PLANT or wider)
   "gate.security": { label: "Security desk (check visitors and passes)", group: "Gate", scopes: ORG, defaults: ADMIN_HR },
   "gate.visitors.invite": { label: "Invite visitors and request vehicle passes", group: "Gate", scopes: ALL, defaults: g("COMPANY", "COMPANY", "OWN", "OWN") },
 
