@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { jwtVerify } from "jose";
 import { sessionSecret } from "@/lib/session-secret";
+import { publicUrl } from "@/lib/public-origin";
 
 const SESSION_COOKIE = "nupurhrms_session";
 
@@ -74,37 +75,37 @@ export async function middleware(req: NextRequest) {
       res.cookies.set(SESSION_COOKIE, "", { httpOnly: true, path: "/", maxAge: 0 });
       return res;
     }
-    if (claims) return NextResponse.redirect(new URL(claims.mustChangePassword ? "/change-password" : "/dashboard", req.url));
+    if (claims) return NextResponse.redirect(publicUrl(claims.mustChangePassword ? "/change-password" : "/dashboard", req.url));
     return NextResponse.next();
   }
 
   if (!claims) {
     if (pathname === "/") return NextResponse.next();
-    const loginUrl = new URL("/login", req.url);
+    const loginUrl = publicUrl("/login", req.url);
     loginUrl.searchParams.set("next", pathname);
     return NextResponse.redirect(loginUrl);
   }
   // A code + PIN session (shared terminal) may only punch. It is not a login
   // for the HRMS: send it back to the terminal, never to the dashboard.
   if (claims.loginMethod === "code" && pathname !== "/change-password") {
-    const terminalUrl = new URL("/attendance-app", req.url);
+    const terminalUrl = publicUrl("/attendance-app", req.url);
     return NextResponse.redirect(terminalUrl);
   }
   if (claims.mustChangePassword && pathname !== "/change-password") {
-    return NextResponse.redirect(new URL("/change-password", req.url));
+    return NextResponse.redirect(publicUrl("/change-password", req.url));
   }
   // A labour-provider login (`CONTRACTOR`) has one destination: its own portal.
   // Everything else is off-limits at the edge; the APIs refuse it as well.
   if (claims.role === "CONTRACTOR") {
     if (pathname === "/supplier" || pathname.startsWith("/supplier/") || pathname === "/change-password") return NextResponse.next();
-    return NextResponse.redirect(new URL("/supplier", req.url));
+    return NextResponse.redirect(publicUrl("/supplier", req.url));
   }
   if (pathname === "/supplier" || pathname.startsWith("/supplier/")) {
-    return NextResponse.redirect(new URL("/dashboard", req.url));
+    return NextResponse.redirect(publicUrl("/dashboard", req.url));
   }
   const rule = PAGE_ROLES.find(([prefix]) => pathname === prefix || pathname.startsWith(`${prefix}/`));
   if (rule && !rule[1].includes(String(claims.role))) {
-    return NextResponse.redirect(new URL("/dashboard", req.url));
+    return NextResponse.redirect(publicUrl("/dashboard", req.url));
   }
   return NextResponse.next();
 }
