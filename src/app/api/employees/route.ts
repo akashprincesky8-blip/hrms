@@ -11,7 +11,7 @@ import { writeAudit } from "@/lib/audit";
 import { assignStructureOnHire } from "@/lib/salary";
 import type { Prisma } from "@prisma/client";
 import { LIFECYCLES, isLifecycle, lifecycleMap, lifecycleWhere, recordStatusChange } from "@/lib/lifecycle";
-import { assertUniqueIdentity, assertValidManager, bankAccountSchema, ifscSchema, panSchema, sensitiveFieldsSet, uanSchema } from "./_lib";
+import { assertUniqueIdentity, assertValidManager, bankAccountSchema, ifscSchema, panSchema, sensitiveFieldsSet, skillCategorySchema, uanSchema } from "./_lib";
 
 const EMPLOYEE_STATUSES = ["ACTIVE", "ON_LEAVE", "SUSPENDED", "EXITED"] as const;
 
@@ -98,6 +98,8 @@ const createSchema = z.object({
   bankAccount: bankAccountSchema.optional(), bankIfsc: ifscSchema.optional(), panNumber: panSchema.optional(),
   uanNumber: uanSchema.optional(), pfNumber: z.string().max(30).optional(), esiNumber: z.string().max(30).optional(),
   noticePeriodDays: z.number().int().min(0).max(365).optional(),
+  // Minimum-wage skill category; null or absent = not classified yet.
+  skillCategory: skillCategorySchema.nullable().optional(),
   salaryStructureId: z.string().min(1).optional(),
   probationEndsOn: dateOnlySchema.optional(), confirmedOn: dateOnlySchema.optional(),
   createLogin: z.boolean().default(true),
@@ -144,7 +146,7 @@ export const POST = handle(async (req: Request) => {
         defaultShiftId: input.defaultShiftId || null, employmentType: input.employmentType, baseSalary: input.baseSalary,
         bankName: input.bankName, bankAccount: input.bankAccount, bankIfsc: input.bankIfsc, panNumber: input.panNumber,
         uanNumber: input.uanNumber, pfNumber: input.pfNumber, esiNumber: input.esiNumber, userId: user?.id,
-        noticePeriodDays: input.noticePeriodDays ?? null,
+        noticePeriodDays: input.noticePeriodDays ?? null, skillCategory: input.skillCategory ?? null,
         probationEndsOn: input.probationEndsOn ? parseDateOnly(input.probationEndsOn) : null,
         confirmedOn: input.confirmedOn ? parseDateOnly(input.confirmedOn) : null,
       },
@@ -159,7 +161,7 @@ export const POST = handle(async (req: Request) => {
       employeeCode: employee.employeeCode, name: `${employee.firstName} ${employee.lastName}`, email,
       dateOfJoining: input.dateOfJoining, employmentType: employee.employmentType,
       departmentId: employee.departmentId, designationId: employee.designationId, locationId: employee.locationId,
-      managerId: employee.managerId, defaultShiftId: employee.defaultShiftId, login: !!user,
+      managerId: employee.managerId, defaultShiftId: employee.defaultShiftId, skillCategory: employee.skillCategory, login: !!user,
       sensitiveFieldsSet: sensitiveFieldsSet(input),
     } }, tx);
     return employee;

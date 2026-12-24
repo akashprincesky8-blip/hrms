@@ -5,6 +5,7 @@ import { remainingLate } from "@/lib/payroll-inputs";
 import { parsePagination, paginationMeta, validMonth } from "@/lib/validation";
 import { getCompanySettings } from "@/lib/attendance";
 import { resolveBiometricPolicy } from "@/lib/biometrics";
+import { attendanceSuspensions } from "./suspension";
 
 export const GET = handle(async (req: Request) => {
   // The shared terminal reads only the signed-in employee's own punch card, so
@@ -59,5 +60,13 @@ export const GET = handle(async (req: Request) => {
     orderBy: { date: "desc" },
     include: { shiftType: true },
   }) : null;
-  return Response.json({ records: records.map(r => ({ ...r, own: r.employeeId === session.employeeId, remainingLate: remainingLate(r,settings.lateRules.graceMinutes) })), ...paginationMeta(total,page.page,page.pageSize), month, isApprover, todayRecord, openRecord, today: today.toISOString().slice(0, 10), timezone: settings.timezone, passkeyRequired });
+  // Disciplinary suspension days in the month, in the same scope as the list:
+  // the viewer's own (or the one filtered employee), or company-wide for ADMIN/HR.
+  const suspension = await attendanceSuspensions(db, {
+    companyId: session.companyId,
+    employeeId: isApprover ? (employeeId ?? null) : (session.employeeId ?? null),
+    companyWide: isApprover,
+    from: monthStart(month), to: monthEnd(month),
+  });
+  return Response.json({ records: records.map(r => ({ ...r, own: r.employeeId === session.employeeId, remainingLate: remainingLate(r,settings.lateRules.graceMinutes), suspended: suspension.isSuspended(r.employeeId, r.date) })), ...paginationMeta(total,page.page,page.pageSize), month, isApprover, todayRecord, openRecord, today: today.toISOString().slice(0, 10), timezone: settings.timezone, passkeyRequired, suspendedDays: suspension.suspendedDays, suspendedEmployees: suspension.suspendedEmployees });
 });

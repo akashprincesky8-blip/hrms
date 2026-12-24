@@ -414,6 +414,7 @@ model Location {
   /// Stage 6: industry and zone used to pick the published MIN_WAGE row.
   minWageIndustry       String?
   minWageZone           String?
+  payslips              Payslip[]
 
   @@unique([companyId, name])
 }
@@ -978,8 +979,12 @@ model Payslip {
   leaveEncashments    LeaveEncashment[]
   canteenConsumptions CanteenConsumption[]
   fineRecoveries      FineRecovery[]
+  /// Stage 6: the employee's plant when the slip was calculated; statutory returns group by it.
+  locationId          String?
+  location            Location?            @relation(fields: [locationId], references: [id], onDelete: SetNull)
 
   @@unique([payrollRunId, employeeId])
+  @@index([locationId])
 }
 
 // ---------- Recruitment (module: roadmap phase 2) ----------
@@ -3154,8 +3159,10 @@ model ReportSnapshot {
 
 // ---------- Stage 6: gap fixes ----------
 
-/// One fine instalment recovered through a payslip. Rows of a draft run are
-/// removed with the payslip when the run is recalculated (cascade).
+/// One fine instalment recovered through a payslip (amount > 0), or a refund
+/// paid back through a payslip after an appeal reduced the fine (amount < 0).
+/// Rows of a draft run are removed with the payslip when the run is
+/// recalculated (cascade).
 model FineRecovery {
   id         String           @id @default(cuid())
   companyId  String

@@ -4,6 +4,7 @@ import { currentMonth } from "@/lib/utils";
 import { parsePagination, paginationMeta, validMonth } from "@/lib/validation";
 import { getCompanySettings } from "@/lib/attendance";
 import { jsonError } from "@/lib/api";
+import { redactForEmployee } from "@/lib/payslip-view";
 
 export const GET = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR", "MANAGER", "EMPLOYEE"]);
@@ -32,6 +33,10 @@ export const GET = handle(async (req: Request) => {
     },
     orderBy: [{ netPay: "desc" }, {id: "asc"}], skip: page.skip, take: page.take,
   });
+  // An employee sees their own employer contributions, but payroll-internal
+  // warnings (statutory rule missing, minimum wage not checked, ...) stay with
+  // HR: only warnings meant for the employee are returned (see payslip-view).
+  const visible = approver ? payslips : payslips.map((p) => ({ ...p, componentsJson: redactForEmployee(p.componentsJson) }));
 
-  return Response.json({ runs, payslips, month, isApprover: approver, admin: session.role === "ADMIN", userId: session.sub, ...paginationMeta(total,page.page,page.pageSize) });
+  return Response.json({ runs, payslips: visible, month, isApprover: approver, admin: session.role === "ADMIN", userId: session.sub, ...paginationMeta(total,page.page,page.pageSize) });
 });

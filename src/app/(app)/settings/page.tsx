@@ -27,6 +27,9 @@ interface PayrollRules {
   ptAnnualSlabs: { from: number; to: number; monthly: number }[];
   tdsSlabs: { upto: number; rate: number }[]; standardDeduction: number;
   tdsRebateLimit?: number; tdsCessRate?: number;
+  /** Company policy: block payroll when a payslip is below the minimum wage (default off: warning only). */
+  minWage?: { block: boolean };
+  // Other keys (encashment, fnf) come from GET and are sent back unchanged.
 }
 interface Dept { id: string; name: string; code: string; _count: { employees: number } }
 interface Designation { id: string; title: string; level: number }
@@ -703,6 +706,13 @@ export default function SettingsPage() {
           {num("Standard deduction", payroll.standardDeduction, (v) => setPayroll({ ...payroll, standardDeduction: v }), 1000)}
           </fieldset>
         </div>
+        <label className="mt-3 flex items-start gap-2 text-sm text-slate-600">
+          <input type="checkbox" className="mt-0.5" checked={payroll.minWage?.block === true} disabled={!isAdmin} onChange={(e) => setPayroll({ ...payroll, minWage: { block: e.target.checked } })} />
+          <span>
+            Block payroll when a payslip is below the minimum wage
+            <span className="block text-xs text-slate-400">When on, a payroll calculation with any payslip below the applicable minimum wage fails, and the run cannot be approved, until pay or the minimum-wage masters are corrected. When off, such payslips are only flagged with a warning. Pay is never raised automatically either way.</span>
+          </span>
+        </label>
         <p className="mt-3 text-xs text-slate-500">Indian statutory terms are read-only here. Verify rates and eligibility against applicable notifications before payment. Defaults are estimates, not a compliance certification.</p>
       </Card>
 

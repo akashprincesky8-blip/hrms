@@ -14,6 +14,7 @@ import { dateOnlySchema } from "@/lib/validation";
 import { getCompanySettings } from "@/lib/attendance";
 import { dateOnlyInTimeZone } from "@/lib/utils";
 import { DOCUMENT_TYPES, documentExpiryStatus } from "@/lib/documents";
+import { FORM16_PART_A_CATEGORY, hiddenFromEmployee, isForm16PartACategory } from "@/lib/form16-visibility";
 
 function key() {
   const value = process.env.DOCUMENT_KEY_HEX ?? "";
@@ -24,6 +25,13 @@ function key() {
     );
   return Buffer.from(value, "hex");
 }
+/**
+ * Employee documents, encrypted at rest.
+ *
+ * ADMIN/HR see every document of the company; everyone else sees only their
+ * own. A Form 16 Part A (see src/lib/form16-visibility.ts) stays hidden from
+ * its employee, in the list and on download, until that Form 16 is RELEASED.
+ */
 const privateHeaders = {
   "Cache-Control": "private, no-store",
   "X-Content-Type-Options": "nosniff",
@@ -38,7 +46,7 @@ export const GET = handle(async (req) => {
   };
   const id = new URL(req.url).searchParams.get("id");
   if (!id) {
-    const rows = await db.document.findMany({
+    const found = await db.document.findMany({
       where,
       select: {
         id: true,
@@ -56,6 +64,8 @@ export const GET = handle(async (req) => {
       },
       orderBy: { uploadedAt: "desc" },
     });
+    const hidden = admin ? new Set<string>() : await hiddenFromEmployee(db, found);
+    const rows = hidden.size ? found.filter((row) => !hidden.has(row.id)) : found;
     // Expiry is a date-only field: compare with today in the company's zone.
     const today = dateOnlyInTimeZone(new Date(), (await getCompanySettings(companyId)).timezone);
     const withExpiry = rows.map((row) => ({ ...row, expiryStatus: documentExpiryStatus(row.expiryDate, today) }));
@@ -74,6 +84,7 @@ export const GET = handle(async (req) => {
   }
   const row = await db.document.findFirst({ where: { ...where, id } });
   if (!row?.encrypted || !row.mime) return jsonError("Document not found", 404);
+  if (!admin && (await hiddenFromEmployee(db, [row])).has(row.id)) return jsonError("Document not found", 404);
   const data = Buffer.from(row.encrypted);
   const decrypt = createDecipheriv("aes-256-gcm", key(), data.subarray(0, 12));
   decrypt.setAuthTag(data.subarray(12, 28));
@@ -124,10 +135,14 @@ export const POST = handle(async (req) => {
     (expiry && !dateOnlySchema.safeParse(expiry).success)
   )
     return jsonError("Check document, category and expiry date");
+  const admin = ["ADMIN", "HR"].includes(role);
+  // The Part A label marks a TRACES certificate HR has not released yet; it is HR's to use.
+  if (!admin && isForm16PartACategory(category.data))
+    return jsonError(`"${FORM16_PART_A_CATEGORY}" is reserved for the certificate your employer uploads; choose another category`);
   const owner = await db.employee.findFirst({
     where: {
       companyId,
-      ...(code && ["ADMIN", "HR"].includes(role)
+      ...(code && admin
         ? { employeeCode: String(code) }
         : { id: employeeId ?? "" }),
     },

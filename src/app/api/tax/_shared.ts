@@ -7,6 +7,7 @@ import {
   payslipTds, taxRulesFor, taxableIncomeOf, type TaxRegimeName, type TaxRuleSet,
 } from "@/lib/income-tax";
 import { TAX_SECTIONS } from "@/lib/statutory-rules";
+import { hiddenFromEmployee } from "@/lib/form16-visibility";
 
 /**
  * Helpers shared by the tax APIs (declarations, TDS register, Form 16).
@@ -61,8 +62,10 @@ export const previousEmployerSchema = z.object({
 export async function assertOwnDocuments(client: TaxClient, companyId: string, employeeId: string, ids: (string | null | undefined)[]) {
   const wanted = [...new Set(ids.filter((v): v is string => !!v))];
   if (!wanted.length) return;
-  const found = await client.document.count({ where: { id: { in: wanted }, employeeId, employee: { companyId }, encrypted: { not: null } } });
-  if (found !== wanted.length) throw new ApiError(400, "A proof document was not found among this employee's documents");
+  const found = await client.document.findMany({ where: { id: { in: wanted }, employeeId, employee: { companyId }, encrypted: { not: null } }, select: { id: true, category: true } });
+  // An unreleased Form 16 Part A must not even be confirmed to exist, so it reads as "not found".
+  const hidden = await hiddenFromEmployee(client, found);
+  if (found.length !== wanted.length || hidden.size) throw new ApiError(400, "A proof document was not found among this employee's documents");
 }
 
 export interface RegimeProjection {

@@ -6,7 +6,7 @@ import { writeAudit } from "@/lib/audit";
 import { getCompanySettings } from "@/lib/attendance";
 import { todayISO } from "@/lib/utils";
 import { dateOnlySchema } from "@/lib/validation";
-import { FILING_SELECT, accessibleStates, canAccess, filingSession } from "../access";
+import { FILING_SELECT, accessibleScopes, canAccessFiling, filingSession, withScope } from "../access";
 
 /**
  * One statutory filing.
@@ -23,7 +23,7 @@ type Ctx = { params: Promise<{ id: string }> };
 async function load(id: string) {
   const session = await filingSession();
   const filing = await db.statutoryFiling.findFirst({ where: { id, companyId: session.companyId } });
-  if (!filing || !canAccess(await accessibleStates(session), filing.state)) throw new ApiError(404, "Return not found");
+  if (!filing || !canAccessFiling(await accessibleScopes(session), filing.kind, filing.state)) throw new ApiError(404, "Return not found");
   return { session, filing };
 }
 
@@ -96,5 +96,5 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
     }, tx);
     return row;
   });
-  return Response.json({ filing: updated });
+  return Response.json({ filing: withScope(updated) });
 });

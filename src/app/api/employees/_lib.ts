@@ -5,6 +5,7 @@
 import { z } from "zod";
 import type { Prisma } from "@prisma/client";
 import { ApiError } from "@/lib/api";
+import { SKILL_CATEGORIES } from "@/lib/statutory-rules";
 
 export const PAN_RE = /^[A-Z]{5}[0-9]{4}[A-Z]$/;
 export const IFSC_RE = /^[A-Z]{4}0[A-Z0-9]{6}$/;
@@ -20,6 +21,8 @@ export const ifscSchema = z.string().trim().toUpperCase().max(20)
 export const uanSchema = z.string().trim().max(30)
   .refine((value) => value === "" || UAN_RE.test(value), "UAN number must be 12 digits");
 export const bankAccountSchema = z.string().trim().max(50);
+/** Skill category the published MIN_WAGE rule is looked up by (DB CHECK holds the same list). */
+export const skillCategorySchema = z.enum(SKILL_CATEGORIES, { error: `Skill category must be one of ${SKILL_CATEGORIES.join(", ")}` });
 
 type Client = Pick<Prisma.TransactionClient, "employee">;
 

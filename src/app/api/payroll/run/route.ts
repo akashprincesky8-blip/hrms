@@ -7,7 +7,9 @@ import { getCompanySettings } from "@/lib/attendance";
 import { payrollLockBlock } from "@/lib/attendance-lock";
 import { aggregateLateMonth, computePayroll, paidHalfDayFraction, pfWages, shiftWindow } from "@/lib/rules";
 import { benefitDeductions } from "@/lib/benefits";
-import { canteenDeductions } from "@/lib/canteen";
+import { canteenArrears, canteenDeductions } from "@/lib/canteen";
+import { allocateFines, FINE_STATUSES, loadDisciplinePolicy, loadFineCases, loadFineRefunds, loadSuspensions, subsistenceFor, type SuspensionDay } from "@/lib/discipline-pay";
+import { checkMinimumWage, minWageBlocks, minWageWarning, type MinWageResult } from "@/lib/min-wage";
 import { attachHoldsToRun, heldPayslipIds } from "@/lib/salary-hold";
 import { applyDueIncrements } from "@/lib/handlers/increment";
 import { loadPayrollCalendar, payrollDay } from "@/lib/payroll/calendar";
@@ -25,6 +27,8 @@ type OtRow = { id: string; employeeId: string; date: Date; actualMinutes: number
 
 const discardSchema = z.object({ reason: z.string().trim().min(10).max(500) });
 const MATERIALISED_STATUSES = ["ABSENT", "ON_LEAVE", "HALF_DAY"] as const;
+/** Line codes this route writes besides RESERVED_CODES; a salary structure must not use them. */
+const RUN_LINE_CODES = ["CANTEEN_ARREARS", "FINE", "FINE_REFUND", "SUBSISTENCE"];
 
 /**
  * Discard a calculated (COMPLETED) run that nobody has approved or paid, so a
@@ -65,6 +69,8 @@ async function discardCompleted(session: { companyId: string; sub: string }, run
       ? await tx.overtimeLog.updateMany({ where: { companyId, payslipId: { in: slipIds } }, data: { payslipId: null, payableMinutes: null } })
       : { count: 0 };
     const dues = await tx.advanceDue.updateMany({ where: { runId: run.id }, data: { runId: null } });
+    // Fine recoveries go with their payslips (cascade); counted for the record.
+    const fines = slipIds.length ? await tx.fineRecovery.count({ where: { companyId, payslipId: { in: slipIds } } }) : 0;
     // While a run holds the period, the database guard lets only payroll's own
     // transaction insert attendance, so unpunched rows created since the run
     // was claimed are exactly the ones it materialised.
@@ -79,9 +85,9 @@ async function discardCompleted(session: { companyId: string; sub: string }, run
     await tx.payrollRun.delete({ where: { id: run.id } }); // payslips cascade
     await tx.auditLog.create({ data: { companyId, userId: session.sub, action: "PAYROLL_RUN_DISCARDED", entity: "PayrollRun", entityId: run.id,
       metaJson: { month: run.month, reason, payslips: slipIds.length, overtimeReleased: overtime.count, advanceDuesReleased: dues.count, attendanceRemoved: attendance.count,
-        canteenReleased: canteen.count, encashmentsReleased: encashments.count, holdsReleased: holds.count, totals: run.totalsJson ?? null } as Prisma.InputJsonObject } });
+        canteenReleased: canteen.count, encashmentsReleased: encashments.count, holdsReleased: holds.count, finesReleased: fines, totals: run.totalsJson ?? null } as Prisma.InputJsonObject } });
     return { payslips: slipIds.length, attendanceRemoved: attendance.count, advanceDuesReleased: dues.count, overtimeReleased: overtime.count,
-      canteenReleased: canteen.count, encashmentsReleased: encashments.count, holdsReleased: holds.count };
+      canteenReleased: canteen.count, encashmentsReleased: encashments.count, holdsReleased: holds.count, finesReleased: fines };
   }, { timeout: 30_000 });
 }
 
@@ -153,7 +159,8 @@ export const POST = handle(async (req: Request) => {
   try {
     // Read settings and every input from one PostgreSQL snapshot. Period
     // guards prevent edits to attendance/leave/OT once PROCESSING is claimed.
-    const { settings, employees, existingAttendance, overtime, leaves, dues, gatePasses, calendarData, book, esiContinuing, benefits, canteen, encashments, tax } = await db.$transaction(async (tx) => {
+    const { settings, employees, existingAttendance, overtime, leaves, dues, gatePasses, calendarData, book, esiContinuing, benefits, canteen, encashments, tax,
+      arrears, suspensions, fineCases, fineRefunds, discipline } = await db.$transaction(async (tx) => {
       const settings = await getCompanySettings(session.companyId, tx);
       const company = await tx.company.findUniqueOrThrow({ where: { id: session.companyId }, select: { country: true } });
       if (company.country === "IN") {
@@ -181,7 +188,7 @@ export const POST = handle(async (req: Request) => {
           dateOfJoining: { lte: end },
           OR: [{ dateOfLeaving: null }, { dateOfLeaving: { gte: start } }],
         },
-        include: { salary: { include: { structure: true } }, defaultShift: true, location: { select: { state: true } },
+        include: { salary: { include: { structure: true } }, defaultShift: true, location: { select: { state: true, minWageIndustry: true, minWageZone: true } },
           policies:{where:{status:"APPROVED",date:{lte:start}},orderBy:{date:"desc"},take:1},
           siteAssignments:{where:{date:{gte:start,lte:end}},include:{shift:true}},
           contractorMonths: { where: { date:start, isActive:true }, select: {contractorId:true} },
@@ -228,7 +235,17 @@ export const POST = handle(async (req: Request) => {
       ]);
       const esiRule = book?.rule("ESI", null);
       const esiContinuing = esiRule ? await esiCoveredEarlier(tx, session.companyId, earlierPeriodMonths(esiRule.payload.contributionPeriods, month)) : new Set<string>();
-      return { settings, employees, existingAttendance, overtime, leaves, dues, gatePasses, calendarData, book, esiContinuing, benefits, canteen, encashments, tax };
+      // Stage 6: canteen arrears of settled earlier months, disciplinary
+      // suspensions and fines, and the company's discipline policy.
+      const [arrears, suspensions, fineCases, fineRefunds, discipline] = await Promise.all([
+        canteenArrears(tx, session.companyId, start),
+        loadSuspensions(tx, session.companyId, employeeIds, start, lastDay),
+        loadFineCases(tx, session.companyId, employeeIds, { lastDay, timezone: settings.timezone, excludeRunId: run.id }),
+        loadFineRefunds(tx, session.companyId, { excludeRunId: run.id }),
+        loadDisciplinePolicy(tx, session.companyId),
+      ]);
+      return { settings, employees, existingAttendance, overtime, leaves, dues, gatePasses, calendarData, book, esiContinuing, benefits, canteen, encashments, tax,
+        arrears, suspensions, fineCases, fineRefunds, discipline };
     }, { isolationLevel: "RepeatableRead", timeout: 30_000 });
 
     // Never apply a salary to dates before its declared effective date. The
@@ -271,6 +288,7 @@ export const POST = handle(async (req: Request) => {
     const generatedAttendance: { companyId: string; employeeId: string; date: Date; status: "ABSENT" | "ON_LEAVE" | "HALF_DAY"; notes?: string }[] = [];
     const calendar = new Map<string, Set<string>>();
     const fullMonthWorkingDays = new Map<string, number>();
+    const suspendedOn = (employeeId: string) => new Map((suspensions.get(employeeId) ?? []).map((day) => [day.date, day]));
 
     // Materialize every missing working day. This makes dashboard/report absence counts real,
     // while payroll still derives LOP independently from the complete period.
@@ -284,6 +302,7 @@ export const POST = handle(async (req: Request) => {
       const holidayDates = new Set<string>();
       holidaysOf.set(employee.id, holidayDates);
       let fullMonthExpected = 0;
+      const suspended = suspendedOn(employee.id);
       const joined = new Date(Date.UTC(employee.dateOfJoining.getUTCFullYear(), employee.dateOfJoining.getUTCMonth(), employee.dateOfJoining.getUTCDate()));
       for (let day = start; day <= lastDay; day = addCalendarDays(day, 1)) {
         const key = day.toISOString().slice(0, 10);
@@ -299,11 +318,14 @@ export const POST = handle(async (req: Request) => {
         if (existingDates.has(key)) continue;
         const leave = employeeLeaves.find((item) => item.startDate <= day && item.endDate >= day);
         const status = leave ? (leave.isHalfDay ? "HALF_DAY" : "ON_LEAVE") : "ABSENT";
+        // Attendance keeps its own statuses; a suspension day is still ABSENT
+        // there (noted), and payroll treats it as suspension, not absence.
+        const suspendedDay = suspended.get(key);
         const synthetic: AttendanceRow = { employeeId: employee.id, date: day, status, appliedGraceMinutes: null, adjustedMinutes: 0, shiftType: null, lateMinutes: 0, workedMinutes: 0, otMinutes: 0 };
         rows.push(synthetic);
         generatedAttendance.push({
           companyId: session.companyId, employeeId: employee.id, date: day, status,
-          ...(leave ? { notes: `Approved ${leave.leaveType.name}: ${leave.reason}` } : {}),
+          ...(leave ? { notes: `Approved ${leave.leaveType.name}: ${leave.reason}` } : suspendedDay ? { notes: `Suspended: disciplinary case ${suspendedDay.caseNo}` } : {}),
         });
       }
 
@@ -336,18 +358,41 @@ export const POST = handle(async (req: Request) => {
     }
     const outside = (ids: Iterable<string>) => [...ids].filter((id) => !inRun.has(id)).length;
     if (outside(canteen.keys())) warnings.push(`${outside(canteen.keys())} employee(s) outside this payroll have unbilled canteen entries for ${month}; recover them in their settlement.`);
+    if (outside(arrears.keys())) warnings.push(`${outside(arrears.keys())} employee(s) outside this payroll have unbilled canteen arrears from earlier months; recover them in their settlement.`);
+    if (discipline.source === "default (stored policy invalid)") warnings.push("The stored discipline policy is invalid; payroll used the default fine cap and subsistence rates. Save the policy again in settings.");
+    const policy6 = discipline.policy;
+    const blockOnMinWage = minWageBlocks(settings.payrollRules);
+    const belowMinimum: string[] = [];
+    // Fine instalments the final transaction records (employeeId → rows).
+    const fineLinks = new Map<string, { caseId: string; caseNo: string; amount: number }[]>();
+    // Refunds of fines lowered on appeal; someone without a slip in this run
+    // (exited) is refunded in their settlement instead.
+    for (const refund of fineRefunds.filter((row) => !inRun.has(row.employeeId)))
+      warnings.push(`${refund.employeeCode}: fine refund of ${refund.amount.toFixed(2)} for case ${refund.caseNo} (appeal) is due but the employee has no payslip in this run; pay it in their settlement.`);
     if (outside(benefits.keys())) warnings.push(`${outside(benefits.keys())} employee(s) outside this payroll have benefit premiums for ${month} that were not deducted.`);
 
     for (const employee of employees) {
       const revision = employee.salaryRevisions[0];
       const basic = Number(revision?.basicAmount ?? employee.salary?.basicAmount ?? employee.baseSalary);
       const { gross, components } = compensation(basic, employee.salary ? employee.salary.structure.componentsJson : []);
+      const ownCode = components.find((c) => RUN_LINE_CODES.includes(c.code.trim().toUpperCase()));
+      if (ownCode) throw new ApiError(409, `Salary structure of ${employee.employeeCode} uses reserved payroll code ${ownCode.code}`);
+      const structureComponents = components.map((c) => ({ ...c }));
       const version=employee.policies[0];
       if(version && version.expires<start)throw new ApiError(409,`Renew the expired compliance policy for ${employee.employeeCode}`);
       const policy=version?resolveTerms(version.terms,settings.payrollRules,basic,components):null;
       const records = attendanceByEmployee.get(employee.id) ?? [];
       const workDates = calendar.get(employee.id)!;
       const holidayDates = holidaysOf.get(employee.id) ?? new Set<string>();
+      // Decided suspension on this employee's working days (holidays keep
+      // their own treatment). Attendance cannot show work on such a day.
+      const suspendedDays: SuspensionDay[] = (suspensions.get(employee.id) ?? []).filter((day) => workDates.has(day.date) && !holidayDates.has(day.date));
+      const suspendedKeys = new Set(suspendedDays.map((day) => day.date));
+      for (const row of records) {
+        const key = row.date.toISOString().slice(0, 10);
+        if (suspendedKeys.has(key) && (row.workedMinutes > 0 || ["PRESENT", "LATE"].includes(row.status)))
+          throw new ApiError(409, `Attendance shows ${employee.employeeCode} working on ${key}, a day of suspension (case ${suspendedDays.find((d) => d.date === key)!.caseNo}); correct the attendance or the suspension dates before payroll`);
+      }
       const payableRecords = records.filter((row) => {
         const key = row.date.toISOString().slice(0, 10);
         return workDates.has(key);
@@ -370,17 +415,21 @@ export const POST = handle(async (req: Request) => {
           const key = leave.startDate.toISOString().slice(0, 10);
           const row = records.find((item) => item.date.toISOString().slice(0, 10) === key);
           // A worked half day and half-day paid leave complement each other.
-          if (workDates.has(key) && !holidayDates.has(key)) paidLeaveDays += paidHalfDayFraction(row?.status, row?.workedMinutes);
+          if (workDates.has(key) && !holidayDates.has(key) && !suspendedKeys.has(key)) paidLeaveDays += paidHalfDayFraction(row?.status, row?.workedMinutes);
           continue;
         }
         const leaveStart = leave.startDate > start ? leave.startDate : start;
         const leaveEnd = leave.endDate < lastDay ? leave.endDate : lastDay;
         for (let day = leaveStart; day <= leaveEnd; day = addCalendarDays(day, 1)) {
           const key = day.toISOString().slice(0, 10);
-          if (workDates.has(key) && !holidayDates.has(key) && !workedDateSet.has(key)) paidLeaveDays++;
+          if (workDates.has(key) && !holidayDates.has(key) && !workedDateSet.has(key) && !suspendedKeys.has(key)) paidLeaveDays++;
         }
       }
       const fullExpected = fullMonthWorkingDays.get(employee.id) ?? settings.payrollRules.workingDaysPerMonth;
+      // Suspension days are never absence penalties. By policy they are either
+      // loss of pay with a subsistence allowance (default) or paid in full.
+      const suspensionPaid = policy6.suspensionCountsAsLop ? 0 : suspendedDays.length;
+      paidLeaveDays += suspensionPaid;
       const unpaidActualDays = Math.max(0, fullExpected - presentDays - paidLeaveDays);
       // Normalize calendar working days to the company's payroll denominator;
       // this also prorates joiners and leavers without hardcoding 26 days.
@@ -448,7 +497,24 @@ export const POST = handle(async (req: Request) => {
       // company settings; the source of each is recorded on the payslip.
       const state = employee.location?.state?.trim().toUpperCase() || null;
       const stat = book ? employeeStatutory(book, { state, gender: employee.gender, month: monthNumber, baseSource: version ? `policy:${version.id}` : "company settings", esiContinuing: esiContinuing.has(employee.id) }) : null;
-      if (stat?.minWage) slipWarnings.push(`Minimum wage not checked (${stat.minWage.source}): ${stat.minWage.reason}`);
+      // Minimum wage (India, published rules only): basic + DA of the salary
+      // structure for the paid days against the notified rate; see min-wage.ts.
+      const minWage: MinWageResult | null = stat ? checkMinimumWage({
+        rule: stat.minWageRule, state, industry: employee.location?.minWageIndustry, zone: employee.location?.minWageZone,
+        skillCategory: employee.skillCategory, basic, components: structureComponents,
+        workingDaysPerMonth: settings.payrollRules.workingDaysPerMonth, lopDays,
+      }) : null;
+      const minWageNote = minWage ? minWageWarning(minWage) : null;
+      if (minWageNote) slipWarnings.push(minWageNote);
+      if (minWage?.checked && minWage.belowMinimum) belowMinimum.push(`${employee.employeeCode} (shortfall ${minWage.shortfall.toFixed(2)})`);
+      // Subsistence allowance for suspended days withheld as loss of pay: the
+      // policy percent of exactly the wage LOP deducts for each such day.
+      const payDays = (policy?.rules ?? settings.payrollRules).workingDaysPerMonth;
+      const dayValue = fullExpected > 0 ? (gross / payDays) * (settings.payrollRules.workingDaysPerMonth / fullExpected) : 0;
+      const subsistence = policy6.suspensionCountsAsLop ? subsistenceFor(suspendedDays, dayValue, policy6) : [];
+      for (const line of subsistence) {
+        if (line.amount > 0) components.push({ code: "SUBSISTENCE", name: `Subsistence allowance: case ${line.caseNo} (${line.days} day${line.days === 1 ? "" : "s"})`, value: line.amount, type: "EARNING", calcType: "FIXED" });
+      }
       const employeeTax = tax.get(employee.id);
       if (employeeTax?.warning) slipWarnings.push(employeeTax.warning);
       const encashed = encashByEmployee.get(employee.id) ?? [];
@@ -469,7 +535,9 @@ export const POST = handle(async (req: Request) => {
       const employeeDues = dues.filter(d=>d.employeeId===employee.id);
       const benefitLines = benefits.get(employee.id) ?? [];
       const canteenEntry = canteen.get(employee.id);
-      const optional = employeeDues.length || benefitLines.some((line) => line.amount > 0) || (canteenEntry?.amount ?? 0) > 0;
+      const canteenOld = arrears.get(employee.id);
+      const employeeFines = fineCases.get(employee.id) ?? [];
+      const optional = employeeDues.length || benefitLines.some((line) => line.amount > 0) || (canteenEntry?.amount ?? 0) > 0 || (canteenOld?.amount ?? 0) > 0 || employeeFines.length;
       const trial = optional ? calculate([...components, ...gateLine]) : null;
       let headroom = trial ? Math.round((trial.grossEarnings - trial.totalDeductions) * 100) : 0;
       const employerBenefits: { code: string; name: string; enrolmentId: string; employee: number; employer: number; deducted: boolean }[] = [];
@@ -490,6 +558,31 @@ export const POST = handle(async (req: Request) => {
           canteenLinks.set(employee.id, canteenEntry.entryIds);
         } else slipWarnings.push(`Canteen of ${canteenEntry.amount} not deducted: it does not fit in this month's pay; the entries stay unbilled`);
       }
+      // Unbilled canteen rows of earlier, settled months (canteenArrears).
+      if (canteenOld && canteenOld.amount > 0) {
+        const paise = Math.round(canteenOld.amount * 100);
+        const months = canteenOld.months.join(", ");
+        if (paise <= headroom) {
+          headroom -= paise;
+          components.push({ code: "CANTEEN_ARREARS", name: `Canteen arrears (${months})`, value: paise / 100, type: "DEDUCTION", calcType: "FIXED" });
+          canteenLinks.set(employee.id, [...(canteenLinks.get(employee.id) ?? []), ...canteenOld.entryIds]);
+        } else slipWarnings.push(`Canteen arrears of ${canteenOld.amount} (${months}) not deducted: they do not fit in this month's pay; the entries stay unbilled`);
+      }
+      // Disciplinary fines: instalments up to the policy cap of this wage
+      // period's wages (after LOP, without leave encashment) and what pay is left.
+      const fineRecoveries: { caseId: string; caseNo: string; amount: number; outstandingAfter: number }[] = [];
+      if (employeeFines.length && trial) {
+        const trialWages = Math.max(0, trial.grossEarnings - encashTotal - (trial.lines.find((l) => l.code === "LOP")?.amount ?? 0));
+        const allocation = allocateFines(employeeFines, { month, wages: trialWages, headroomPaise: headroom, policy: policy6 });
+        slipWarnings.push(...allocation.warnings);
+        for (const fine of allocation.recoveries) {
+          const paise = Math.round(fine.amount * 100);
+          headroom -= paise;
+          components.push({ code: "FINE", name: `Fine recovery: case ${fine.caseNo}`, value: fine.amount, type: "DEDUCTION", calcType: "FIXED" });
+          fineRecoveries.push(fine);
+        }
+        if (fineRecoveries.length) fineLinks.set(employee.id, fineRecoveries.map(({ caseId, caseNo, amount }) => ({ caseId, caseNo, amount })));
+      }
       if (encashed.length) encashmentLinks.set(employee.id, encashed.map((row) => row.id));
       let recoveryPaise = 0;
       const recovered: typeof dues = [];
@@ -504,8 +597,23 @@ export const POST = handle(async (req: Request) => {
       components.push(...gateLine);
       const result = calculate(components);
       if(result.totalDeductions>result.grossEarnings)throw new ApiError(409,`Review deductions exceeding earnings for ${employee.employeeCode}`);
-      // Wages after LOP, without one-off non-wage earnings (leave encashment).
-      const earnedGross=Math.max(0,result.grossEarnings-encashTotal-(result.lines.find(l=>l.code==="LOP")?.amount??0));
+      // Fine refunds (appeal lowered the fine) are paid back on top, after the
+      // calculation: not wages for PF/ESI/PT/LWF, not taxable income (the fine
+      // never reduced taxable pay), and not limited by the fine cap.
+      let refundTotal = 0;
+      for (const refund of fineRefunds.filter((row) => row.employeeId === employee.id)) {
+        result.lines.push({ code: "FINE_REFUND", name: `Fine refund: case ${refund.caseNo} (appeal)`, type: "EARNING", amount: refund.amount });
+        refundTotal = Math.round((refundTotal + refund.amount) * 100) / 100;
+        // Stored as a negative recovery (amount < 0), on the slip and in FineRecovery.
+        fineRecoveries.push({ caseId: refund.caseId, caseNo: refund.caseNo, amount: -refund.amount, outstandingAfter: 0 });
+      }
+      if (refundTotal) {
+        result.grossEarnings = Math.round((result.grossEarnings + refundTotal) * 100) / 100;
+        result.netPay = Math.round((result.netPay + refundTotal) * 100) / 100;
+        fineLinks.set(employee.id, fineRecoveries.map(({ caseId, caseNo, amount }) => ({ caseId, caseNo, amount })));
+      }
+      // Wages after LOP, without one-off non-wage earnings (leave encashment, fine refunds).
+      const earnedGross=Math.max(0,result.grossEarnings-encashTotal-refundTotal-(result.lines.find(l=>l.code==="LOP")?.amount??0));
       const pfBase=pfWages(basic,components);
       const overrides = {
         nonWage: encashTotal,
@@ -514,24 +622,36 @@ export const POST = handle(async (req: Request) => {
       const cost=policy?employerCosts(policy.t,pfBase,gross,pfBase*Math.max(0,1-lopDays/settings.payrollRules.workingDaysPerMonth),earnedGross,result.otPay,overrides):null;
       const statutory = result.statutory ? {
         ...result.statutory, on: statutoryOn, state,
-        rateSource: { ...result.statutory.rateSource, minWage: stat?.minWage ? `not checked (${stat.minWage.source})` : "no published rule" },
-        minWage: stat?.minWage ?? null,
+        rateSource: { ...result.statutory.rateSource, minWage: minWage?.checked ? minWage.source : minWage?.source ? `not checked (${minWage.source})` : "no published rule" },
+        minWage,
       } : undefined;
+      const suspension = suspendedDays.length ? {
+        days: suspendedDays.map((day) => day.date), countsAsLop: policy6.suspensionCountsAsLop,
+        cases: [...new Set(suspendedDays.map((day) => day.caseNo))], subsistence,
+      } : null;
       for (const warning of slipWarnings) warnings.push(`${employee.employeeCode}: ${warning}`);
       payslipData.push({
-        payrollRunId: run.id, employeeId: employee.id, workedDays: result.workedDays,
+        payrollRunId: run.id, employeeId: employee.id, locationId: employee.locationId ?? null, workedDays: result.workedDays,
         paidDays: result.paidDays, lopDays: result.lopDays, grossEarnings: result.grossEarnings,
         otPay: result.otPay, lateDeduction: late.deductionAmount,
         totalDeductions: result.totalDeductions, netPay: result.netPay,
         componentsJson: { ...result, ...(statutory ? { statutory } : {}), cost, policyId:version?.id??null,
           ...(employerBenefits.length ? { employerBenefits } : {}), ...(slipWarnings.length ? { warnings: slipWarnings } : {}),
+          ...(minWage ? { minWage } : {}), ...(suspension ? { suspension } : {}), ...(fineRecoveries.length ? { fineRecoveries } : {}),
           inputs: { contractorId:employee.contractorMonths[0]?.contractorId ?? null, employeeCode: employee.employeeCode, basic, components, workDates: [...workDates], effectiveLate, buckets, advanceDueIds: recovered.map(d=>d.id), advanceDuesDeferred: employeeDues.length - recovered.length,
             ...(canteenLinks.has(employee.id) ? { canteenEntryIds: canteenLinks.get(employee.id) } : {}),
+            ...(canteenOld && canteenLinks.get(employee.id)?.includes(canteenOld.entryIds[0]) ? { canteenArrearsEntryIds: canteenOld.entryIds } : {}),
             ...(encashed.length ? { leaveEncashmentIds: encashed.map((row) => row.id) } : {}) } } as unknown as Prisma.InputJsonObject,
       });
       totalGross += result.grossEarnings;
       totalNet += result.netPay;
       totalOt += result.otPay;
+    }
+
+    // Company policy payrollRules.minWage.block: a payslip below the notified
+    // minimum wage stops the calculation instead of only warning.
+    if (blockOnMinWage && belowMinimum.length) {
+      throw new ApiError(409, `Minimum wage policy blocks this payroll: ${belowMinimum.length} payslip(s) are below the notified minimum wage: ${belowMinimum.slice(0, 20).join(", ")}${belowMinimum.length > 20 ? ", ..." : ""}. Correct the salaries, or change the minimum-wage policy in payroll settings.`);
     }
 
     // Refresh the PROCESSING heartbeat before the final transaction so the
@@ -556,6 +676,31 @@ export const POST = handle(async (req: Request) => {
           FROM "Payslip" p WHERE p."payrollRunId" = ${run.id} AND p."employeeId" = c."employeeId"
             AND c.id = ANY(${canteenIds}::text[]) AND c."companyId" = ${session.companyId} AND c."payslipId" IS NULL`;
         if (linked !== canteenIds.length) throw new ApiError(409, "Canteen entries changed while payroll was calculating; calculate again");
+      }
+      // Fine instalments: re-check each case under a row lock against what
+      // other calculated or approved runs recovered meanwhile, then record them.
+      const fineRows = payslips.flatMap((payslip) => (fineLinks.get(payslip.employeeId) ?? []).map((fine) => ({
+        companyId: session.companyId, caseId: fine.caseId, employeeId: payslip.employeeId, payslipId: payslip.id, amount: fine.amount,
+      })));
+      if (fineRows.length) {
+        const caseIds = [...new Set(fineRows.map((row) => row.caseId))];
+        const cases = await tx.$queryRaw<{ id: string; fineAmount: Prisma.Decimal | null; action: string | null; status: string; pendingAppeals: number }[]>`
+          SELECT c.id, c."fineAmount", c.action::text AS action, c.status::text AS status,
+            (SELECT count(*)::int FROM "DisciplinaryAppeal" a WHERE a."caseId" = c.id AND a.status = 'PENDING') AS "pendingAppeals"
+          FROM "DisciplinaryCase" c WHERE c.id = ANY(${caseIds}::text[]) AND c."companyId" = ${session.companyId} FOR UPDATE OF c`;
+        const before = await tx.fineRecovery.groupBy({ by: ["caseId"], _sum: { amount: true },
+          where: { caseId: { in: caseIds }, payslip: { payrollRun: { status: { in: ["COMPLETED", "LOCKED"] }, id: { not: run.id } } } } });
+        for (const kase of caseIds.map((id) => cases.find((row) => row.id === id))) {
+          const now = fineRows.filter((row) => row.caseId === kase?.id).reduce((sum, row) => sum + Math.round(row.amount * 100), 0);
+          const earlier = Math.round(Number(before.find((row) => row.caseId === kase?.id)?._sum.amount ?? 0) * 100);
+          const isFine = !!kase && kase.action === "FINE" && (FINE_STATUSES as readonly string[]).includes(kase.status);
+          const owed = isFine ? Math.round(Number(kase!.fineAmount ?? 0) * 100) : 0;
+          // A recovery needs a final fine with room left; a refund must bring
+          // the net recovered exactly back to what is owed.
+          const ok = !!kase && kase.pendingAppeals === 0 && (now > 0 ? isFine && earlier + now <= owed : earlier + now === owed);
+          if (!ok) throw new ApiError(409, "Disciplinary fines changed while payroll was calculating; calculate again");
+        }
+        await tx.fineRecovery.createMany({ data: fineRows });
       }
       const encashmentIds = [...encashmentLinks.values()].flat();
       if (encashmentIds.length) {
@@ -597,6 +742,7 @@ export const POST = handle(async (req: Request) => {
             settingsSnapshot: settings as unknown as Prisma.InputJsonObject,
             statutoryOn,
             canteenEntriesBilled: canteenIds.length, leaveEncashmentsApplied: encashmentIds.length, holdsAttached,
+            fineRecoveries: fineRows.filter((row) => row.amount > 0).length, fineRefunds: fineRows.filter((row) => row.amount < 0).length, belowMinimumWage: belowMinimum.length,
             ...(warnings.length ? { warnings: warnings.slice(0, 500), warningCount: warnings.length } : {}),
           },
         },
@@ -635,6 +781,18 @@ export const PATCH = handle(async (req: Request) => {
       if(company.country==="IN"){
         const slips=await tx.payslip.findMany({where:{payrollRunId:input.id,payrollRun:{companyId}},select:{componentsJson:true}});
         if(!slips.length||slips.some(s=>!(s.componentsJson as {policyId?:string})?.policyId))throw new ApiError(409,"Indian payroll approval requires a reviewed compensation schedule for every employee");
+      }
+    }
+    if (input.action === "approve") {
+      // Company policy payrollRules.minWage.block also stops approval of a run
+      // calculated before the policy was turned on.
+      const settings = await getCompanySettings(companyId, tx);
+      if (minWageBlocks(settings.payrollRules)) {
+        const below = await tx.payslip.findMany({ where: { payrollRunId: input.id, payrollRun: { companyId }, componentsJson: { path: ["minWage", "belowMinimum"], equals: true } }, select: { componentsJson: true } });
+        if (below.length) {
+          const codes = below.map((slip) => (slip.componentsJson as { inputs?: { employeeCode?: string } } | null)?.inputs?.employeeCode ?? "?");
+          throw new ApiError(409, `Minimum wage policy blocks approval: ${below.length} payslip(s) are below the notified minimum wage (${codes.slice(0, 20).join(", ")}). Correct the salaries and recalculate, or change the minimum-wage policy in payroll settings.`);
+        }
       }
     }
     if(input.action==='record-payment'&&(input.bankLedger||input.paymentDate)){

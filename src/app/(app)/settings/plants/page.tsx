@@ -13,9 +13,11 @@ interface Plant {
   headEmployeeId: string | null; headEmployee: { id: string; employeeCode: string; name: string; status: string } | null;
   pfEstablishmentCode?: string | null; esiEmployerCode?: string | null; factoryLicenceNo?: string | null; factoryLicenceValidTo?: string | null;
   ptRegistrationNo?: string | null; lwfRegistrationNo?: string | null;
+  minWageIndustry: string | null; minWageZone: string | null;
   geoLat?: number | null; geoLng?: number | null; geoFenceRadiusM: number; employeeCount: number; userAccessCount?: number;
 }
 interface StateOption { code: string; name: string }
+interface MinWageOptions { industries: string[]; zones: string[] }
 interface EmployeeOption { id: string; employeeCode: string; firstName: string; lastName: string }
 interface AccessUser {
   id: string; email: string; role: string; isActive: boolean; locationIds: string[]; limitable: boolean;
@@ -30,7 +32,7 @@ const KINDS: { value: Kind; label: string }[] = [
 const EMPTY = {
   name: "", code: "", kind: "PLANT" as Kind, state: "", address: "", headEmployeeId: "", isActive: true,
   pfEstablishmentCode: "", esiEmployerCode: "", factoryLicenceNo: "", factoryLicenceValidTo: "",
-  ptRegistrationNo: "", lwfRegistrationNo: "", geoLat: "", geoLng: "", geoFenceRadiusM: 200,
+  ptRegistrationNo: "", lwfRegistrationNo: "", minWageIndustry: "", minWageZone: "", geoLat: "", geoLng: "", geoFenceRadiusM: 200,
 };
 type Form = typeof EMPTY;
 
@@ -54,6 +56,7 @@ function LicenceBadge({ validTo }: { validTo: string | null | undefined }) {
 export default function PlantsPage() {
   const [plants, setPlants] = useState<Plant[]>([]);
   const [states, setStates] = useState<StateOption[]>([]);
+  const [minWageOptions, setMinWageOptions] = useState<MinWageOptions>({ industries: [], zones: [] });
   const [employees, setEmployees] = useState<EmployeeOption[]>([]);
   const [users, setUsers] = useState<AccessUser[]>([]);
   const [role, setRole] = useState<string | null>(null);
@@ -75,9 +78,10 @@ export default function PlantsPage() {
     try {
       const me = await api<{ user: { role: string } }>("/api/auth/me");
       setRole(me.user.role);
-      const loc = await api<{ locations: Plant[]; states: StateOption[] }>("/api/locations");
+      const loc = await api<{ locations: Plant[]; states: StateOption[]; minWageOptions?: MinWageOptions }>("/api/locations");
       setPlants(loc.locations);
       setStates(loc.states);
+      setMinWageOptions(loc.minWageOptions ?? { industries: [], zones: [] });
       if (["ADMIN", "HR"].includes(me.user.role)) {
         const opts = await api<{ employees: EmployeeOption[] }>("/api/employees?view=options");
         setEmployees(opts.employees);
@@ -104,6 +108,7 @@ export default function PlantsPage() {
       pfEstablishmentCode: plant.pfEstablishmentCode ?? "", esiEmployerCode: plant.esiEmployerCode ?? "",
       factoryLicenceNo: plant.factoryLicenceNo ?? "", factoryLicenceValidTo: plant.factoryLicenceValidTo?.slice(0, 10) ?? "",
       ptRegistrationNo: plant.ptRegistrationNo ?? "", lwfRegistrationNo: plant.lwfRegistrationNo ?? "",
+      minWageIndustry: plant.minWageIndustry ?? "", minWageZone: plant.minWageZone ?? "",
       geoLat: plant.geoLat != null ? String(plant.geoLat) : "", geoLng: plant.geoLng != null ? String(plant.geoLng) : "",
       geoFenceRadiusM: plant.geoFenceRadiusM,
     } : EMPTY);
@@ -122,6 +127,7 @@ export default function PlantsPage() {
       pfEstablishmentCode: form.pfEstablishmentCode.trim() || null, esiEmployerCode: form.esiEmployerCode.trim() || null,
       factoryLicenceNo: form.factoryLicenceNo.trim() || null, factoryLicenceValidTo: form.factoryLicenceValidTo || null,
       ptRegistrationNo: form.ptRegistrationNo.trim() || null, lwfRegistrationNo: form.lwfRegistrationNo.trim() || null,
+      minWageIndustry: form.minWageIndustry.trim() || null, minWageZone: form.minWageZone.trim() || null,
       geoLat: lat ? Number(lat) : null, geoLng: lng ? Number(lng) : null, geoFenceRadiusM: Math.round(form.geoFenceRadiusM),
     };
     setSaving(true);
@@ -337,6 +343,22 @@ export default function PlantsPage() {
                 <input type="date" className="input" value={form.factoryLicenceValidTo} onChange={(e) => set("factoryLicenceValidTo", e.target.value)} />
               </Field>
             </div>
+          </div>
+          <div>
+            <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">Minimum wages</p>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="Minimum-wage industry" hint="As written in the published minimum-wage rule">
+                <input className="input" list="min-wage-industries" maxLength={200} value={form.minWageIndustry} placeholder="Engineering industry" onChange={(e) => set("minWageIndustry", e.target.value)} />
+              </Field>
+              <Field label="Minimum-wage zone" hint="Zone or area of this plant in that rule">
+                <input className="input" list="min-wage-zones" maxLength={100} value={form.minWageZone} placeholder="Zone I" onChange={(e) => set("minWageZone", e.target.value)} />
+              </Field>
+            </div>
+            <datalist id="min-wage-industries">{minWageOptions.industries.map((v) => <option key={v} value={v} />)}</datalist>
+            <datalist id="min-wage-zones">{minWageOptions.zones.map((v) => <option key={v} value={v} />)}</datalist>
+            {minWageOptions.industries.length === 0 && (
+              <p className="mt-1 text-[11px] text-slate-500">No published minimum-wage rule yet; publish one on the Statutory rules page to get suggestions here.</p>
+            )}
           </div>
           <div className="grid gap-3 sm:grid-cols-3">
             {text("geoLat", "Latitude", "For the punch geo-fence")}

@@ -67,7 +67,17 @@ ALTER TABLE "FineRecovery" ADD CONSTRAINT "FineRecovery_employeeId_fkey" FOREIGN
 ALTER TABLE "FineRecovery" ADD CONSTRAINT "FineRecovery_payslipId_fkey" FOREIGN KEY ("payslipId") REFERENCES "Payslip"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 
+-- AlterTable
+ALTER TABLE "Payslip" ADD COLUMN "locationId" TEXT;
+
+-- CreateIndex
+CREATE INDEX "Payslip_locationId_idx" ON "Payslip"("locationId");
+
+-- AddForeignKey
+ALTER TABLE "Payslip" ADD CONSTRAINT "Payslip_locationId_fkey" FOREIGN KEY ("locationId") REFERENCES "Location"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+
 -- Stage 6 guards
-ALTER TABLE "FineRecovery" ADD CONSTRAINT "FineRecovery_amount_positive" CHECK ("amount" > 0);
+-- Positive = recovered, negative = refunded after an appeal reduced the fine.
+ALTER TABLE "FineRecovery" ADD CONSTRAINT "FineRecovery_amount_nonzero" CHECK ("amount" <> 0);
 ALTER TABLE "SafetyIncident" ADD CONSTRAINT "SafetyIncident_lostDays_nonneg" CHECK ("lostDays" IS NULL OR "lostDays" >= 0);
 ALTER TABLE "Employee" ADD CONSTRAINT "Employee_skillCategory_known" CHECK ("skillCategory" IS NULL OR "skillCategory" IN ('UNSKILLED','SEMI_SKILLED','SKILLED','HIGHLY_SKILLED','CLERICAL'));

@@ -14,7 +14,9 @@ import { addCalendarDays } from "./utils";
  *   CanteenConsumption  meals an employee took on a date (one row per
  *                       employee, date and meal code) with the rate and amount
  *                       snapshotted when recorded. Payroll deducts the
- *                       unbilled rows of the month and stamps `payslipId`.
+ *                       unbilled rows of the month and stamps `payslipId`;
+ *                       unbilled rows of earlier, already settled months
+ *                       follow as arrears (canteenArrears).
  *
  * Rate for a consumption: the APPROVED meal of that code effective on the date
  * for the employee's plant; a plant-specific rate beats an all-plants one.
@@ -189,6 +191,47 @@ export async function canteenDeductions(tx: Tx, companyId: string, monthStart: D
     const entry = result.get(row.employeeId) ?? { amount: 0, entryIds: [] };
     entry.amount = roundPaise(entry.amount + Number(row.amount));
     entry.entryIds.push(row.id);
+    result.set(row.employeeId, entry);
+  }
+  return result;
+}
+
+/** Run statuses after which a month's own payroll can no longer bill its canteen rows. */
+const SETTLED_RUN_STATUSES = new Set(["COMPLETED", "LOCKED"]);
+
+/**
+ * Canteen arrears: unbilled consumption (`payslipId` null) dated BEFORE
+ * `monthStart` that its own month's payroll will never bill, per employee. A
+ * row qualifies only when its month's run is COMPLETED or LOCKED (entered
+ * late, or left unbilled because it did not fit that month's pay) or that
+ * month has no run at all. A month whose run is DRAFT, PROCESSING or FAILED
+ * keeps its rows for that run. Payroll bills arrears on a separate line and
+ * stamps `payslipId` with the same `payslipId IS NULL` guard as the month's
+ * own rows, so a row is never billed twice; discarding the run releases them.
+ *
+ * Kept separate from canteenDeductions(), whose contract (the month's own
+ * rows only) other callers rely on.
+ */
+export async function canteenArrears(tx: Tx, companyId: string, monthStart: Date): Promise<Map<string, { amount: number; entryIds: string[]; months: string[] }>> {
+  const from = new Date(Date.UTC(monthStart.getUTCFullYear(), monthStart.getUTCMonth(), monthStart.getUTCDate()));
+  const rows = await tx.canteenConsumption.findMany({
+    where: { companyId, payslipId: null, date: { lt: from } },
+    select: { id: true, employeeId: true, amount: true, date: true },
+    orderBy: [{ employeeId: "asc" }, { date: "asc" }, { id: "asc" }],
+  });
+  const result = new Map<string, { amount: number; entryIds: string[]; months: string[] }>();
+  if (!rows.length) return result;
+  const months = [...new Set(rows.map((row) => iso(row.date).slice(0, 7)))];
+  const runs = await tx.payrollRun.findMany({ where: { companyId, month: { in: months } }, select: { month: true, status: true } });
+  const runStatus = new Map(runs.map((run) => [run.month, run.status as string]));
+  for (const row of rows) {
+    const month = iso(row.date).slice(0, 7);
+    const status = runStatus.get(month);
+    if (status !== undefined && !SETTLED_RUN_STATUSES.has(status)) continue;
+    const entry = result.get(row.employeeId) ?? { amount: 0, entryIds: [], months: [] };
+    entry.amount = roundPaise(entry.amount + Number(row.amount));
+    entry.entryIds.push(row.id);
+    if (!entry.months.includes(month)) entry.months.push(month);
     result.set(row.employeeId, entry);
   }
   return result;

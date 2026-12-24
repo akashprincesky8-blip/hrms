@@ -8,6 +8,7 @@ import { permissionScope, requirePermission } from "@/lib/permissions";
 import { allOf, scopedEmployeeWhere } from "@/lib/plant-scope";
 import { readItems, readPreviousEmployer, type DeclarationItem } from "@/lib/income-tax";
 import { TAX_SECTIONS, TAX_SECTION_LABELS } from "@/lib/statutory-rules";
+import { hiddenFromEmployee } from "@/lib/form16-visibility";
 import {
   assertOwnDocuments, bothRegimes, fyEnded, itemSchema, maskPan, previousEmployerSchema, projectRegime, projectedGross, resolveFy, shiftFy,
 } from "../_shared";
@@ -85,7 +86,10 @@ export const GET = handle(async (req) => {
     if (!row) return jsonError("Declaration not found", 404);
     if (row.employeeId !== session.employeeId) await assertVerifiable(session, row.employeeId);
     const docs = readItems(row.itemsJson).map((i) => i.documentId).filter((v): v is string => !!v);
-    const documents = docs.length ? await db.document.findMany({ where: { id: { in: docs }, employeeId: row.employeeId }, select: { id: true, category: true, mime: true, uploadedAt: true } }) : [];
+    const found = docs.length ? await db.document.findMany({ where: { id: { in: docs }, employeeId: row.employeeId }, select: { id: true, category: true, mime: true, uploadedAt: true } }) : [];
+    // Self view: an unreleased Form 16 Part A attached earlier must not be listed back to the employee.
+    const hidden = canVerify ? new Set<string>() : await hiddenFromEmployee(db, found);
+    const documents = found.filter((d) => !hidden.has(d.id));
     return Response.json({
       declaration: shape(row),
       employee: { id: row.employee.id, employeeCode: row.employee.employeeCode, name: personName(row.employee), pan: maskPan(row.employee.panNumber) },

@@ -1,10 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Banknote, Play, FileText, Download, Printer } from "lucide-react";
 import { api, register, patch, post, del, downloadCsv } from "@/lib/client";
 import { Card, Badge, Spinner, Modal, EmptyState } from "@/components/ui";
 import { fmtMoney, currentMonth, fmtInstantDate } from "@/lib/utils";
+import { parsePayslip, summarizeRun, type PayslipView } from "@/lib/payslip-view";
+import { EmployerContributions, RunSummaryCard, StatutoryDetails, WarningBadge, WarningList } from "./payslip-parts";
 
 function previousMonth(month: string): string {
   const [y, m] = month.split("-").map(Number);
@@ -18,7 +20,7 @@ interface Run {
   id: string;
   month: string;
   status: string;
-  totalsJson: { employees?: number; totalGross?: number; totalNet?: number; totalOtPay?: number } | null;
+  totalsJson: { employees?: number; totalGross?: number; totalNet?: number; totalOtPay?: number; warnings?: unknown[]; warningCount?: number; calculationVersion?: number } | null;
   processedAt: string | null;
 }
 
@@ -33,10 +35,8 @@ interface Payslip {
   totalDeductions: string;
   netPay: string;
   payrollRun?: { month: string; status: string; processedAt: string | null };
-  componentsJson: {
-    cost?:{monthly:number;annual:number;pf:number;esi:number;fixed:number;employerCost:number};
-    lines?: { code: string; name: string; type: string; amount: number }[];
-  } | null;
+  /** Stored engine output, any calculation version; read only through payslip-view. */
+  componentsJson: unknown;
   employee: { firstName: string; lastName: string; employeeCode: string; department?: { name: string } | null };
 }
 
@@ -65,6 +65,8 @@ export default function PayrollPage() {
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [selected, setSelected] = useState<Payslip | null>(null);
+  // "" = all payslips, "ANY" = any warning, else a warning kind code.
+  const [warningFilter, setWarningFilter] = useState("");
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -152,6 +154,9 @@ export default function PayrollPage() {
       "Late deduction": p.lateDeduction,
       Deductions: p.totalDeductions,
       "Net pay": p.netPay,
+      "Employer contributions": viewOf(p).employerRecorded ? viewOf(p).employerTotal : "",
+      "Cost to company": viewOf(p).ctc ?? "",
+      ...(isApprover ? { Warnings: viewOf(p).warnings.map((w) => w.message).join(" | ") } : {}),
     })));
   }
 
@@ -159,9 +164,20 @@ export default function PayrollPage() {
     window.print();
   }
 
+  const viewer = isApprover ? "HR" : "EMPLOYEE";
+  const views = useMemo(() => new Map<string, PayslipView>(payslips.map((p) => [p.id, parsePayslip(p, viewer)])), [payslips, viewer]);
+  const viewOf = (p: Payslip) => views.get(p.id) ?? parsePayslip(p, viewer);
+
   if (loading) return <Spinner />;
 
   const monthRun = runs.find((r) => r.month === month);
+  const summary = isApprover && payslips.length
+    ? summarizeRun(payslips.map((p) => ({ ...p, employeeCode: p.employee.employeeCode })), monthRun?.totalsJson, "HR")
+    : null;
+  const shown = warningFilter
+    ? payslips.filter((p) => { const w = viewOf(p).warnings; return warningFilter === "ANY" ? w.length > 0 : w.some((x) => x.code === warningFilter); })
+    : payslips;
+  const selectedView = selected ? viewOf(selected) : null;
 
   return (
     <div className="space-y-5">
@@ -171,7 +187,7 @@ export default function PayrollPage() {
           <p className="text-sm text-slate-500">Salary + overtime pay + late/LOP deductions, India statutory or global</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <input type="month" value={month} onChange={(e) => setMonth(e.target.value)} className="input w-44" />
+          <input type="month" value={month} onChange={(e) => { setMonth(e.target.value); setWarningFilter(""); }} className="input w-44" />
           <button className="btn-secondary" onClick={exportCsv} disabled={payslips.length === 0}><Download size={15} /> Export CSV</button>
           {isApprover && (
             <button className="btn-primary" onClick={runPayroll} disabled={running || !!monthRun || monthOpen} title={monthOpen ? "Payroll can be run after the month ends" : undefined}>
@@ -216,13 +232,15 @@ export default function PayrollPage() {
         </div>
       )}
 
+      {summary && <RunSummaryCard summary={summary} filter={warningFilter} onFilter={setWarningFilter} />}
+
       {/* Payslips */}
-      <Card title={`Payslips — ${month}`} subtitle={isApprover ? "All employees" : "Your payslips"}>
+      <Card title={`Payslips — ${month}`} subtitle={isApprover ? (warningFilter ? `${shown.length} of ${payslips.length} payslips · filtered by warnings` : "All employees") : "Your payslips"}>
         {payslips.length === 0 ? (
           <EmptyState title="No payslips for this month" hint={isApprover ? "Run payroll to generate" : "Payslips appear after HR runs payroll"} />
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[680px]">
+            <table className="w-full min-w-[820px]">
               <thead className="border-b border-slate-100">
                 <tr>
                   <th className="th">Employee</th>
@@ -232,11 +250,13 @@ export default function PayrollPage() {
                   <th className="th">Late deduction</th>
                   <th className="th">Deductions</th>
                   <th className="th">Net pay</th>
+                  <th className="th">Employer contrib.</th>
+                  {isApprover && <th className="th">Warnings</th>}
                   <th className="th"></th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-50">
-                {payslips.map((p) => (
+                {shown.map((p) => (
                   <tr key={p.id} className="hover:bg-slate-50/60">
                     <td className="td font-medium">
                       {p.employee.firstName} {p.employee.lastName}
@@ -248,6 +268,8 @@ export default function PayrollPage() {
                     <td className="td">{Number(p.lateDeduction) > 0 ? <span className="text-red-600">{fmtMoney(p.lateDeduction)}</span> : "—"}</td>
                     <td className="td">{fmtMoney(p.totalDeductions)}</td>
                     <td className="td font-bold">{fmtMoney(p.netPay)}</td>
+                    <td className="td">{viewOf(p).employerRecorded ? fmtMoney(viewOf(p).employerTotal) : <span className="text-slate-400">—</span>}</td>
+                    {isApprover && <td className="td"><WarningBadge count={viewOf(p).warnings.length} /></td>}
                     <td className="td">
                       <button className="btn-secondary !px-2.5 !py-1.5" onClick={() => setSelected(p)}><FileText size={14} /> View</button>
                     </td>
@@ -261,23 +283,39 @@ export default function PayrollPage() {
 
       {/* Payslip modal */}
       <Modal open={!!selected} onClose={() => setSelected(null)} title={`Payslip — ${selected?.employee.firstName} ${selected?.employee.lastName}`} wide>
-        {selected && (
+        {selected && selectedView && (
           <div className="space-y-4 text-sm">
+            <div className="print:hidden"><WarningList warnings={selectedView.warnings} title={isApprover ? "Warnings · for payroll review, not printed" : "Notes on this payslip"} /></div>
             <div className="print-area space-y-4">
               <div className="grid grid-cols-3 gap-3 text-center">
                 <div className="rounded-lg bg-slate-50 p-3"><p className="text-xs text-slate-500">Paid days</p><p className="font-bold">{selected.paidDays}</p></div>
                 <div className="rounded-lg bg-slate-50 p-3"><p className="text-xs text-slate-500">LOP days</p><p className="font-bold">{selected.lopDays}</p></div>
                 <div className="rounded-lg bg-emerald-50 p-3"><p className="text-xs text-emerald-600">Net pay</p><p className="font-bold text-emerald-700">{fmtMoney(selected.netPay)}</p></div>
               </div>
-              {selected.componentsJson?.cost && <div className="rounded-lg bg-slate-50 p-3 text-xs leading-6"><b>Employer contributions · not deducted from net pay</b><p>PF {fmtMoney(selected.componentsJson.cost.pf)} · ESI {fmtMoney(selected.componentsJson.cost.esi)} · Benefits and provisions {fmtMoney(selected.componentsJson.cost.fixed)}</p><p>Employer cost {fmtMoney(selected.componentsJson.cost.employerCost)} · Monthly CTC {fmtMoney(selected.componentsJson.cost.monthly)} · Annualized CTC {fmtMoney(selected.componentsJson.cost.annual)}</p></div>}
               <p className="hidden print:block"><b>Nypun HRMS</b> · Payslip for {month} · {selected.employee.firstName} {selected.employee.lastName} ({selected.employee.employeeCode})</p>
               <table className="w-full">
                 <thead><tr className="border-b"><th className="th">Component</th><th className="th text-right">Amount</th></tr></thead>
                 <tbody className="divide-y divide-slate-50">
-                  {selected.componentsJson?.lines?.map((l, i) => (
-                    <tr key={i}>
-                      <td className={`td ${l.type === "DEDUCTION" ? "text-red-600" : ""}`}>{l.name}</td>
-                      <td className={`td text-right font-medium ${l.type === "DEDUCTION" ? "text-red-600" : ""}`}>{l.type === "DEDUCTION" ? "-" : ""}{fmtMoney(l.amount)}</td>
+                  {selectedView.earnings.map((l, i) => (
+                    <tr key={`e${i}`}>
+                      <td className="td">{l.label}</td>
+                      <td className="td text-right font-medium">{fmtMoney(l.amount)}</td>
+                    </tr>
+                  ))}
+                  <tr className="bg-slate-50/60">
+                    <td className="td font-semibold">Gross earnings</td>
+                    <td className="td text-right font-semibold">{fmtMoney(selectedView.gross)}</td>
+                  </tr>
+                  {selectedView.deductions.map((l, i) => (
+                    <tr key={`d${i}`}>
+                      <td className="td text-red-600">{l.label}</td>
+                      <td className="td text-right font-medium text-red-600">-{fmtMoney(l.amount)}</td>
+                    </tr>
+                  ))}
+                  {selectedView.otherLines.map((l, i) => (
+                    <tr key={`o${i}`}>
+                      <td className="td text-slate-500">{l.label}{l.type ? ` (${l.type.toLowerCase()})` : ""}</td>
+                      <td className="td text-right text-slate-500">{fmtMoney(l.amount)}</td>
                     </tr>
                   ))}
                   <tr className="border-t-2 border-slate-200">
@@ -286,6 +324,8 @@ export default function PayrollPage() {
                   </tr>
                 </tbody>
               </table>
+              <EmployerContributions view={selectedView} hr={isApprover} />
+              <StatutoryDetails view={selectedView} />
               <p className="text-[11px] text-slate-500">Generated {fmtInstantDate(selected.payrollRun?.processedAt ?? new Date())} · statutory deductions as per company payroll rules</p>
             </div>
             <div className="flex justify-end print:hidden">

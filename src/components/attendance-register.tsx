@@ -29,6 +29,8 @@ interface Record {
   isRegularized: boolean;
   notes: string | null;
   source: string;
+  /** A disciplinary suspension day of this employee. */
+  suspended?: boolean;
   employee?: { firstName: string; lastName: string; employeeCode: string };
   shiftType?: { name: string } | null;
 }
@@ -49,6 +51,20 @@ interface Regularization {
 /** Week-off and holiday work has no shift start to be late for. */
 const offDay = (status: string) => status === "WEEK_OFF" || status === "HOLIDAY";
 
+interface SuspendedEmployee { employeeId: string; employeeCode: string; name: string; days: string[] }
+
+/** "1 Jun 2025 to 10 Jun 2025, 15 Jun 2025": consecutive YYYY-MM-DD dates joined into ranges. */
+function dayRanges(days: string[]): string {
+  const sorted = [...days].sort();
+  const ranges: [string, string][] = [];
+  for (const day of sorted) {
+    const last = ranges[ranges.length - 1];
+    if (last && Date.parse(`${day}T00:00:00Z`) - Date.parse(`${last[1]}T00:00:00Z`) === 86_400_000) last[1] = day;
+    else ranges.push([day, day]);
+  }
+  return ranges.map(([a, b]) => (a === b ? fmtDate(a) : `${fmtDate(a)} to ${fmtDate(b)}`)).join(", ");
+}
+
 export default function AttendanceRegister({self=false}:{self?:boolean}) {
   const [records, setRecords] = useState<Record[]>([]);
   const [isApprover, setIsApprover] = useState(false);
@@ -67,6 +83,8 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
   const [requests, setRequests] = useState<Regularization[]>([]);
   const [reviewing, setReviewing] = useState<string | null>(null);
   const [passkeyRequired, setPasskeyRequired] = useState(false);
+  const [suspendedDays, setSuspendedDays] = useState<string[]>([]);
+  const [suspendedEmployees, setSuspendedEmployees] = useState<SuspendedEmployee[]>([]);
 
   const [regForm, setRegForm] = useState({ date: todayISO(), checkIn: "09:00", checkOut: "18:00", reason: "" });
   const [regMsg, setRegMsg] = useState<string | null>(null);
@@ -75,7 +93,7 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
     setLoading(true);
     try {
       const [data, regularizations, late] = await Promise.all([
-        register<{ records: Record[]; isApprover: boolean; todayRecord: Record | null; openRecord: Record | null; today: string; timezone?: string; passkeyRequired?: boolean }, "records">(`/api/attendance?month=${month}&self=${Number(self)}`, "records"),
+        register<{ records: Record[]; isApprover: boolean; todayRecord: Record | null; openRecord: Record | null; today: string; timezone?: string; passkeyRequired?: boolean; suspendedDays?: string[]; suspendedEmployees?: SuspendedEmployee[] }, "records">(`/api/attendance?month=${month}&self=${Number(self)}`, "records"),
         api<{ requests: Regularization[] }>(`/api/attendance/regularize?self=${Number(self)}`),
         api<{ requests: LateRequest[] }>(`/api/attendance/late-adjustments?month=${month}&self=${Number(self)}`),
       ]);
@@ -87,6 +105,8 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
       setToday(data.today);
       setTz(data.timezone);
       setPasskeyRequired(!!data.passkeyRequired);
+      setSuspendedDays(data.suspendedDays ?? []);
+      setSuspendedEmployees(data.suspendedEmployees ?? []);
       setRequests(regularizations.requests);
       setError(null);
     } catch (e) {
@@ -280,6 +300,18 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
         </form></Modal>}
       {/* Records */}
       <Card title={`Records — ${month}`}>
+        {(suspendedDays.length > 0 || suspendedEmployees.length > 0) && (
+          <div role="note" className="mb-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
+            {suspendedDays.length > 0 && <p><b>Suspended</b> (disciplinary) on {dayRanges(suspendedDays)}.</p>}
+            {suspendedEmployees.length > 0 && <>
+              <p className="font-semibold">Suspended this month (disciplinary)</p>
+              <ul className="mt-0.5 space-y-0.5">
+                {suspendedEmployees.map((e) => <li key={e.employeeId}>{e.employeeCode} {e.name}: {dayRanges(e.days)}</li>)}
+              </ul>
+            </>}
+            <p className="mt-1 text-amber-700">Payroll handles these days under the company&apos;s suspension policy: normally no wages for the day, with a subsistence allowance instead.</p>
+          </div>
+        )}
         {loading ? (
           <Spinner />
         ) : records.length === 0 ? (
@@ -317,6 +349,7 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
                     <td className="td">
                       <Badge tone={statusTone(r.status)}>{r.status}</Badge>
                       {r.isRegularized && <span className="ml-1 text-[10px] text-slate-400">(reg.)</span>}
+                      {r.suspended && <span className="ml-1"><Badge tone="amber">Suspended</Badge></span>}
                     </td>
                     <td className="td">{r.workedMinutes ? fmtMinutes(r.workedMinutes) : "—"}</td>
                     <td className="td">{r.otMinutes ? <span className="font-medium text-emerald-700">{fmtMinutes(r.otMinutes)}</span> : "—"}</td>

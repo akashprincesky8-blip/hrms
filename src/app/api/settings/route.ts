@@ -1,5 +1,6 @@
 import { encashmentPolicySchema, fnfPolicySchema } from "@/lib/encashment";
 import { assetPolicySchema } from "@/lib/assets";
+import { disciplinePolicySchema, readDisciplinePolicy } from "@/lib/discipline-pay";
 import { ALLOWED_GST_RATES } from "@/lib/billing";
 import { z } from "zod";
 import { db } from "@/lib/db";
@@ -36,6 +37,7 @@ export const GET = handle(async () => {
       settings,
       biometrics: resolveBiometricPolicy(companySettings?.biometricJson),
       attendanceLock: attendanceLockSettings(companySettings),
+      disciplinePolicy: readDisciplinePolicy(companySettings?.disciplinePolicyJson),
       billing: {},
       viewer: { role: session.role, email: session.email },
     });
@@ -45,6 +47,7 @@ export const GET = handle(async () => {
     settings,
     biometrics: resolveBiometricPolicy(company?.settings?.biometricJson),
     attendanceLock: attendanceLockSettings(company?.settings),
+    disciplinePolicy: readDisciplinePolicy(company?.settings?.disciplinePolicyJson),
     billing: company?.settings?.billingJson ?? {},
     viewer: { role: session.role, email: session.email },
   });
@@ -95,6 +98,9 @@ const payrollRulesSchema = z.object({
   // Company policy (not statutory): leave encashment and F&F notice-pay basis.
   encashment: encashmentPolicySchema.optional(),
   fnf: fnfPolicySchema.optional(),
+  // Company policy: a payslip below the notified minimum wage blocks
+  // completing and approving the run (default: warning only).
+  minWage: z.strictObject({ block: z.boolean() }).optional(),
 });
 
 const leadDays = z.number().int().min(0).max(3650);
@@ -135,6 +141,8 @@ const patchSchema = z.object({
   attendanceLockRequired: z.boolean().optional(),
   duplicatePunchMinutes: z.number().int().min(1).max(30).optional(),
   assetPolicy: assetPolicySchema.optional(),
+  // Fines and suspension in payroll (defaults in src/lib/discipline-pay.ts).
+  disciplinePolicy: disciplinePolicySchema.optional(),
   // Expiry alert lead times in days (strict here; the reader tolerates old values).
   alertPolicy: z.strictObject({ documents: leadDays, certificates: leadDays, skills: leadDays, licences: leadDays, default: leadDays }).partial().optional(),
 });
@@ -173,6 +181,7 @@ export const PATCH = handle(async (req: Request) => {
       ...(d.attendanceLockRequired !== undefined ? { attendanceLockRequired: d.attendanceLockRequired } : {}),
       ...(d.duplicatePunchMinutes !== undefined ? { duplicatePunchMinutes: d.duplicatePunchMinutes } : {}),
       ...(d.assetPolicy ? { assetPolicyJson: d.assetPolicy } : {}),
+      ...(d.disciplinePolicy ? { disciplinePolicyJson: d.disciplinePolicy } : {}),
       ...(d.alertPolicy ? { alertPolicyJson: d.alertPolicy } : {}),
     },
     update: {
@@ -188,6 +197,7 @@ export const PATCH = handle(async (req: Request) => {
       ...(d.attendanceLockRequired !== undefined ? { attendanceLockRequired: d.attendanceLockRequired } : {}),
       ...(d.duplicatePunchMinutes !== undefined ? { duplicatePunchMinutes: d.duplicatePunchMinutes } : {}),
       ...(d.assetPolicy ? { assetPolicyJson: d.assetPolicy } : {}),
+      ...(d.disciplinePolicy ? { disciplinePolicyJson: d.disciplinePolicy } : {}),
       ...(d.alertPolicy ? { alertPolicyJson: d.alertPolicy } : {}),
     },
   });
