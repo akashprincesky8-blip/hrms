@@ -242,6 +242,63 @@ describe("punch pipeline audit fixes", () => {
     expect((await out.json()).record.checkOutAt).toBeTruthy();
   });
 
+  it("records only check-ins on an IN phone and only check-outs on an OUT phone", async () => {
+    const OUT_KEY = "pdev_gate2_testkey_for_punch_audit";
+    const outPhone = { "x-device-key": OUT_KEY };
+    await shared.db.punchDevice.update({ where: { companyId_code: { companyId: "c", code: "GATE1" } }, data: { direction: "IN" } });
+    await shared.db.punchDevice.create({ data: { companyId: "c", label: "Gate exit", code: "GATE2", keyHash: hash(OUT_KEY), requireFace: true, allowBuddy: false, direction: "OUT", createdBy: "u" } });
+    const scanAt = (headers: Record<string, string>, extra: Record<string, unknown> = {}) =>
+      call(kioskPunch, req("POST", "/api/punch", scan(close(1), extra), headers));
+    const punchAt = (headers: Record<string, string>, id: { identity: string; slip: string; moment: string; templateId: string }) =>
+      call(kioskPunch, req("POST", "/api/punch", {
+        action: "punch", identity: id.identity, slip: id.slip, moment: id.moment,
+        evidence: evidence(close(1), { templateId: id.templateId, stationId: headers === outPhone ? "GATE2" : "GATE1" }),
+      }, headers));
+
+    const info = await (await call(kioskInfo, req("GET", "/api/punch", undefined, device))).json();
+    expect(info.device.direction).toBe("IN");
+
+    // The IN phone never issues a check-out, whatever the screen asks for.
+    const asked = await scanAt(device, { moment: "OUT" });
+    expect(asked.status).toBe(400);
+    expect((await asked.json()).error).toMatch(/only records check-in/i);
+
+    // Check-out before any check-in: kept for HR review, nothing invented.
+    const early = await (await scanAt(outPhone)).json();
+    expect(early.moment).toBe("OUT");
+    const missed = await (await punchAt(outPhone, early)).json();
+    expect(missed.missedIn).toBe(true);
+    expect(await shared.db.attendanceRecord.count({ where: { employeeId: "e" } })).toBe(0);
+
+    const inScan = await (await scanAt(device)).json();
+    expect(inScan.moment).toBe("IN");
+    const checkedIn = await punchAt(device, inScan);
+    expect(checkedIn.status).toBe(200);
+    expect((await checkedIn.json()).record.checkInAt).toBeTruthy();
+
+    // A second scan at the IN phone points the worker to the OUT phone.
+    const again = await scanAt(device);
+    expect(again.status).toBe(409);
+    expect((await again.json()).error).toMatch(/already checked in\. use the check-out phone/i);
+
+    const outScan = await (await scanAt(outPhone)).json();
+    expect(outScan.moment).toBe("OUT");
+    // An OUT punch code is refused at the IN phone before anything else.
+    const crossed = await punchAt(device, outScan);
+    expect(crossed.status).toBe(400);
+    const out = await punchAt(outPhone, outScan);
+    expect(out.status).toBe(200);
+    expect((await out.json()).record.checkOutAt).toBeTruthy();
+
+    expect((await scanAt(outPhone)).status).toBe(409);
+    const done = await scanAt(device);
+    expect(done.status).toBe(409);
+    expect((await done.json()).error).toMatch(/already checked in and out today/i);
+    const rows = await shared.db.attendanceRecord.findMany({ where: { employeeId: "e" }, select: { checkInAt: true, checkOutAt: true } });
+    expect(rows).toHaveLength(1);
+    expect(rows[0].checkInAt && rows[0].checkOutAt).toBeTruthy();
+  });
+
   it("requires a fresh device position when the device or its plant has a geofence", async () => {
     await shared.db.punchDevice.updateMany({ data: { latitude: 19.07, longitude: 72.87, radius: 100 } });
     const info = await (await call(kioskInfo, req("GET", "/api/punch", undefined, device))).json();

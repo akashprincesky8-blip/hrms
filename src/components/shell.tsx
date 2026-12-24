@@ -52,7 +52,7 @@ const NAV = [
   { group: "Workday", href: "/attendance", label: "Attendance", icon: Clock, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   { group: "Workday", href: "/attendance/lock", label: "Attendance lock", icon: Lock, roles: ["ADMIN", "HR", "MANAGER"] },
   { group: "Workday", href: "/attendance/corrections", label: "Attendance corrections", icon: PencilLine, roles: ["ADMIN", "HR"] },
-  { group: "Workday", href: "/attendance/devices", label: "Punch machines", icon: Fingerprint, roles: ["ADMIN", "HR"] },
+  { group: "Workday", href: "/attendance/devices", label: "Attendance devices", icon: Fingerprint, roles: ["ADMIN", "HR"] },
   { group: "Workday", href: "/leave", label: "Leave", icon: CalendarDays, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   { group: "Workday", href: "/overtime", label: "Overtime", icon: Timer, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   { group: "Workday", href: "/shifts", label: "Shifts", icon: CalendarRange, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },

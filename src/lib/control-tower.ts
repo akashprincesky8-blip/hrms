@@ -379,7 +379,7 @@ export async function attendanceSection(db: Db, session: TowerSession, ctx: Towe
   ];
 
   if (!devices.length) {
-    tiles.push(notSetUp("offlineDevices", "Punch machines not reporting", "No active punch machine or kiosk is registered for these plants.", "/attendance/devices"));
+    tiles.push(notSetUp("offlineDevices", "Attendance devices not reporting", "No active face phone, kiosk or punch machine is registered for these plants.", "/attendance/devices"));
   } else {
     const ids = devices.map((d) => d.id);
     const last = await db.punchLog.groupBy({ by: ["deviceId"], where: { companyId, deviceId: { in: ids } }, _max: { receivedAt: true } });

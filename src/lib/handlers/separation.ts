@@ -467,18 +467,19 @@ export async function applyExitCleanup(tx: Tx, input: { companyId: string; emplo
 
   // Requests now left without an approver at their current level.
   if (userId) {
+    // Requests naming the employee in any step (a plain JSON_CONTAINS on the
+    // column; no JSON_TABLE in a correlated subquery, whose results MySQL 8.4
+    // did not return reliably). Whether that step is the current level is
+    // checked below on the parsed steps.
     const waiting = await tx.$queryRaw<{ id: string }[]>`
       SELECT r.id FROM ApprovalRequest r
       WHERE r.companyId = ${companyId} AND r.status = 'PENDING'
-        AND EXISTS (
-          SELECT 1 FROM JSON_TABLE(r.stepsJson, '$[*]' COLUMNS (lvl INT PATH '$.level', userIds JSON PATH '$.userIds')) s
-          WHERE s.lvl = r.currentLevel AND JSON_CONTAINS(s.userIds, JSON_QUOTE(${userId}))
-        )
+        AND JSON_CONTAINS(r.stepsJson, JSON_OBJECT('userIds', JSON_ARRAY(${userId})))
       LIMIT 500`;
     const rows = waiting.length ? await tx.approvalRequest.findMany({ where: { id: { in: waiting.map((w) => w.id) } }, include: { actions: { where: { decision: "APPROVED" }, select: { level: true, actorUserId: true, onBehalfOf: true } } } }) : [];
     for (const request of rows) {
       const step = stepAt(readSteps(request.stepsJson), request.currentLevel);
-      if (!step) continue;
+      if (!step || !step.userIds.includes(userId)) continue;
       const prior = new Set(request.actions.filter((a) => a.level < request.currentLevel).flatMap((a) => [a.actorUserId, a.onBehalfOf].filter((id): id is string => !!id)));
       if (!(await remainingApprovers(tx, companyId, step, prior)).length) out.approvalsStuck++;
     }

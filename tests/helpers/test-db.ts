@@ -87,7 +87,8 @@ export const PAYROLL_WRITE_OFF = "DELETE FROM HrmsTxFlag WHERE connId = CONNECTI
 
 /**
  * Wait until the connection `threadId` is blocked on an InnoDB row lock
- * (information_schema.INNODB_TRX trx_state = 'LOCK WAIT'), polling with
+ * (INNODB_TRX trx_state = 'LOCK WAIT', or a WAITING lock of its thread in
+ * performance_schema.data_locks), polling with
  * `observer`. Resolves true once it is seen waiting, false on timeout.
  */
 export async function waitForLockWait(observer: SqlClient, threadId: number, timeoutMs = 5_000): Promise<boolean> {
@@ -95,6 +96,12 @@ export async function waitForLockWait(observer: SqlClient, threadId: number, tim
   while (Date.now() < deadline) {
     const { rows } = await observer.query<{ n: number }>("SELECT COUNT(*) AS n FROM information_schema.INNODB_TRX WHERE trx_mysql_thread_id = ? AND trx_state = 'LOCK WAIT'", [threadId]);
     if (Number(rows[0]?.n) > 0) return true;
+    // MySQL 8.4 can leave a statement that waits inside a trigger's routine
+    // out of INNODB_TRX for a while; its waiting lock is in data_locks.
+    const waiting = await observer.query<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM performance_schema.data_locks l JOIN performance_schema.threads t ON t.THREAD_ID = l.THREAD_ID WHERE t.PROCESSLIST_ID = ? AND l.LOCK_STATUS = 'WAITING'",
+      [threadId]);
+    if (Number(waiting.rows[0]?.n) > 0) return true;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   return false;

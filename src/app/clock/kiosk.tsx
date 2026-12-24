@@ -5,7 +5,9 @@
  *
  * One shared phone/tablet at the office door runs this screen. An employee
  * walks up, looks at the camera, and the screen shows who was recognised and
- * whether they are checking in or out. Checkout happens on the same screen.
+ * whether they are checking in or out. A device registered as IN-only or
+ * OUT-only records just that punch (one phone at the gate for check-in,
+ * another for check-out); a BOTH device decides from the day's punches.
  *
  * Design constraints:
  *  - The camera frame never leaves the device; only a 128-number descriptor.
@@ -25,7 +27,7 @@ import { Badge } from "@/components/ui";
 const KEY_STORAGE = "nypun.kiosk.key";
 
 interface KioskInfo {
-  device: { code: string; label: string; requireFace: boolean; allowBuddy: boolean; requiresLocation?: boolean };
+  device: { code: string; label: string; requireFace: boolean; allowBuddy: boolean; requiresLocation?: boolean; direction?: "IN" | "OUT" | "BOTH" };
   policy: { matchThreshold: number; minimumQuality: number; buddyPunch: boolean; passkeyRequired: boolean };
   timezone: string;
   today: string;
@@ -132,7 +134,10 @@ export default function KioskScreen() {
     if (!keepMessage) setMessage("");
   }
 
-  async function scan() {
+  /** IN or OUT when this phone is registered for one direction only. */
+  const fixed = info?.device.direction === "IN" || info?.device.direction === "OUT" ? info.device.direction : null;
+
+  async function scan(chosen?: "IN" | "OUT") {
     if (!videoRef.current || !info || busy.current) return;
     busy.current = true;
     setMessage("");
@@ -153,7 +158,7 @@ export default function KioskScreen() {
       }
       if (videoRef.current) stopCamera(videoRef.current);
       if (!captured) throw new Error("Could not capture a clear face. Try again.");
-      await submit(captured);
+      await submit(captured, chosen);
     } catch (error) {
       if (videoRef.current) stopCamera(videoRef.current);
       setPhase("error");
@@ -163,18 +168,21 @@ export default function KioskScreen() {
     }
   }
 
-  async function submit(captured: FaceCapture) {
+  async function submit(captured: FaceCapture, chosen?: "IN" | "OUT") {
     if (!info) return;
     setPhase("saving");
     const capturedAt = new Date().toISOString();
     try {
-      // The server finds whose face this is and whether it is an IN or OUT,
-      // and issues the single-use punch code the punch below must carry.
+      // The server finds whose face this is and whether it is an IN or OUT
+      // (fixed by this phone's direction, or the button pressed, else the
+      // day's punches), and issues the single-use punch code the punch below
+      // must carry.
       const identified = (await callJson("/api/punch", {
         action: "identify",
         descriptor: captured.descriptor,
         quality: captured.quality,
         capturedAt,
+        ...(fixed ?? chosen ? { moment: fixed ?? chosen } : {}),
       })) as unknown as Identified;
       setMatch({ employee: identified.employee, similarity: identified.similarity });
       // A geofenced office needs this device's current position.
@@ -242,7 +250,7 @@ export default function KioskScreen() {
           <div className="flex items-center gap-2 text-sm text-indigo-200"><ShieldCheck size={16} /> Office attendance device</div>
           <h1 className="mt-2 text-2xl font-bold">Set up this phone</h1>
           <p className="mt-1 text-sm text-indigo-200">
-            Paste the device key that HR generated under Settings → Office devices. This key stays on this phone.
+            Paste the device key that HR generated under Settings → Face attendance &amp; devices. This key stays on this phone.
           </p>
         </div>
         <label className="block text-sm font-medium text-slate-700">
@@ -281,6 +289,15 @@ export default function KioskScreen() {
           <RefreshCw size={18} />
         </button>
       </header>
+
+      {fixed && (
+        <div
+          className={`flex items-center justify-center gap-2 rounded-2xl py-3 text-xl font-bold tracking-wide text-white ${fixed === "IN" ? "bg-emerald-600" : "bg-rose-600"}`}
+          data-testid="kiosk-direction"
+        >
+          {fixed === "IN" ? <LogIn size={24} /> : <LogOut size={24} />} {fixed === "IN" ? "CHECK-IN" : "CHECK-OUT"}
+        </div>
+      )}
 
       <section className="relative overflow-hidden rounded-2xl border border-slate-200 bg-slate-900">
         <video ref={videoRef} playsInline muted className="aspect-[4/3] w-full bg-slate-900 object-cover" />
@@ -330,25 +347,32 @@ export default function KioskScreen() {
 
       <div className="mt-auto space-y-2 pb-[env(safe-area-inset-bottom)]">
         <button
-          className="btn-primary w-full py-4 text-base"
+          className={`w-full py-4 text-base ${fixed === "IN" ? "btn-primary !bg-emerald-600 hover:!bg-emerald-700" : fixed === "OUT" ? "btn-primary !bg-rose-600 hover:!bg-rose-700" : "btn-primary"}`}
           disabled={phase === "scanning" || phase === "saving"}
           onClick={() => void scan()}
         >
-          <Camera size={20} /> {phase === "error" ? "Try again" : "Scan face to punch"}
+          <Camera size={20} />{" "}
+          {phase === "error" ? "Try again" : fixed === "IN" ? "Scan face to check in" : fixed === "OUT" ? "Scan face to check out" : "Scan face to punch"}
         </button>
-        <div className="flex gap-2">
-          <button className="btn-secondary flex-1" onClick={() => void scan()}>
-            <LogIn size={16} /> In
-          </button>
-          <button className="btn-secondary flex-1" onClick={() => void scan()}>
-            <LogOut size={16} /> Out
-          </button>
-          {info.device.allowBuddy && (
-            <button className="btn-secondary flex-1" onClick={() => void verifyCoworker()}>
-              <Fingerprint size={16} /> Buddy
-            </button>
-          )}
-        </div>
+        {(!fixed || info.device.allowBuddy) && (
+          <div className="flex gap-2">
+            {!fixed && (
+              <>
+                <button className="btn-secondary flex-1" disabled={phase === "scanning" || phase === "saving"} onClick={() => void scan("IN")}>
+                  <LogIn size={16} /> In
+                </button>
+                <button className="btn-secondary flex-1" disabled={phase === "scanning" || phase === "saving"} onClick={() => void scan("OUT")}>
+                  <LogOut size={16} /> Out
+                </button>
+              </>
+            )}
+            {info.device.allowBuddy && (
+              <button className="btn-secondary flex-1" onClick={() => void verifyCoworker()}>
+                <Fingerprint size={16} /> Buddy
+              </button>
+            )}
+          </div>
+        )}
         {(info.rosterTruncated || info.employeesTruncated) && (
           <p role="alert" className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
             Only the first {info.rosterLimit ?? roster.length} of {info.enrolledFaces ?? "the"} enrolled faces are loaded on this device. Ask HR to split employees across more devices.

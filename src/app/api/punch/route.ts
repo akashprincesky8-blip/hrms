@@ -54,7 +54,7 @@ export const GET = handle(async (req: Request) => {
   }
   const policy = resolveBiometricPolicy(template?.biometricJson);
   return Response.json({
-    device: { code: device.code, label: device.label, requireFace: device.requireFace, allowBuddy: device.allowBuddy, requiresLocation: !!fence },
+    device: { code: device.code, label: device.label, requireFace: device.requireFace, allowBuddy: device.allowBuddy, requiresLocation: !!fence, direction: device.direction },
     policy: { matchThreshold: policy.matchThreshold, minimumQuality: policy.minimumQuality, buddyPunch: policy.buddyPunch, passkeyRequired: policy.passkeyRequired },
     /** Names for the screen only; faces are matched on the server. */
     employees: employees.map((e) => ({ id: e.id, code: e.employeeCode, name: `${e.firstName} ${e.lastName}`, department: e.department?.name ?? "" })),
@@ -127,8 +127,22 @@ const burstFor = (device: PunchDevice, what: string, extra: Record<string, unkno
   alertBody: `${device.code}: ${what}. Check the device and who is using it; the attempts are paused for a few minutes.`,
 });
 
-/** IN or OUT for this employee right now, by the same rules as /api/punch/status. */
-async function serverMoment(companyId: string, employeeId: string, timezone: string): Promise<"IN" | "OUT"> {
+/**
+ * A face phone registered as IN-only or OUT-only records only that punch:
+ * one phone at the gate for check-in, another for check-out.
+ */
+function fixedMoment(device: PunchDevice): "IN" | "OUT" | null {
+  return device.direction === "IN" || device.direction === "OUT" ? device.direction : null;
+}
+
+function wrongPhone(fixed: "IN" | "OUT"): string {
+  return fixed === "IN"
+    ? "This phone only records check-in. Use the check-out phone to check out."
+    : "This phone only records check-out. Use the check-in phone to check in.";
+}
+
+/** This employee's punch state right now, by the same rules as /api/punch/status. */
+async function serverPunchState(companyId: string, employeeId: string, timezone: string): Promise<{ moment: "IN" | "OUT"; checkedIn: boolean; checkedOut: boolean }> {
   const now = new Date();
   const today = dateOnlyInTimeZone(now, timezone);
   const yesterday = addCalendarDays(today, -1);
@@ -141,7 +155,9 @@ async function serverMoment(companyId: string, employeeId: string, timezone: str
     return r ? { date: r.date, checkInAt: r.checkInAt, checkOutAt: r.checkOutAt, shift: r.shiftType } : null;
   };
   const state = kioskPunchState({ today: pick(today), yesterday: pick(yesterday) }, now, minutesSinceMidnight(now, timezone));
-  return state?.checkedIn && !state.checkedOut ? "OUT" : "IN";
+  const checkedIn = !!state?.checkedIn;
+  const checkedOut = !!state?.checkedOut;
+  return { moment: checkedIn && !checkedOut ? "OUT" : "IN", checkedIn, checkedOut };
 }
 
 export const POST = handle(async (req: Request) => {
@@ -179,7 +195,18 @@ export const POST = handle(async (req: Request) => {
     await guardLimit(`kiosk-employee:${employee.id}`, KIOSK_EMPLOYEE_PER_10_MIN, 10 * MINUTE,
       "Too many punches for this employee in a few minutes. Wait, or ask HR.",
       { ...burstFor(device, `employee ${employee.employeeCode} scanned more than ${KIOSK_EMPLOYEE_PER_10_MIN} times in 10 minutes`, { employeeId: employee.id }), entity: "Employee", entityId: employee.id });
-    const moment = d.moment ?? (await serverMoment(device.companyId, employee.id, settings.timezone));
+    const fixed = fixedMoment(device);
+    if (fixed && d.moment && d.moment !== fixed) throw new ApiError(400, wrongPhone(fixed));
+    const state = await serverPunchState(device.companyId, employee.id, settings.timezone);
+    const name = `${employee.firstName} ${employee.lastName}`;
+    // Turn a scan at the wrong phone away before a punch code is issued.
+    if (fixed === "IN" && state.checkedIn) {
+      throw new ApiError(409, state.checkedOut
+        ? `${name} has already checked in and out today.`
+        : `${name} is already checked in. Use the check-out phone to check out.`);
+    }
+    if (fixed === "OUT" && state.checkedIn && state.checkedOut) throw new ApiError(409, `${name} has already checked out today.`);
+    const moment = fixed ?? d.moment ?? state.moment;
     // Server-issued, single-use, 2-minute code: the punch below is refused
     // without it, so a replayed request or a copied device key alone cannot
     // punch anyone.
@@ -194,6 +221,8 @@ export const POST = handle(async (req: Request) => {
     });
   }
 
+  const fixed = fixedMoment(device);
+  if (fixed && d.moment !== fixed) throw new ApiError(400, wrongPhone(fixed));
   const payload = verifyIdentity(d.identity, device.id, device.companyId);
   if (!payload) throw new ApiError(400, "The scan expired. Look at the camera again.");
   const employee = await db.employee.findFirst({
