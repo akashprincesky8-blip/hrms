@@ -13,14 +13,10 @@ import type { Permission } from "./permissions";
  *
  * Client-safe: no server imports (the settings page reads it).
  */
-export const UNENFORCED_PERMISSIONS: ReadonlySet<Permission> = new Set<Permission>([
-  "attendance.verify",
-  "attendance.unlock",
-  "attendance.devices.manage",
-  "gate.passes.request",
-  "gate.passes.approve",
-  "audit.view",
-]);
+// Empty: every catalogue key is checked somewhere (the last six, attendance
+// verify/unlock/devices, gate passes and the audit log, since the audit
+// fixes). Add a key here if a new catalogue entry ships before its check.
+export const UNENFORCED_PERMISSIONS: ReadonlySet<Permission> = new Set<Permission>([]);
 
 export function isEnforced(permission: string): boolean {
   return !UNENFORCED_PERMISSIONS.has(permission as Permission);

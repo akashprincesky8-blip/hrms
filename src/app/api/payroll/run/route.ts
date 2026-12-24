@@ -1,13 +1,11 @@
 import {resolveTerms,employerCosts} from "@/lib/compensation";
 import { compensation, assertStatutoryEnabled, remainingLate } from "@/lib/payroll-inputs";
-import { Prisma, type OvertimeStatus, type StatutoryRule } from "@prisma/client";
+import { Prisma, type OvertimeStatus } from "@prisma/client";
 import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
 import { getCompanySettings } from "@/lib/attendance";
 import { payrollLockBlock } from "@/lib/attendance-lock";
-import { aggregateLateMonth, computePayroll, maxDeductionPercent, paidHalfDayFraction, pfWages, shiftWindow, type TdsContext } from "@/lib/rules";
-import { NON_TAXABLE_LINES } from "@/lib/income-tax";
-import { parsePayload, scopeLabel, selectRule, type OtPayload } from "@/lib/statutory-rules";
+import { aggregateLateMonth, computePayroll, maxDeductionPercent, paidHalfDayFraction, pfWages, shiftWindow } from "@/lib/rules";
 import { benefitDeductions } from "@/lib/benefits";
 import { canteenArrears, canteenDeductions } from "@/lib/canteen";
 import { allocateFines, FINE_STATUSES, loadDisciplinePolicy, loadFineCases, loadFineRefunds, loadSuspensions, settledFineRecoveries, subsistenceFor, type SuspensionDay } from "@/lib/discipline-pay";
@@ -17,7 +15,8 @@ import { requirePermission } from "@/lib/permissions";
 import { assertCompanyWide } from "@/lib/plant-scope";
 import { applyDueIncrements } from "@/lib/handlers/increment";
 import { loadPayrollCalendar, payrollDay } from "@/lib/payroll/calendar";
-import { DEFAULT_ESI_CONTRIBUTION_PERIODS, earlierPeriodMonths, employeeStatutory, esiCoveredEarlier, loadStatutoryBook, ruleSource } from "@/lib/payroll/statutory";
+import { DEFAULT_ESI_CONTRIBUTION_PERIODS, earlierPeriodMonths, employeeStatutory, esiCoveredEarlier, loadStatutoryBook } from "@/lib/payroll/statutory";
+import { capOvertime, otExcessWarning, overtimeRate, quarterStart, type OtLimit } from "@/lib/payroll/overtime";
 import { loadRunTax, tdsHook, type EmployeeTax } from "@/lib/payroll/tax";
 import { todayISO, addCalendarDays, currentMonth, monthEnd, monthStart, weekStart } from "@/lib/utils";
 import { dateOnlySchema, monthSchema } from "@/lib/validation";
@@ -40,31 +39,6 @@ const PAYROLL_ROLES = ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] as const;
 
 type AttendanceRow = { adjustedMinutes: number; appliedGraceMinutes: number | null; shiftType: { graceMinutes: number; workingDays: number; startTime?: string; endTime?: string; breakMinutes?: number } | null; employeeId: string; date: Date; status: string; lateMinutes: number; workedMinutes: number; otMinutes: number };
 type OtRow = { id: string; employeeId: string; date: Date; actualMinutes: number; payableMinutes: number | null; multiplier: unknown; status: string };
-
-/**
- * Published overtime (OT) rules in force on the payroll month's last day, per
- * plant state (a state rule beats a central one). The rule's rateMultiplier is
- * the statutory overtime rate: payroll pays at least that multiple of the
- * ordinary rate, and a higher company multiplier (holiday, week-off, night
- * shift) still applies. Without a published rule the company OT multipliers
- * apply exactly as before.
- */
-function overtimeRules(rows: StatutoryRule[], on: Date) {
-  const cache = new Map<string, { rateMultiplier: number; source: string } | null>();
-  return (state: string | null) => {
-    const key = state ?? "";
-    if (cache.has(key)) return cache.get(key)!;
-    const row = selectRule(rows, { kind: "OT", state, on });
-    let resolved: { rateMultiplier: number; source: string } | null = null;
-    if (row) {
-      const payload = parsePayload("OT", row.payloadJson);
-      if (!payload.success) throw new ApiError(409, `Published ${scopeLabel(row.kind, row.state)} rule version ${row.version} has invalid values (${payload.message}); publish a corrected version`);
-      resolved = { rateMultiplier: (payload.data as OtPayload).rateMultiplier, source: ruleSource(row) };
-    }
-    cache.set(key, resolved);
-    return resolved;
-  };
-}
 
 const discardSchema = z.object({ reason: z.string().trim().min(10).max(500) });
 const MATERIALISED_STATUSES = ["ABSENT", "ON_LEAVE", "HALF_DAY"] as const;
@@ -232,7 +206,7 @@ export const POST = handle(async (req: Request) => {
     // Read settings and every input from one PostgreSQL snapshot. Period
     // guards prevent edits to attendance/leave/OT once PROCESSING is claimed.
     const { settings, employees, existingAttendance, overtime, leaves, dues, gatePasses, calendarData, book, esiContinuing, benefits, canteen, encashments, tax,
-      arrears, suspensions, fineCases, fineRefunds, discipline, otRuleRows } = await db.$transaction(async (tx) => {
+      arrears, suspensions, fineCases, fineRefunds, discipline, quarterOt } = await db.$transaction(async (tx) => {
       const settings = await getCompanySettings(session.companyId, tx);
       const company = await tx.company.findUniqueOrThrow({ where: { id: session.companyId }, select: { country: true } });
       if (company.country === "IN") {
@@ -294,7 +268,8 @@ export const POST = handle(async (req: Request) => {
       // Stage 3 inputs from the same snapshot: rotation/plant calendar,
       // published statutory rules (in force on the month's last day), benefit
       // premiums, canteen, approved in-service leave encashments and TDS.
-      const [calendarData, book, benefits, canteen, encashments, tax, otRuleRows] = await Promise.all([
+      // Published OT rules come with the statutory book.
+      const [calendarData, book, benefits, canteen, encashments, tax, quarterOt] = await Promise.all([
         loadPayrollCalendar(tx, session.companyId, employeeIds, start, lastDay),
         india ? loadStatutoryBook(tx, session.companyId, lastDay) : Promise.resolve(null),
         benefitDeductions(tx, session.companyId, start, lastDay),
@@ -305,7 +280,14 @@ export const POST = handle(async (req: Request) => {
           select: { id: true, employeeId: true, amount: true, basisJson: true, updatedAt: true }, orderBy: { createdAt: "asc" },
         }),
         india && employeeIds.length ? loadRunTax(tx, session.companyId, month, employeeIds) : Promise.resolve(new Map<string, EmployeeTax>()),
-        india ? tx.statutoryRule.findMany({ where: { companyId: session.companyId, kind: "OT", status: "PUBLISHED", effectiveFrom: { lte: lastDay }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: lastDay } }] } }) : Promise.resolve([]),
+        // Overtime paid by calculated or approved runs earlier in this
+        // calendar quarter (for a published OT rule's quarterly limit).
+        india && quarterStart(start) < start && employeeIds.length
+          ? tx.overtimeLog.groupBy({ by: ["employeeId"], _sum: { payableMinutes: true }, where: {
+            companyId: session.companyId, employeeId: { in: employeeIds }, date: { gte: quarterStart(start), lt: start }, payableMinutes: { gt: 0 },
+            payslip: { payrollRun: { status: { in: ["COMPLETED", "LOCKED"] } } },
+          } })
+          : Promise.resolve([]),
       ]);
       // ESI continuation: covered earlier in the contribution period. The
       // published rule's periods, else the default ESI periods (settings or
@@ -324,7 +306,7 @@ export const POST = handle(async (req: Request) => {
         loadDisciplinePolicy(tx, session.companyId),
       ]);
       return { settings, employees, existingAttendance, overtime, leaves, dues, gatePasses, calendarData, book, esiContinuing, benefits, canteen, encashments, tax,
-        arrears, suspensions, fineCases, fineRefunds, discipline, otRuleRows };
+        arrears, suspensions, fineCases, fineRefunds, discipline, quarterOt };
     }, { isolationLevel: "RepeatableRead", timeout: 30_000 });
 
     // Never apply a salary to dates before its declared effective date. The
@@ -432,7 +414,7 @@ export const POST = handle(async (req: Request) => {
     const encashmentLinks = new Map<string, string[]>();
     const warnings: string[] = [];
     const monthNumber = Number(month.slice(5, 7));
-    const otRuleFor = overtimeRules(otRuleRows, lastDay);
+    const quarterOtUsed = new Map(quarterOt.map((row) => [row.employeeId, row._sum.payableMinutes ?? 0]));
     const statutoryOn = lastDay.toISOString().slice(0, 10);
 
     // Approved in-service encashments due by this month (basisJson.payMonth,
@@ -534,10 +516,18 @@ export const POST = handle(async (req: Request) => {
       const late = aggregateLateMonth(effectiveLate, settings.lateRules, gross / settings.payrollRules.workingDaysPerMonth);
 
       const state = employee.location?.state?.trim().toUpperCase() || null;
-      const otRule = otRuleFor(state);
-      const otRate = (multiplier: number) => otRule ? Math.max(multiplier, otRule.rateMultiplier) : multiplier;
+      // Published OT rule of the plant state (state first, then central): its
+      // rate is a minimum (max of company multiplier and rule rate) and its
+      // hour limits apply where stricter than the company caps
+      // (src/lib/payroll/overtime.ts). Without one, company settings as before.
+      const otTerms = book?.overtime(state) ?? null;
+      const otRule = otTerms ? { rateMultiplier: otTerms.rateMultiplier, source: otTerms.source } : null;
+      const otRate = (multiplier: number) => overtimeRate(multiplier, otTerms);
       const logs = otByEmployee.get(employee.id) ?? [];
       let monthUsed = 0;
+      let quarterUsed = quarterOtUsed.get(employee.id) ?? 0;
+      const dayUsed = new Map<string, number>();
+      const otExcess: Partial<Record<OtLimit, number>> = {};
       const weekUsed = new Map<string, number>();
       const buckets: { minutes: number; multiplier: number }[] = [];
       const paidLogs: { id: string; minutes: number }[] = [];
@@ -564,16 +554,19 @@ export const POST = handle(async (req: Request) => {
           continue;
         }
         const dayKey = log.date.toISOString().slice(0, 10);
-        const minutes = Math.max(0, Math.min(
-          log.actualMinutes,
-          workedOt.get(dayKey) ?? 0,
-          settings.otRules.dailyCapHours * 60,
-          settings.otRules.weeklyCapHours * 60 - usedWeek,
-          settings.otRules.monthlyCapHours * 60 - monthUsed,
-        ));
+        const capped = capOvertime(
+          Math.min(log.actualMinutes, workedOt.get(dayKey) ?? 0),
+          { day: dayUsed.get(dayKey) ?? 0, week: usedWeek, month: monthUsed, quarter: quarterUsed },
+          settings.otRules, otTerms,
+        );
+        // Over a published limit: not paid as overtime, reported to HR below.
+        if (capped.limit && capped.excess > 0) otExcess[capped.limit] = (otExcess[capped.limit] ?? 0) + capped.excess;
+        const minutes = capped.minutes;
         if (!minutes) continue;
         workedOt.set(dayKey, (workedOt.get(dayKey) ?? 0) - minutes);
         monthUsed += minutes;
+        quarterUsed += minutes;
+        dayUsed.set(dayKey, (dayUsed.get(dayKey) ?? 0) + minutes);
         weekUsed.set(weekKey, usedWeek + minutes);
         buckets.push({ minutes, multiplier: otRate(Number(log.multiplier)) });
         paidLogs.push({ id: log.id, minutes });
@@ -589,6 +582,8 @@ export const POST = handle(async (req: Request) => {
       const passCharge = Number((unpaidMinutes*gross/settings.payrollRules.workingDaysPerMonth/settings.payrollRules.hoursPerDay/60).toFixed(2));
       const gateLine = passCharge ? [{code:"GATE",name:"Unpaid gate pass",value:passCharge,type:"DEDUCTION" as const,calcType:"FIXED" as const}] : [];
       const slipWarnings: string[] = [];
+      const otExcessNote = otTerms ? otExcessWarning(otTerms, otExcess) : null;
+      if (otExcessNote) slipWarnings.push(otExcessNote);
       // Statutory terms: a published rule (central PF/ESI; PT/LWF/minimum wage
       // of the plant's state) wins over the compensation schedule and the
       // company settings; the source of each is recorded on the payslip.
@@ -623,14 +618,10 @@ export const POST = handle(async (req: Request) => {
       const encashed = encashByEmployee.get(employee.id) ?? [];
       const encashTotal = Math.round(encashed.reduce((sum, row) => sum + row.amount, 0) * 100) / 100;
       const nonWageEarnings = encashTotal > 0 ? [{ code: "LEAVE_ENC", name: "Leave encashment", amount: encashTotal }] : [];
-      // Taxable salary leaves out NON_TAXABLE_LINES, as payslipTaxableGross does
-      // for the year to date: loss of pay is already out of ctx.taxableGross and
-      // fine refunds are added after the calculation, so the late-arrival and
-      // gate-pass deductions are what is left to take off.
-      const linesInContext: Partial<Record<(typeof NON_TAXABLE_LINES)[number], number>> = { LATE: late.deductionAmount, GATE: passCharge };
-      const nonTaxable = NON_TAXABLE_LINES.reduce((sum, code) => sum + (linesInContext[code] ?? 0), 0);
-      const engineTds = tax.size ? tdsHook(employeeTax, month, gross) : undefined;
-      const tds = engineTds && ((ctx: TdsContext) => engineTds({ ...ctx, taxableGross: Math.max(0, Math.round((ctx.taxableGross - nonTaxable) * 100) / 100) }));
+      // computePayroll's taxable salary already leaves out NON_TAXABLE_LINES
+      // (loss of pay, late-arrival and gate-pass deductions); fine refunds are
+      // added after the calculation and never reach it.
+      const tds = tax.size ? tdsHook(employeeTax, month, gross) : undefined;
       const calculate = (lines: typeof components) => computePayroll({
         basic, gross, components: lines, presentDays, paidLeaveDays, lopDays, lopFraction,
         otMinutes: monthUsed, otMultiplier: otRate(settings.otRules.weekdayMultiplier), otBuckets: buckets,
@@ -771,7 +762,7 @@ export const POST = handle(async (req: Request) => {
           ...(employerBenefits.length ? { employerBenefits } : {}), ...(slipWarnings.length ? { warnings: slipWarnings } : {}),
           ...(minWage ? { minWage } : {}), ...(suspension ? { suspension } : {}), ...(fineRecoveries.length ? { fineRecoveries } : {}),
           inputs: { contractorId:employee.contractorMonths[0]?.contractorId ?? null, employeeCode: employee.employeeCode, basic, components, workDates: [...workDates], effectiveLate, buckets,
-            ...(otRule && buckets.length ? { otRule } : {}), advanceDueIds: recovered.map(d=>d.id), advanceDuesDeferred: employeeDues.length - recovered.length,
+            ...(otRule && buckets.length ? { otRule } : {}), ...(otExcessNote ? { otStatutoryExcess: { ...otExcess, rule: otTerms } } : {}), advanceDueIds: recovered.map(d=>d.id), advanceDuesDeferred: employeeDues.length - recovered.length,
             ...(canteenLinks.has(employee.id) ? { canteenEntryIds: canteenLinks.get(employee.id) } : {}),
             ...(canteenOld && canteenLinks.get(employee.id)?.includes(canteenOld.entryIds[0]) ? { canteenArrearsEntryIds: canteenOld.entryIds } : {}),
             ...(encashed.length ? { leaveEncashmentIds: encashed.map((row) => row.id) } : {}) } } as unknown as Prisma.InputJsonObject,

@@ -7,7 +7,7 @@ import { startApproval } from "./approvals";
 import { permissionScope } from "./permissions";
 import { plantIdsFor } from "./plant-scope";
 import { currentMonth, monthEnd, monthStart } from "./utils";
-import { attendanceSuspensions } from "@/app/api/attendance/suspension";
+import { attendanceSuspensions } from "./attendance-suspension";
 
 /**
  * Monthly attendance lock.

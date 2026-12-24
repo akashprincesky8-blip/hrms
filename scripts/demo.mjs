@@ -138,6 +138,9 @@ async function main() {
         WEBAUTHN_RP_ID: process.env.WEBAUTHN_RP_ID || "localhost",
         // With an rpID set the expected origin defaults to https://<rpID>; the demo is plain http.
         WEBAUTHN_ORIGIN: process.env.WEBAUTHN_ORIGIN || (process.env.WEBAUTHN_RP_ID ? undefined : `http://localhost:${process.env.PORT || 3000}`),
+        // The demo runs next to a local Tally (localhost:9000), which production
+        // mode otherwise refuses as a loopback target.
+        TALLY_ALLOW_LOOPBACK: process.env.TALLY_ALLOW_LOOPBACK || "true",
       }
     : process.env;
   const dev = spawn(process.execPath, binArgs("next", [prod ? "start" : "dev"]), { stdio: "inherit", cwd: root, env: serverEnv });

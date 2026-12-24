@@ -6,7 +6,7 @@ import { remainingLate } from "@/lib/payroll-inputs";
 import { parsePagination, paginationMeta, validMonth } from "@/lib/validation";
 import { getCompanySettings } from "@/lib/attendance";
 import { resolveBiometricPolicy } from "@/lib/biometrics";
-import { attendanceSuspensions } from "./suspension";
+import { attendanceSuspensions } from "@/lib/attendance-suspension";
 
 export const GET = handle(async (req: Request) => {
   // The shared terminal reads only the signed-in employee's own punch card, so

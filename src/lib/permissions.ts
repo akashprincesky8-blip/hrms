@@ -157,7 +157,7 @@ const CATALOGUE = {
 
   // Gate
   "gate.passes.request": { label: "Request gate passes", group: "Gate", scopes: SELF, defaults: SELF_SERVICE },
-  "gate.passes.approve": { label: "Approve gate passes", group: "Gate", scopes: ALL, defaults: APPROVER },
+  "gate.passes.approve": { label: "Approve gate passes", group: "Gate", scopes: ALL, defaults: ADMIN_HR }, // managers have never reviewed gate passes (review needs PLANT or wider)
   "gate.security": { label: "Security desk (check visitors and passes)", group: "Gate", scopes: ORG, defaults: ADMIN_HR },
   "gate.visitors.invite": { label: "Invite visitors and request vehicle passes", group: "Gate", scopes: ALL, defaults: g("COMPANY", "COMPANY", "OWN", "OWN") },
 

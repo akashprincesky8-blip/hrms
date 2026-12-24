@@ -3,6 +3,7 @@
  * Next.js only treats route.ts as an endpoint.
  */
 import type { OvertimeStatus, Prisma, ShiftType } from "@prisma/client";
+import { statutoryOtRemaining } from "@/lib/payroll/overtime";
 import { isHoliday, isWeekOffFor, type ResolvedSettings } from "@/lib/attendance";
 import { monthStart, weekStart } from "@/lib/utils";
 
@@ -44,10 +45,14 @@ const CAPPED: OvertimeStatus[] = ["APPROVED", "PAID"];
  * its own figure is being decided). Call inside the deciding transaction.
  */
 export async function overtimeCapRemaining(
-  tx: Pick<Prisma.TransactionClient, "overtimeLog">,
-  input: { companyId: string; employeeId: string; date: Date; settings: Pick<ResolvedSettings, "otRules"> },
+  tx: Prisma.TransactionClient,
+  input: { companyId: string; employeeId: string; date: Date; settings: Pick<ResolvedSettings, "otRules">; excludeLogId?: string },
 ): Promise<number> {
   const { companyId, employeeId, date } = input;
+  // A published OT rule's day/week/quarter hour limits apply on top of the
+  // company caps (the stricter wins), the same limits payroll enforces.
+  const employee = await tx.employee.findFirst({ where: { id: employeeId, companyId }, select: { location: { select: { state: true } } } });
+  const statutory = await statutoryOtRemaining(tx, { companyId, employeeId, date, state: employee?.location?.state ?? null, excludeLogId: input.excludeLogId });
   const rules = input.settings.otRules;
   const week = await tx.overtimeLog.aggregate({
     where: { companyId, employeeId, date: { gte: weekStart(date), lt: date }, status: { in: CAPPED } },
@@ -58,6 +63,7 @@ export async function overtimeCapRemaining(
     _sum: { actualMinutes: true },
   });
   return Math.max(0, Math.min(
+    statutory.minutes ?? Number.POSITIVE_INFINITY,
     rules.dailyCapHours * 60,
     rules.weeklyCapHours * 60 - (week._sum.actualMinutes ?? 0),
     rules.monthlyCapHours * 60 - (month._sum.actualMinutes ?? 0),

@@ -32,7 +32,8 @@ describe("permissions not enforced yet", () => {
     expect(files.length).toBeGreaterThan(100);
     for (const key of UNENFORCED_PERMISSIONS) expect(PERMISSION_KEYS, key).toContain(key);
     expect(isEnforced("employees.view")).toBe(true);
-    expect(isEnforced([...UNENFORCED_PERMISSIONS][0])).toBe(false);
+    // The list may be empty (every key enforced); when it is not, its keys report as not enforced.
+    for (const key of UNENFORCED_PERMISSIONS) expect(isEnforced(key)).toBe(false);
   });
 
   it("lists no key that src/ uses", () => {

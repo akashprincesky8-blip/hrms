@@ -7,7 +7,7 @@ import {
   ACTIONS, APPEAL_OUTCOMES, MAX_WINDOW_DAYS, addNote, canManageCase, closeCase, decideAppeal, extendReply, fileAppeal, issueShowCause, proposeAction,
   recordReply, withdrawCase,
 } from "@/lib/disciplinary";
-import { caseDetail, fineWarning, loadCase } from "../_lib";
+import { caseDetail, fineWarning, fineWarnings, loadCase } from "../_lib";
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -71,6 +71,8 @@ export const POST = handle<Ctx>(async (req, ctx) => {
 
   let letterId: string | null = null;
   let approvalRequestId: string | null = null;
+  // A proposed fine above the pay policy's cap: the approvers' wording goes on the approval.
+  const proposedFine = d.action === "propose" && d.proposed === "FINE" && d.fineAmount ? await fineWarnings(session.companyId, kase.employeeId, d.fineAmount) : null;
   await db.$transaction(async (tx) => {
     switch (d.action) {
       case "show_cause":
@@ -86,7 +88,7 @@ export const POST = handle<Ctx>(async (req, ctx) => {
         await addNote(tx, session, kase.id, { kind: d.kind, on: d.on, note: d.note });
         break;
       case "propose":
-        approvalRequestId = (await proposeAction(tx, session, kase.id, { action: d.proposed, note: d.note, actionFrom: d.actionFrom, actionTo: d.actionTo, fineAmount: d.fineAmount, appealDays: d.appealDays })).id;
+        approvalRequestId = (await proposeAction(tx, session, kase.id, { action: d.proposed, note: d.note, actionFrom: d.actionFrom, actionTo: d.actionTo, fineAmount: d.fineAmount, appealDays: d.appealDays, approverNotice: proposedFine?.approvers ?? null })).id;
         break;
       case "appeal":
         await fileAppeal(tx, session, kase.id, d.grounds);
@@ -105,7 +107,7 @@ export const POST = handle<Ctx>(async (req, ctx) => {
   // A fine above the pay policy's cap (or beyond its recovery period) is still recorded; the decider is told how payroll will recover it.
   const fineAmount = d.action === "propose" && d.proposed === "FINE" ? d.fineAmount
     : d.action === "decide_appeal" && d.outcome === "MODIFIED" && d.newAction === "FINE" ? d.fineAmount : undefined;
-  const warning = fineAmount ? await fineWarning(session.companyId, kase.employeeId, fineAmount) : null;
+  const warning = proposedFine ? proposedFine.decider : fineAmount ? await fineWarning(session.companyId, kase.employeeId, fineAmount) : null;
   const detail = await caseDetail(session, kase.id);
   return Response.json({ ...detail, letterId, approvalRequestId, warning });
 });

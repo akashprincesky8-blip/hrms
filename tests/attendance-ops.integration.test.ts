@@ -176,6 +176,17 @@ describe("attendance operations (database)", () => {
     expect((await call(requestOvertime as never, send("POST", "/api/overtime", { date: "2025-09-09", plannedMinutes: 120, reason: "Shutdown work" }))).status).toBe(201);
   });
 
+  it("caps an overtime approval at a published OT rule's daily limit, stricter than the company cap", async () => {
+    as(HR);
+    // In force for this one day only, so other cases in the file are unaffected.
+    await db.statutoryRule.create({ data: { id: "r-ot-day", companyId: "c", kind: "OT", state: null, effectiveFrom: d("2025-10-13"), effectiveTo: d("2025-10-13"), payloadJson: { rateMultiplier: 2, maxHoursPerDay: 1, maxHoursPerWeek: null, maxHoursPerQuarter: null }, sourceRef: "Test notification", status: "PUBLISHED", version: 1, createdById: "u-hr" } });
+    await db.attendanceRecord.create({ data: { companyId: "c", employeeId: "e-a1", date: d("2025-10-13"), shiftTypeId: general, checkInAt: ist("2025-10-13", "09:00"), checkOutAt: ist("2025-10-13", "21:00"), workedMinutes: 660, otMinutes: 180, status: "PRESENT" } });
+    const log = await db.overtimeLog.create({ data: { companyId: "c", employeeId: "e-a1", date: d("2025-10-13"), plannedMinutes: 180, actualMinutes: 0, status: "PENDING", reason: "Planned" } });
+    const approved = await approveOt(log.id);
+    expect(approved.status, JSON.stringify(approved.body)).toBe(200);
+    expect(approved.body.log).toMatchObject({ actualMinutes: 60, status: "APPROVED" });
+  });
+
   it("keeps overtime and hour extensions read-only in a locked month and lists pending extensions as exceptions (M5)", async () => {
     const pending = await db.overtimeLog.create({ data: { companyId: "c", employeeId: "e-b1", date: d("2025-03-05"), actualMinutes: 90, status: "AUTO_DRAFT" } });
     await db.attendanceRecord.create({ data: { companyId: "c", employeeId: "e-b1", date: d("2025-03-05"), shiftTypeId: general, checkInAt: ist("2025-03-05", "09:00"), checkOutAt: ist("2025-03-05", "19:30"), workedMinutes: 570, otMinutes: 90, status: "PRESENT" } });

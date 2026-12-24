@@ -77,7 +77,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
       if (punchedLimit !== null && punchedLimit <= 0) throw new Error("OT_NOT_WORKED");
       approvedMinutes = roundTo(punchedLimit === null ? asked : Math.min(asked, punchedLimit), settings.otRules.roundingMinutes);
       if (approvedMinutes < settings.otRules.minMinutesPerBlock) throw new Error("OT_MINIMUM");
-      approvedMinutes = Math.min(approvedMinutes, await overtimeCapRemaining(tx, { companyId: session.companyId, employeeId: log.employeeId, date: log.date, settings }));
+      approvedMinutes = Math.min(approvedMinutes, await overtimeCapRemaining(tx, { companyId: session.companyId, employeeId: log.employeeId, date: log.date, settings, excludeLogId: log.id }));
       if (approvedMinutes <= 0) throw new Error("OT_CAP");
     }
 

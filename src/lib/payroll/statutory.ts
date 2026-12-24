@@ -2,6 +2,7 @@ import type { Prisma, StatutoryRule } from "@prisma/client";
 import type { StatutoryInput, StatutorySource } from "../rules";
 import { ApiError } from "../errors";
 import { parsePayload, periodMonths, scopeLabel, selectRule, type PayloadFor, type RuleKind } from "../statutory-rules";
+import type { OtRuleTerms } from "./overtime";
 
 /**
  * Published statutory rules for one payroll run.
@@ -11,10 +12,12 @@ import { parsePayload, periodMonths, scopeLabel, selectRule, type PayloadFor, ty
  * looked up for the state of the employee's plant (Location.state). A
  * published rule wins over the employee's compensation schedule and the
  * company payroll settings; without one, those apply exactly as before.
+ * Overtime (OT) rules may be central or per state (a state rule beats the
+ * central one); see overtime(): its rate and hour limits.
  */
 
 type Tx = Prisma.TransactionClient;
-const KINDS = ["PF", "ESI", "PT", "LWF", "MIN_WAGE"] as const satisfies readonly RuleKind[];
+const KINDS = ["PF", "ESI", "PT", "LWF", "MIN_WAGE", "OT"] as const satisfies readonly RuleKind[];
 type Kind = (typeof KINDS)[number];
 
 export interface Resolved<K extends Kind> { id: string; version: number; source: StatutorySource; payload: PayloadFor<K> }
@@ -40,9 +43,24 @@ export class StatutoryBook {
     this.cache.set(key, resolved);
     return resolved;
   }
+
+  /**
+   * Published overtime rule for the plant state (state rule first, then
+   * central): the statutory overtime rate (payroll pays at least that
+   * multiple of the ordinary rate; a higher company multiplier still applies)
+   * and the hour limits (the stricter of these and the company OT caps
+   * applies). Null without a published rule: the company OT settings apply
+   * exactly as before.
+   */
+  overtime(state: string | null): OtRuleTerms | null {
+    const rule = this.rule("OT", state);
+    if (!rule) return null;
+    const { rateMultiplier, maxHoursPerDay, maxHoursPerWeek, maxHoursPerQuarter } = rule.payload;
+    return { rateMultiplier, maxHoursPerDay, maxHoursPerWeek, maxHoursPerQuarter, source: rule.source };
+  }
 }
 
-/** Every published PF/ESI/PT/LWF/minimum-wage rule in force on `on`, in one query. */
+/** Every published PF/ESI/PT/LWF/minimum-wage/overtime rule in force on `on`, in one query. */
 export async function loadStatutoryBook(tx: Tx, companyId: string, on: Date): Promise<StatutoryBook> {
   const rows = await tx.statutoryRule.findMany({
     where: { companyId, kind: { in: [...KINDS] }, status: "PUBLISHED", effectiveFrom: { lte: on }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: on } }] },

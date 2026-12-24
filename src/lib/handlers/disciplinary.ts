@@ -1,5 +1,5 @@
 import { registerApprovalHandler, type ApprovalHandler } from "../approval-handlers";
-import { applyApprovedAction, caseLink, DISCIPLINARY_MODULE, revertProposal } from "../disciplinary";
+import { applyApprovedAction, approverNoticeOf, caseLink, DISCIPLINARY_MODULE, revertProposal } from "../disciplinary";
 
 /**
  * DISCIPLINARY_ACTION approvals (see src/lib/disciplinary.ts):
@@ -10,12 +10,17 @@ import { applyApprovedAction, caseLink, DISCIPLINARY_MODULE, revertProposal } fr
  *                starts a Separation of type TERMINATION.
  *   rejected / cancelled -> the case returns to ENQUIRY, SHOW_CAUSE or OPEN
  *                and the proposed action is cleared.
+ * A proposed fine above the pay policy's cap carries a note for the
+ * approvers (approverNoticeOf), shown first in the inbox description.
  */
 export const disciplinaryApprovalHandler: ApprovalHandler = {
   onApproved: (tx, request) => applyApprovedAction(tx, request),
   onRejected: (tx, request) => revertProposal(tx, request, "REJECTED"),
   onCancelled: (tx, request) => revertProposal(tx, request, "CANCELLED"),
-  describe: (request) => `Disciplinary action. Review the show-cause notice, the reply and the enquiry record at ${caseLink(request.entityId)} before deciding.`,
+  describe: (request) => {
+    const notice = approverNoticeOf(request);
+    return `Disciplinary action.${notice ? ` ${notice}` : ""} Review the show-cause notice, the reply and the enquiry record at ${caseLink(request.entityId)} before deciding.`;
+  },
 };
 
 registerApprovalHandler(DISCIPLINARY_MODULE, disciplinaryApprovalHandler);

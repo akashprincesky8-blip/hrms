@@ -2,6 +2,7 @@ import type { Prisma, PrismaClient } from "@prisma/client";
 import { ApiError } from "./errors";
 import { getCompanySettings } from "./attendance";
 import { ruleFor, type TdsPayload } from "./statutory-rules";
+import { NON_TAXABLE_LINES, taxableGrossOfLines } from "./payroll/taxable";
 
 /**
  * Income tax on salary (TDS u/s 192): rule resolution and the arithmetic.
@@ -421,16 +422,12 @@ function lineAmount(componentsJson: Prisma.JsonValue, code: string): number {
   return linesOf(componentsJson).filter((l) => l?.code === code).reduce((sum, l) => sum + (Number(l.amount) || 0), 0);
 }
 
-/**
- * Lines that reduce taxable salary: pay not earned (loss of pay, late-arrival
- * and unpaid gate-pass deductions) and fine refunds (a refund returns pay that
- * was already taxed when the fine was deducted, so it is not salary again).
- */
-export const NON_TAXABLE_LINES = ["LOP", "LATE", "GATE", "FINE_REFUND"] as const;
+/** Lines that reduce taxable salary (defined in src/lib/payroll/taxable.ts, shared with computePayroll). */
+export { NON_TAXABLE_LINES };
 
 /** Taxable salary on a payslip: gross earnings less the lines in NON_TAXABLE_LINES. */
 export function payslipTaxableGross(slip: { grossEarnings: Prisma.Decimal | number | string; componentsJson: Prisma.JsonValue }): number {
-  return Math.max(0, Number(slip.grossEarnings) - NON_TAXABLE_LINES.reduce((sum, code) => sum + lineAmount(slip.componentsJson, code), 0));
+  return taxableGrossOfLines(Number(slip.grossEarnings), linesOf(slip.componentsJson));
 }
 /** Employee PF and professional tax deducted on a payslip (for section 80C and 16(iii)). */
 export function payslipPfAndPt(slip: { componentsJson: Prisma.JsonValue }): { pf: number; pt: number } {

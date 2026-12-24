@@ -18,6 +18,7 @@
 
 import { minutesInTimeZone, weekdayInTimeZone } from "./utils";
 import { isDaLike } from "./payroll/codes";
+import { taxableGrossOfLines } from "./payroll/taxable";
 
 // ---------- Shared ----------
 
@@ -492,7 +493,10 @@ export interface StatutoryInput {
 }
 
 export interface TdsContext {
-  /** This month's taxable earnings after LOP (wages + non-wage earnings). */
+  /**
+   * This month's taxable earnings (wages + non-wage earnings) less
+   * NON_TAXABLE_LINES: loss of pay and the late-arrival and gate-pass deductions.
+   */
   taxableGross: number;
   /** Of which non-wage (one-off) earnings. */
   nonWageGross: number;
@@ -642,6 +646,26 @@ export function computePayroll(input: PayrollInput): PayrollResult {
   }
   nonWageGross = round2(nonWageGross);
 
+  // 5. Other configured deductions (advance, loan, gate pass, etc.) and
+  // 6. the late-arrival and loss-of-pay deductions. Worked out before the
+  // statutory deductions because taxable salary for TDS leaves some of them
+  // out (NON_TAXABLE_LINES); they are listed after the statutory lines.
+  const otherDeductions: PayslipLine[] = [];
+  for (const c of input.components) {
+    if (c.type !== "DEDUCTION") continue;
+    // A published LWF rule replaces the compensation schedule's LWF line.
+    if (input.statutory?.lwf && r.countryPreset === "IN" && c.code === "LWF") continue;
+    const full = c.calcType === "FIXED" ? c.value : (input.basic * c.value) / 100;
+    const amount = round2(full);
+    if (amount > 0) otherDeductions.push({ code: c.code, name: c.name, type: "DEDUCTION", amount });
+  }
+  if (input.lateDeduction > 0) {
+    otherDeductions.push({ code: "LATE", name: "Late Arrival Deduction", type: "DEDUCTION", amount: input.lateDeduction });
+  }
+  if (lopAmount > 0) {
+    otherDeductions.push({ code: "LOP", name: "Loss of Pay", type: "DEDUCTION", amount: lopAmount });
+  }
+
   // 4. Statutory deductions (country preset)
   const deductions: PayslipLine[] = [];
   const earnedFraction = lopFraction !== null ? 1 - lopFraction : totalDays > 0 ? Math.max(0, totalDays - input.lopDays) / totalDays : 1;
@@ -708,13 +732,16 @@ export function computePayroll(input: PayrollInput): PayrollResult {
     }
 
     // TDS: the income-tax engine when it answers, else the built-in estimate
-    // (annualise this month's wages, add one-off earnings once, apply slabs,
-    // rebate and cess, take 1/12).
-    const taxableGross = round2(statutoryGross + nonWageGross);
+    // (annualise this month's taxable wages, add one-off earnings once, apply
+    // slabs, rebate and cess, take 1/12). Both use the same taxable salary:
+    // gross earnings less NON_TAXABLE_LINES (loss of pay, late-arrival and
+    // gate-pass deductions), as payslipTaxableGross reads the stored slip.
+    const taxableGross = round2(taxableGrossOfLines(grossEarnings, [...lines, ...otherDeductions]));
+    const taxableWages = Math.max(0, taxableGross - nonWageGross);
     const external = input.tds?.({ taxableGross, nonWageGross, pfEmployee: pf, professionalTax: pt }) ?? null;
     const tds = external
       ? round2(Math.max(0, external.amount))
-      : round2(annualIncomeTax(statutoryGross * 12 + nonWageGross - r.standardDeduction, upgradePayrollRules(r)) / 12);
+      : round2(annualIncomeTax(taxableWages * 12 + nonWageGross - r.standardDeduction, upgradePayrollRules(r)) / 12);
     if (tds > 0) deductions.push({ code: "TDS", name: "Income Tax (TDS)", type: "DEDUCTION", amount: tds });
 
     if (s) {
@@ -732,23 +759,8 @@ export function computePayroll(input: PayrollInput): PayrollResult {
     }
   }
 
-  // 5. Other configured deductions (advance, loan, etc.)
-  for (const c of input.components) {
-    if (c.type !== "DEDUCTION") continue;
-    // A published LWF rule replaces the compensation schedule's LWF line.
-    if (s?.lwf && r.countryPreset === "IN" && c.code === "LWF") continue;
-    const full = c.calcType === "FIXED" ? c.value : (input.basic * c.value) / 100;
-    const amount = round2(full);
-    if (amount > 0) deductions.push({ code: c.code, name: c.name, type: "DEDUCTION", amount });
-  }
-
-  // 6. Late deduction
-  if (input.lateDeduction > 0) {
-    deductions.push({ code: "LATE", name: "Late Arrival Deduction", type: "DEDUCTION", amount: input.lateDeduction });
-  }
-  if (lopAmount > 0) {
-    deductions.push({ code: "LOP", name: "Loss of Pay", type: "DEDUCTION", amount: lopAmount });
-  }
+  // 5 and 6 (worked out above, listed after the statutory lines).
+  deductions.push(...otherDeductions);
 
   const totalDeductions = round2(deductions.reduce((a, d) => a + d.amount, 0));
   // Net pay is floored at zero: deductions can never create a negative

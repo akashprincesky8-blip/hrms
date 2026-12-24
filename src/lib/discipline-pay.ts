@@ -335,3 +335,22 @@ export function fineDecisionWarning(input: { fineAmount: number; monthlyWages: n
   if (capPaise * months >= fine) return `${base} over ${Math.ceil(fine / Math.max(1, capPaise))} month(s).`;
   return `${base}; within the ${months}-month recovery period at most ${((capPaise * months) / 100).toFixed(2)} can be recovered and the rest will not be.`;
 }
+
+/**
+ * The fineDecisionWarning check worded for the approvers of the proposed fine
+ * (the DISCIPLINARY_ACTION inbox, which managers see): no wage figures, only
+ * that the fine is above the policy cap and how payroll will recover it.
+ * Null when the fine fits in one month's cap.
+ */
+export function fineApprovalNotice(input: { fineAmount: number; monthlyWages: number; policy: DisciplinePolicy }): string | null {
+  const fine = paise(Math.max(0, input.fineAmount));
+  if (fine <= 0) return null;
+  const pct = input.policy.fineCapPercent;
+  const capPaise = Math.floor(Math.max(0, input.monthlyWages) * pct + Number.EPSILON);
+  if (fine <= capPaise) return null;
+  const months = input.policy.fineMaxMonths;
+  const base = `The fine is more than the ${pct}% monthly fine cap of the employee's wages, so payroll recovers it in instalments`;
+  if (months == null) return `${base} over more than one month.`;
+  if (capPaise * months >= fine) return `${base} within the ${months}-month recovery period.`;
+  return `${base} and cannot recover all of it within the ${months}-month recovery period; the rest will not be recovered.`;
+}
