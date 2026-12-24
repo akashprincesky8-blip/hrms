@@ -56,14 +56,28 @@ jobs:
         run: npm run test:coverage
       - name: Migrations match schema.prisma
         # Migrations are hand-written SQL; fail if they drift from the schema.
-        # On MySQL the shadow database must exist; Prisma empties it before
-        # use. Linux MySQL keeps table-name case (lower_case_table_names=0),
-        # which this check needs: on Windows/macOS servers it reports every
-        # table as changed.
+        # The *_mysql_guards migration only adds what Prisma does not model
+        # (triggers, procedures, CHECK constraints, functional unique
+        # indexes), and Prisma misreads functional indexes as missing primary
+        # keys and indexes, so the check runs on every migration except that
+        # one. The test suite applies all of them, guards included.
+        # On MySQL the shadow database must exist; Prisma empties it first.
+        # Linux MySQL keeps table-name case (lower_case_table_names=0), which
+        # this check needs.
         run: |
+          set -euo pipefail
+          if grep -niE 'CREATE TABLE|DROP TABLE|RENAME TABLE|(ADD|DROP|MODIFY|CHANGE) COLUMN|DROP INDEX|DROP (PRIMARY|FOREIGN) KEY' prisma/migrations/*_mysql_guards/migration.sql; then
+            echo "::error::the guards migration must not change tables Prisma models"; exit 1
+          fi
+          mkdir -p /tmp/modelled
+          cp prisma/migrations/migration_lock.toml /tmp/modelled/
+          for d in prisma/migrations/*/; do
+            case "$d" in *_mysql_guards/) continue ;; esac
+            cp -r "$d" /tmp/modelled/
+          done
           mysql -h 127.0.0.1 -uroot -proot -e "CREATE DATABASE IF NOT EXISTS hrms_shadow"
           npx prisma migrate diff \
-            --from-migrations prisma/migrations \
+            --from-migrations /tmp/modelled \
             --to-schema-datamodel prisma/schema.prisma \
             --shadow-database-url "mysql://root:root@127.0.0.1:3306/hrms_shadow" \
             --exit-code
