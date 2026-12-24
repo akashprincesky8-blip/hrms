@@ -177,6 +177,11 @@ const CATALOGUE = {
   "scheduler.manage": { label: "View and run scheduled jobs", group: "Reports", scopes: ON_OFF, defaults: ADMIN_ONLY },
   "audit.view": { label: "View audit log", group: "Reports", scopes: ON_OFF, defaults: ADMIN_ONLY },
 
+  // Safety
+  "safety.incidents.report": { label: "Report a safety incident or near miss", group: "Safety", scopes: SELF, defaults: SELF_SERVICE },
+  "safety.incidents.view": { label: "View safety incidents", group: "Safety", scopes: ALL, defaults: VIEW_ALL_TEAM_OWN },
+  "safety.incidents.manage": { label: "Investigate and close safety incidents", group: "Safety", scopes: ORG, defaults: ADMIN_HR },
+
   // Administration
   "org.manage": { label: "Manage departments, designations and holidays", group: "Administration", scopes: ON_OFF, defaults: ADMIN_HR },
   "plants.manage": { label: "Manage plants and locations", group: "Administration", scopes: ON_OFF, defaults: ADMIN_HR },
