@@ -115,6 +115,7 @@ const CATALOGUE = {
   "finance.claims.submit": { label: "Submit expense claims and advance requests", group: "Finance", scopes: SELF, defaults: SELF_SERVICE },
   "finance.review": { label: "Review claims, advances and petty cash", group: "Finance", scopes: ORG, defaults: ADMIN_HR },
   "finance.pay": { label: "Pay out claims and advances", group: "Finance", scopes: ORG, defaults: ADMIN_ONLY },
+  "invoices.view": { label: "View client invoices and clients", group: "Finance", scopes: ON_OFF, defaults: g("COMPANY", "COMPANY", "COMPANY", "NONE"), description: "Managers can read all client invoices by default; set to None to hide them" },
 
   // Compliance
   "compliance.rules.view": { label: "View statutory rules", group: "Compliance", scopes: ON_OFF, defaults: ADMIN_HR },

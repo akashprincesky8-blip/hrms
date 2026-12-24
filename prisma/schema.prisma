@@ -240,6 +240,8 @@ model Company {
   contractorChallans   ContractorChallan[]
   savedReports         SavedReport[]
   fineRecoveries       FineRecovery[]
+  documents            Document[]
+  compOffCredits       CompOffCredit[]
 }
 
 // Platform identities are separate from tenant users and have no tenant access.
@@ -516,6 +518,12 @@ model Employee {
   skillCategory        String?
   fineRecoveries       FineRecovery[]
   incidentsInjured     SafetyIncident[]      @relation("IncidentInjured")
+  /// Audit fixes: statutory applicability (defaults keep today's behaviour).
+  pfApplicable         Boolean               @default(true)
+  epsEligible          Boolean               @default(true)
+  higherPensionOpted   Boolean               @default(false)
+  ptExempt             Boolean               @default(false)
+  compOffCredits       CompOffCredit[]
 
   @@unique([companyId, employeeCode])
   @@unique([companyId, email])
@@ -838,17 +846,22 @@ model LeaveType {
   company          Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
   name             String // Casual Leave, Earned/Privilege Leave, Sick Leave, Comp-off...
   code             String
-  annualQuota      Decimal @default(12) @db.Decimal(5, 1)
-  accrualPerMonth  Decimal @default(0) @db.Decimal(5, 1)
+  annualQuota      Decimal @default(12) @db.Decimal(6, 2)
+  accrualPerMonth  Decimal @default(0) @db.Decimal(6, 2)
   isCarryForward   Boolean @default(false)
-  maxCarryForward  Decimal @default(0) @db.Decimal(5, 1)
+  maxCarryForward  Decimal @default(0) @db.Decimal(6, 2)
   isEncashable     Boolean @default(false)
   requiresDocument Boolean @default(false)
   isPaid           Boolean @default(true)
 
-  balances    LeaveBalance[]
-  requests    LeaveRequest[]
-  encashments LeaveEncashment[]
+  balances       LeaveBalance[]
+  requests       LeaveRequest[]
+  encashments    LeaveEncashment[]
+  /// Audit fixes: count week-offs/holidays sandwiched between leave days (off by default).
+  sandwichRule   Boolean           @default(false)
+  /// ANNUAL = the year's quota is credited up front (today's behaviour); MONTHLY = accrualPerMonth credited as months pass.
+  accrualMode    String            @default("ANNUAL")
+  compOffCredits CompOffCredit[]
 
   @@unique([companyId, code])
 }
@@ -858,12 +871,12 @@ model LeaveBalance {
   employeeId     String
   employee       Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
   leaveTypeId    String
-  leaveType      LeaveType @relation(fields: [leaveTypeId], references: [id], onDelete: Cascade)
+  leaveType      LeaveType @relation(fields: [leaveTypeId], references: [id], onDelete: NoAction)
   year           Int
-  entitled       Decimal   @default(0) @db.Decimal(5, 1)
-  used           Decimal   @default(0) @db.Decimal(5, 1)
-  pending        Decimal   @default(0) @db.Decimal(5, 1)
-  carriedForward Decimal   @default(0) @db.Decimal(5, 1)
+  entitled       Decimal   @default(0) @db.Decimal(6, 2)
+  used           Decimal   @default(0) @db.Decimal(6, 2)
+  pending        Decimal   @default(0) @db.Decimal(6, 2)
+  carriedForward Decimal   @default(0) @db.Decimal(6, 2)
 
   @@unique([employeeId, leaveTypeId, year])
 }
@@ -873,10 +886,10 @@ model LeaveRequest {
   employeeId    String
   employee      Employee           @relation("LeaveRequester", fields: [employeeId], references: [id], onDelete: Cascade)
   leaveTypeId   String
-  leaveType     LeaveType          @relation(fields: [leaveTypeId], references: [id], onDelete: Cascade)
+  leaveType     LeaveType          @relation(fields: [leaveTypeId], references: [id], onDelete: NoAction)
   startDate     DateTime           @db.Date
   endDate       DateTime           @db.Date
-  days          Decimal            @db.Decimal(5, 1)
+  days          Decimal            @db.Decimal(6, 2)
   isHalfDay     Boolean            @default(false)
   reason        String
   attachmentUrl String?
@@ -962,7 +975,7 @@ model Payslip {
   payrollRunId String
   payrollRun   PayrollRun @relation(fields: [payrollRunId], references: [id], onDelete: Cascade)
   employeeId   String
-  employee     Employee   @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  employee     Employee   @relation(fields: [employeeId], references: [id], onDelete: NoAction)
 
   workedDays      Decimal @db.Decimal(5, 2)
   paidDays        Decimal @db.Decimal(5, 2)
@@ -981,7 +994,7 @@ model Payslip {
   fineRecoveries      FineRecovery[]
   /// Stage 6: the employee's plant when the slip was calculated; statutory returns group by it.
   locationId          String?
-  location            Location?            @relation(fields: [locationId], references: [id], onDelete: SetNull)
+  location            Location?            @relation(fields: [locationId], references: [id], onDelete: NoAction)
 
   @@unique([payrollRunId, employeeId])
   @@index([locationId])
@@ -1377,6 +1390,15 @@ model Document {
   fileUrl    String
   expiryDate DateTime?     @db.Date
   uploadedAt DateTime      @default(now())
+  /// Audit fixes: tenant and owner, so candidate resumes and contractor proofs can be stored.
+  companyId  String?
+  company    Company?      @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  /// EMPLOYEE | CANDIDATE | CONTRACTOR
+  ownerKind  String        @default("EMPLOYEE")
+
+  @@index([companyId, ownerKind])
+  @@index([employeeId])
+  @@index([expiryDate])
 }
 
 model AuditLog {
@@ -1391,6 +1413,7 @@ model AuditLog {
   createdAt DateTime @default(now())
 
   @@index([companyId, createdAt])
+  @@index([companyId, entity, entityId])
 }
 
 // Shared across application instances; keys are SHA-256 hashes (never raw e-mails/IPs).
@@ -1679,23 +1702,25 @@ model TaskComment {
 }
 
 model ExitCase {
-  id               String            @id @default(cuid())
+  id               String               @id @default(cuid())
   employeeId       String
-  employee         Employee          @relation(fields: [employeeId], references: [id], onDelete: Restrict)
-  lastDay          DateTime          @db.Date
-  createdAt        DateTime          @default(now())
+  employee         Employee             @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  lastDay          DateTime             @db.Date
+  createdAt        DateTime             @default(now())
   preparedBy       String
   handover         Json
   breakdown        Json
-  net              Decimal           @db.Decimal(14, 2)
-  status           String            @default("PENDING")
+  net              Decimal              @db.Decimal(14, 2)
+  status           String               @default("PENDING")
   reviewer         String?
   note             String?
   paymentRef       String?
   paidAt           DateTime?
-  paidOn           DateTime?         @db.Date
+  paidOn           DateTime?            @db.Date
   recoveries       AdvanceDue[]
   leaveEncashments LeaveEncashment[]
+  fineRecoveries   FineRecovery[]
+  canteenEntries   CanteenConsumption[]
 
   @@index([employeeId, lastDay])
 }
@@ -2027,7 +2052,7 @@ model Separation {
   companyId         String
   company           Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
   employeeId        String
-  employee          Employee        @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  employee          Employee        @relation(fields: [employeeId], references: [id], onDelete: NoAction)
   type              SeparationType
   stage             SeparationStage @default(REQUESTED)
   reason            String
@@ -2055,7 +2080,7 @@ model EmployeeStatusHistory {
   companyId   String
   company     Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
   employeeId  String
-  employee    Employee        @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  employee    Employee        @relation(fields: [employeeId], references: [id], onDelete: NoAction)
   fromStatus  EmployeeStatus?
   toStatus    EmployeeStatus
   lifecycle   String
@@ -2588,6 +2613,9 @@ model CanteenConsumption {
   payslip     Payslip?      @relation(fields: [payslipId], references: [id], onDelete: SetNull)
   createdById String
   createdAt   DateTime      @default(now())
+  /// Set when the entry is recovered in full and final instead of a payslip.
+  exitCaseId  String?
+  exitCase    ExitCase?     @relation(fields: [exitCaseId], references: [id], onDelete: SetNull)
 
   @@unique([employeeId, date, mealCode])
   @@index([companyId, date])
@@ -3171,11 +3199,36 @@ model FineRecovery {
   case       DisciplinaryCase @relation(fields: [caseId], references: [id], onDelete: Restrict)
   employeeId String
   employee   Employee         @relation(fields: [employeeId], references: [id], onDelete: Restrict)
-  payslipId  String
-  payslip    Payslip          @relation(fields: [payslipId], references: [id], onDelete: Cascade)
+  payslipId  String?
+  payslip    Payslip?         @relation(fields: [payslipId], references: [id], onDelete: Cascade)
+  /// Set when the instalment or refund is settled in full and final instead of a payslip.
+  exitCaseId String?
+  exitCase   ExitCase?        @relation(fields: [exitCaseId], references: [id], onDelete: Restrict)
   amount     Decimal          @db.Decimal(10, 2)
   createdAt  DateTime         @default(now())
 
   @@unique([caseId, payslipId])
   @@index([companyId, employeeId])
+}
+
+/// One comp-off credit (from an approved hour extension), consumed oldest
+/// first by comp-off leave and lapsing on expiresOn.
+model CompOffCredit {
+  id          String    @id @default(cuid())
+  companyId   String
+  company     Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  employeeId  String
+  employee    Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  leaveTypeId String
+  leaveType   LeaveType @relation(fields: [leaveTypeId], references: [id], onDelete: Cascade)
+  sourceId    String?
+  earnedOn    DateTime  @db.Date
+  expiresOn   DateTime? @db.Date
+  days        Decimal   @db.Decimal(6, 2)
+  usedDays    Decimal   @default(0) @db.Decimal(6, 2)
+  expiredDays Decimal   @default(0) @db.Decimal(6, 2)
+  createdAt   DateTime  @default(now())
+
+  @@index([employeeId, leaveTypeId, expiresOn])
+  @@index([companyId, expiresOn])
 }
