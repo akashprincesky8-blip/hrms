@@ -43,8 +43,11 @@ import { employeeLetterVars, issueLetter, letterGaps, resolveLetterTemplate, typ
  * and an APPEAL_DECISION letter is issued.
  *
  * Effects are recorded only:
- *   FINE        - fineAmount is stored; nothing is deducted from payroll.
- *   SUSPENSION  - actionFrom/actionTo are stored; attendance/pay are untouched.
+ *   FINE        - fineAmount is stored; payroll recovers it in instalments
+ *                 within the company's fine cap (src/lib/discipline-pay.ts,
+ *                 FineRecovery rows per payslip).
+ *   SUSPENSION  - actionFrom/actionTo are stored; payroll treats those days per
+ *                 the discipline policy (loss of pay plus subsistence allowance).
  *   TERMINATION - the decision and letter are recorded; the employee is NOT
  *                 exited. HR starts a Separation of type TERMINATION
  *                 (/separations), which has its own approval and exit steps.

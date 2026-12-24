@@ -10,6 +10,10 @@ import { permissionScope, scopeAtLeast, type Permission } from "./permissions";
 import { normalizeStateCode } from "./plant-scope";
 import { deviceHealth } from "./punch-log";
 import { STAGE_LABELS, type Stage } from "./recruitment";
+import {
+  ESTABLISHMENT_LABEL, PLANT_REGISTRATION_SELECT, establishmentOf, expectedEstablishmentKeys, liableForReturn, parseFilingScope, payslipPlant,
+  slipState, toFilingSlip, type FilingSlip, type GeneratedFilingKind,
+} from "./statutory-files";
 import { managedPlantIds } from "./training";
 import { addCalendarDays, monthStart } from "./utils";
 
@@ -548,16 +552,50 @@ export async function payrollSection(db: Db, session: TowerSession, ctx: TowerCo
       if (!expected.length) {
         tiles.push(companyOnly("returns", `Returns for ${monthLabel(last)}`, "PF and ESI returns are company-wide and are shown only for the whole company; no state PT return falls entirely within the selected plants.", href));
       } else {
-        const items = expected.map((e) => {
+        // A company that files per establishment (state key "<state>#<code>", see filingScopeKey) is expected to
+        // file one return per establishment its payroll for the month calls for, by the plant on each payslip.
+        let monthSlips: Promise<FilingSlip[]> | null = null;
+        const slipsOfMonth = () => (monthSlips ??= (async () => {
+          if (!payrollRun || (payrollRun.status !== "COMPLETED" && payrollRun.status !== "LOCKED")) return [];
+          const rows = await db.payslip.findMany({
+            where: { payrollRunId: payrollRun.id, employee: { companyId } },
+            select: {
+              grossEarnings: true, otPay: true, lopDays: true, componentsJson: true, location: { select: PLANT_REGISTRATION_SELECT },
+              employee: { select: { employeeCode: true, firstName: true, lastName: true, dateOfJoining: true, location: { select: PLANT_REGISTRATION_SELECT } } },
+            },
+          });
+          return rows.map((r) => {
+            const plant = payslipPlant(r);
+            return toFilingSlip(r, { employeeCode: r.employee.employeeCode, name: `${r.employee.firstName} ${r.employee.lastName}`.trim(), dateOfJoining: r.employee.dateOfJoining, state: stateOf(plant?.state ?? null), plant });
+          });
+        })());
+        const label = (kind: FilingKind, state: string | null, establishment?: string | null) => `${RETURN_LABELS[kind]}${state ? ` (${state})` : ""}${establishment ? `: ${establishment}` : ""}`;
+        const items = (await Promise.all(expected.map(async (e) => {
           const filing = current.find((f) => f.kind === e.kind && (f.state ?? null) === e.state) ?? null;
-          const status = filing?.status ?? null;
-          return { ...e, status, tone: returnTone(e.kind, status, ctx.on, last), label: `${RETURN_LABELS[e.kind]}${e.state ? ` (${e.state})` : ""}` };
-        });
+          const parts = filing ? [] : current.filter((f) => {
+            const scope = parseFilingScope(f.state);
+            return f.kind === e.kind && !!scope.establishment && stateOf(scope.state) === e.state;
+          });
+          if (!parts.length) {
+            const status = filing?.status ?? null;
+            return [{ ...e, status, tone: returnTone(e.kind, status, ctx.on, last), label: label(e.kind, e.state) }];
+          }
+          // Filed per establishment: every expected establishment is an item; one without a return is not generated.
+          const kind = e.kind as GeneratedFilingKind;
+          const slips = (await slipsOfMonth()).filter((s) => !e.state || stateOf(slipState(s)) === e.state);
+          const keys = new Set([...expectedEstablishmentKeys(slips, kind), ...parts.map((f) => f.state!)]);
+          const uncoded = slips.filter((s) => (kind === "PT_RETURN" || liableForReturn(s, kind)) && !establishmentOf(s, kind)).length;
+          if (uncoded) notes.push(`${label(e.kind, e.state)}: ${uncoded} employee(s) on the ${monthLabel(last)} payroll are at plants with no ${ESTABLISHMENT_LABEL[kind]} and fall in no establishment's return.`);
+          return [...keys].sort().map((key) => {
+            const status = parts.find((f) => f.state === key)?.status ?? null;
+            return { ...e, status, tone: returnTone(e.kind, status, ctx.on, last), label: label(e.kind, e.state, parseFilingScope(key).establishment) };
+          });
+        }))).flat();
         const open = items.filter((i) => i.status !== "FILED" && i.status !== "PAID");
         const unpaid = items.filter((i) => i.status !== "PAID");
         tiles.push({
           key: "returns", label: `Returns not filed for ${monthLabel(last)}`, value: open.length, unit: `of ${items.length}`, tone: worstTone(items.map((i) => i.tone)), href,
-          definition: `Returns expected for ${monthLabel(last)} (PF ECR and ESI when their rule is published; PT for each plant state with a published PT rule) that are not marked filed. PF and ESI are due by the ${RETURN_DUE_DAY}th of the next month and are action after that.`,
+          definition: `Returns expected for ${monthLabel(last)} (PF ECR and ESI when their rule is published; PT for each plant state with a published PT rule) that are not marked filed. A return filed per establishment counts once per establishment on the month's payroll (by the plant on the payslip); an establishment without a return is not generated. PF and ESI are due by the ${RETURN_DUE_DAY}th of the next month and are action after that.`,
           breakdown: items.map((i) => ({ label: i.label, value: i.status ? RETURN_STATUS_LABELS[i.status] ?? i.status : "Not generated", tone: i.tone })),
         });
         tiles.push({
@@ -826,11 +864,11 @@ export async function safetySection(db: Db, session: TowerSession, ctx: TowerCon
   return {
     key: "safety", title: SECTION_TITLES.safety,
     tiles: [{
-      key: "openIncidents", label: "Open safety incidents", value: sum(open), tone: incidentTone(bySeverity), href: null,
+      key: "openIncidents", label: "Open safety incidents", value: sum(open), tone: incidentTone(bySeverity), href: "/safety",
       definition: "Safety incidents not closed (open or under investigation), by severity. Action while any high or critical incident is open.",
       breakdown: SEVERITIES.map((s) => ({ label: s.charAt(0) + s.slice(1).toLowerCase(), value: bySeverity[s] ?? 0 })),
     }],
-    notes: [ctx.plantIds ? "Incidents without a plant are left out." : null, "There is no safety incident register page yet."].filter((n): n is string => !!n),
+    notes: ctx.plantIds ? ["Incidents without a plant are left out."] : [],
   };
 }
 

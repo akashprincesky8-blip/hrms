@@ -9,7 +9,7 @@ import { getCompanySettings } from "@/lib/attendance";
 import { writeAudit } from "@/lib/audit";
 import type { Prisma } from "@prisma/client";
 import { applyExitEffects, assertExitAllowed, assertNoOpenSeparation, companyDay, exitEmployee, lastWorkingDay, lifecycleMap, noticeShortfallDays, recordStatusChange } from "@/lib/lifecycle";
-import { assertUniqueIdentity, assertValidManager, auditChanges, bankAccountSchema, ifscSchema, panSchema, uanSchema } from "../_lib";
+import { assertUniqueIdentity, assertValidManager, auditChanges, bankAccountSchema, ifscSchema, panSchema, skillCategorySchema, uanSchema } from "../_lib";
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -79,6 +79,8 @@ const updateSchema = z.object({
   noticePeriodDays: z.number().int().min(0).max(365).nullable().optional(),
   probationEndsOn: dateOnlySchema.nullable().optional(),
   confirmedOn: dateOnlySchema.nullable().optional(),
+  // Minimum-wage skill category; null clears it.
+  skillCategory: skillCategorySchema.nullable().optional(),
 });
 
 const isoDay = (date: Date) => date.toISOString().slice(0, 10);

@@ -38,6 +38,10 @@ describe("shared helpers", () => {
     expect(lineAmount(s.lines, "PF")).toBe(0);
     expect(earnedGross(s)).toBe(26500);
   });
+  it("leaves a fine refund out of earned gross", () => {
+    const s = slip({ grossEarnings: 30300, lines: [{ code: "FINE_REFUND", amount: 300 }] });
+    expect(earnedGross(s)).toBe(30000);
+  });
   it("counts employed days for joiners and leavers", () => {
     expect(employmentDays(emp(), MONTH)).toBe(30);
     expect(employmentDays(emp({ dateOfJoining: new Date("2030-04-16T00:00:00Z") }), MONTH)).toBe(15);

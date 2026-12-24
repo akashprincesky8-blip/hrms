@@ -6,6 +6,7 @@ import { writeAudit } from "@/lib/audit";
 import { dateOnlySchema } from "@/lib/validation";
 import { parseDateOnly } from "@/lib/utils";
 import { INDIAN_STATES, lockPlants, normalizeStateCode } from "@/lib/plant-scope";
+import { minWagePayload } from "@/lib/statutory-rules";
 
 /**
  * Work locations = the plant master (plants, offices, warehouses, sites).
@@ -36,6 +37,9 @@ const plantFields = {
   factoryLicenceValidTo: dateOnlySchema.optional().nullable().or(z.literal("")),
   ptRegistrationNo: registration,
   lwfRegistrationNo: registration,
+  // Must match the industry / zone of a published MIN_WAGE rule row (compared case-insensitively).
+  minWageIndustry: optionalText(200),
+  minWageZone: optionalText(100),
   isActive: z.boolean().optional(),
 };
 
@@ -60,7 +64,7 @@ const patchSchema = z
   .refine((d) => (d.geoLat === undefined) === (d.geoLng === undefined) && (d.geoLat === null) === (d.geoLng === null), { message: "Latitude and longitude must be given together", path: ["geoLng"] });
 
 type PlantInput = Partial<z.infer<typeof bodySchema>>;
-const PLANT_KEYS = ["code", "kind", "state", "headEmployeeId", "pfEstablishmentCode", "esiEmployerCode", "factoryLicenceNo", "factoryLicenceValidTo", "ptRegistrationNo", "lwfRegistrationNo", "isActive"] as const;
+const PLANT_KEYS = ["code", "kind", "state", "headEmployeeId", "pfEstablishmentCode", "esiEmployerCode", "factoryLicenceNo", "factoryLicenceValidTo", "ptRegistrationNo", "lwfRegistrationNo", "minWageIndustry", "minWageZone", "isActive"] as const;
 
 /** Validate plant fields against the company and turn them into Prisma data (only keys that were sent). */
 async function plantData(tx: Tx, companyId: string, existing: { id: string; headEmployeeId: string | null } | null, d: PlantInput): Promise<Partial<Prisma.LocationUncheckedCreateInput>> {
@@ -94,12 +98,33 @@ async function plantData(tx: Tx, companyId: string, existing: { id: string; head
   if (d.factoryLicenceValidTo !== undefined) data.factoryLicenceValidTo = d.factoryLicenceValidTo ? parseDateOnly(d.factoryLicenceValidTo) : null;
   if (d.kind !== undefined) data.kind = d.kind;
   if (d.isActive !== undefined) data.isActive = d.isActive;
-  for (const key of ["pfEstablishmentCode", "esiEmployerCode", "factoryLicenceNo", "ptRegistrationNo", "lwfRegistrationNo"] as const) {
+  for (const key of ["pfEstablishmentCode", "esiEmployerCode", "factoryLicenceNo", "ptRegistrationNo", "lwfRegistrationNo", "minWageIndustry", "minWageZone"] as const) {
     if (d[key] !== undefined) data[key] = blank(d[key]);
   }
   return data;
 }
 
+
+/**
+ * Distinct industries and zones named in the company's PUBLISHED minimum-wage
+ * rules, offered as suggestions so a plant's values match a rule row.
+ */
+async function minWageOptions(companyId: string) {
+  const rules = await db.statutoryRule.findMany({ where: { companyId, kind: "MIN_WAGE", status: "PUBLISHED" }, select: { payloadJson: true }, take: 200 });
+  const industries = new Map<string, string>();
+  const zones = new Map<string, string>();
+  for (const rule of rules) {
+    const parsed = minWagePayload.safeParse(rule.payloadJson);
+    if (!parsed.success) continue;
+    for (const row of parsed.data.rates) {
+      const industry = row.industry.trim(); const zone = row.zone.trim();
+      if (industry && !industries.has(industry.toLowerCase())) industries.set(industry.toLowerCase(), industry);
+      if (zone && !zones.has(zone.toLowerCase())) zones.set(zone.toLowerCase(), zone);
+    }
+  }
+  const sorted = (m: Map<string, string>) => [...m.values()].sort((a, b) => a.localeCompare(b));
+  return { industries: sorted(industries), zones: sorted(zones) };
+}
 
 const STATUTORY = ["pfEstablishmentCode", "esiEmployerCode", "factoryLicenceNo", "factoryLicenceValidTo", "ptRegistrationNo", "lwfRegistrationNo"] as const;
 
@@ -131,6 +156,7 @@ export const GET = handle(async () => {
       };
     }),
     states: INDIAN_STATES.map(([code, name]) => ({ code, name })),
+    ...(canSeeCoords ? { minWageOptions: await minWageOptions(session.companyId) } : {}),
   });
 });
 
@@ -150,7 +176,7 @@ export const POST = handle(async (req: Request) => {
         ...plant,
       },
     });
-    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "LOCATION_CREATED", entity: "Location", entityId: location.id, meta: { name: d.name, geoFence: d.geoLat != null, code: location.code, kind: location.kind, state: location.state } }, tx);
+    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "LOCATION_CREATED", entity: "Location", entityId: location.id, meta: { name: d.name, geoFence: d.geoLat != null, code: location.code, kind: location.kind, state: location.state, minWageIndustry: location.minWageIndustry, minWageZone: location.minWageZone } }, tx);
     return location;
   });
   return Response.json({ location }, { status: 201 });

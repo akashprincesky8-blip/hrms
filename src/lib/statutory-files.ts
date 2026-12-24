@@ -14,6 +14,12 @@
  * Messages name the employee by code and name only, never by UAN, IP number
  * or PAN.
  *
+ * A company with several plants may hold several PF establishment codes,
+ * ESI employer codes or PT/LWF registrations (on Location). The builders take
+ * any subset of payslips, so a return for one establishment is the same
+ * builder run on that establishment's employees; the helpers at the end of
+ * this file group employees by their plant's code and name the scope.
+ *
  * See docs/STATUTORY_FILES.md for the layouts and the assumptions made.
  */
 import type { PayrollRules, SalaryComponent } from "./rules";
@@ -61,6 +67,20 @@ export interface FilingEmployee {
   separationType?: string | null;
   /** Current plant state, used when the payslip does not record one. */
   state?: string | null;
+  /**
+   * Plant the payslip was calculated at (Payslip.locationId), else the
+   * employee's current plant for payslips from before Stage 6 (see
+   * `payslipPlant`); used to split returns per establishment.
+   */
+  plant?: ({ id: string; name: string } & PlantRegistrations) | null;
+}
+
+/** Statutory registrations held on a plant (Location). */
+export interface PlantRegistrations {
+  pfEstablishmentCode?: string | null;
+  esiEmployerCode?: string | null;
+  ptRegistrationNo?: string | null;
+  lwfRegistrationNo?: string | null;
 }
 
 export interface FilingSlip {
@@ -81,6 +101,8 @@ export interface FilingContext {
   month: string;
   /** Payroll denominator the run used (PayrollRules.workingDaysPerMonth). */
   workingDaysPerMonth: number;
+  /** Establishment code / registration number when the return covers one establishment only (named in the file name). */
+  establishment?: string | null;
 }
 
 export interface FilingError {
@@ -165,13 +187,19 @@ export function paidCalendarDays(slip: Pick<FilingSlip, "lopDays" | "employee">,
 
 /** Earned gross: gross earnings less the LOP deduction and any leave encashment. */
 export function earnedGross(slip: Pick<FilingSlip, "grossEarnings" | "lines">) {
-  return round2(Math.max(0, slip.grossEarnings - lineAmount(slip.lines, "LOP") - lineAmount(slip.lines, "LEAVE_ENC")));
+  // A fine refund (Stage 6) pays back an earlier deduction; it is not wages for the month.
+  return round2(Math.max(0, slip.grossEarnings - lineAmount(slip.lines, "LOP") - lineAmount(slip.lines, "LEAVE_ENC") - lineAmount(slip.lines, "FINE_REFUND")));
 }
 
 /** Date the person completes `years` of age (UTC calendar date), or null without a birth date. */
 export function birthdayAt(dateOfBirth: Date | null | undefined, years: number): number | null {
   if (!dateOfBirth) return null;
   return Date.UTC(dateOfBirth.getUTCFullYear() + years, dateOfBirth.getUTCMonth(), dateOfBirth.getUTCDate());
+}
+
+/** File-name fragment for an establishment return ("" for a whole-company or whole-state return). */
+function establishmentPart(ctx: Pick<FilingContext, "establishment">) {
+  return ctx.establishment ? `${ctx.establishment.replace(/[^A-Za-z0-9-]/g, "-")}_` : "";
 }
 
 const ddmmyyyy = (d: Date) => `${String(d.getUTCDate()).padStart(2, "0")}/${String(d.getUTCMonth() + 1).padStart(2, "0")}/${d.getUTCFullYear()}`;
@@ -309,7 +337,7 @@ export function buildPfEcr(slips: FilingSlip[], ctx: FilingContext, pf: ReturnTy
   const edliWagesTotal = sum(rows.map((r) => r.edliWages));
   const epfWagesTotal = sum(rows.map((r) => r.epfWages));
   return {
-    fileName: `ECR_${ctx.month}.txt`,
+    fileName: `ECR_${establishmentPart(ctx)}${ctx.month}.txt`,
     content: lines.length ? `${lines.join("\r\n")}\r\n` : "",
     rowCount: rows.length,
     errors,
@@ -401,7 +429,7 @@ export function buildEsiReturn(slips: FilingSlip[], ctx: FilingContext, esi: Ret
     const e = slip.employee;
     const st = slip.statutory ?? null;
     const deducted = lineAmount(slip.lines, "ESI");
-    const covered = deducted > 0 || (typeof st?.esiCovered === "boolean" ? st.esiCovered : slip.grossEarnings - slip.otPay - lineAmount(slip.lines, "LEAVE_ENC") <= esi.rates.grossCeiling);
+    const covered = deducted > 0 || (typeof st?.esiCovered === "boolean" ? st.esiCovered : slip.grossEarnings - slip.otPay - lineAmount(slip.lines, "LEAVE_ENC") - lineAmount(slip.lines, "FINE_REFUND") <= esi.rates.grossCeiling);
     if (!covered) continue;
     const ip = (e.esiNumber ?? "").replace(/\s+/g, "");
     if (!ip) { errors.push({ ...who(e), message: "ESI-covered but has no ESIC IP number. Register the employee on the ESIC portal, add the IP number and regenerate.", blocking: true }); continue; }
@@ -429,7 +457,7 @@ export function buildEsiReturn(slips: FilingSlip[], ctx: FilingContext, esi: Ret
     if (esi.rates.employerRate !== null) estimate += Math.ceil(round2((w * esi.rates.employerRate) / 100));
   }
   return {
-    fileName: `ESI_${ctx.month}.csv`,
+    fileName: `ESI_${establishmentPart(ctx)}${ctx.month}.csv`,
     content: CSV_BOM + csv(ESI_HEADERS, rows) + "\r\n",
     rowCount: rows.length,
     errors,
@@ -509,8 +537,8 @@ export function buildPtReturn(slips: FilingSlip[], ctx: FilingContext & { state:
     summary.map((s) => [s.slab, s.appliesTo, money(s.from), s.to === null ? "No limit" : money(s.to), money(s.rate), s.employees, money(s.taxDeducted), money(s.taxAsPerSlab)]));
   const section2 = csv(["Employee Code", "Name", "Gender", "Gross wages", "Slab", "Tax as per slab", "Tax deducted"], detail);
   return {
-    fileName: `PT_${ctx.state}_${ctx.month}.csv`,
-    content: `${CSV_BOM}${escapeCsvCell(`Professional tax return ${ctx.state} ${ctx.month}: slab summary`)}\r\n${section1}\r\n\r\n${escapeCsvCell("Employee details")}\r\n${section2}\r\n`,
+    fileName: `PT_${ctx.state}_${establishmentPart(ctx)}${ctx.month}.csv`,
+    content: `${CSV_BOM}${escapeCsvCell(`Professional tax return ${ctx.state}${ctx.establishment ? ` registration ${ctx.establishment}` : ""} ${ctx.month}: slab summary`)}\r\n${section1}\r\n\r\n${escapeCsvCell("Employee details")}\r\n${section2}\r\n`,
     rowCount: detail.length,
     errors,
     totals: {
@@ -557,7 +585,7 @@ export function buildLwfReturn(slips: FilingSlip[], ctx: FilingContext & { state
     }
   }
   return {
-    fileName: `LWF_${ctx.state}_${ctx.month}.csv`,
+    fileName: `LWF_${ctx.state}_${establishmentPart(ctx)}${ctx.month}.csv`,
     content: CSV_BOM + csv(["Employee Code", "Name", "Gross wages", "Employee contribution as per rule", "Employee contribution deducted", "Employer contribution"], rows) + "\r\n",
     rowCount: rows.length,
     errors,
@@ -605,4 +633,196 @@ export function toFilingSlip(slip: JsonSlip, employee: FilingEmployee): FilingSl
 export function slipState(slip: FilingSlip): string | null {
   const s = slip.statutory && "state" in slip.statutory ? slip.statutory.state ?? null : slip.employee.state ?? null;
   return s ? s.trim().toUpperCase() : null;
+}
+
+// ---------- Establishments ----------
+
+export type GeneratedFilingKind = "PF_ECR" | "ESI_RETURN" | "PT_RETURN" | "LWF_RETURN";
+
+/** The plant registration each return is filed under. */
+export const ESTABLISHMENT_FIELD = {
+  PF_ECR: "pfEstablishmentCode",
+  ESI_RETURN: "esiEmployerCode",
+  PT_RETURN: "ptRegistrationNo",
+  LWF_RETURN: "lwfRegistrationNo",
+} as const satisfies Record<GeneratedFilingKind, keyof PlantRegistrations>;
+
+export const ESTABLISHMENT_LABEL: Record<GeneratedFilingKind, string> = {
+  PF_ECR: "PF establishment code",
+  ESI_RETURN: "ESI employer code",
+  PT_RETURN: "PT registration number",
+  LWF_RETURN: "LWF registration number",
+};
+
+/** Plant columns the establishment helpers read (a Prisma `select`). */
+export const PLANT_REGISTRATION_SELECT = {
+  id: true, name: true, state: true, pfEstablishmentCode: true, esiEmployerCode: true, ptRegistrationNo: true, lwfRegistrationNo: true,
+} as const;
+
+/**
+ * The plant a payslip is filed under: the plant stamped on the payslip when
+ * payroll calculated it, so a later transfer does not move the employee to
+ * another establishment's return; else (payslips calculated before Stage 6)
+ * the employee's current plant.
+ */
+export function payslipPlant<T>(slip: { location?: T | null; employee: { location?: T | null } }): T | null {
+  return slip.location ?? slip.employee.location ?? null;
+}
+
+/** Same shape the plant master accepts: letters, digits, / or -, 3 to 30 characters. */
+export const ESTABLISHMENT_CODE_RE = /^[A-Z0-9/-]{3,30}$/;
+
+export function normalizeEstablishmentCode(code: string | null | undefined): string | null {
+  const value = (code ?? "").replace(/\s+/g, "").toUpperCase();
+  return value || null;
+}
+
+/** The employee's establishment for this kind of return: their current plant's code, or null. */
+export function establishmentOf(slip: FilingSlip, kind: GeneratedFilingKind): string | null {
+  return normalizeEstablishmentCode(slip.employee.plant?.[ESTABLISHMENT_FIELD[kind]]);
+}
+
+/**
+ * Key of a return's scope as stored in StatutoryFiling.state, which the
+ * "one current filing" index covers: the state code (PT, LWF) or null (PF,
+ * ESI) for a whole-company / whole-state return; `<state>#<code>` for one
+ * establishment ("#MHBAN0012345" for PF, "MH#27123456789P" for PT).
+ * Codes never contain "#" (see ESTABLISHMENT_CODE_RE).
+ */
+export function filingScopeKey(state: string | null, establishment: string | null): string | null {
+  return establishment ? `${state ?? ""}#${establishment}` : state;
+}
+
+export function parseFilingScope(key: string | null | undefined): { state: string | null; establishment: string | null } {
+  if (!key) return { state: null, establishment: null };
+  const at = key.indexOf("#");
+  if (at < 0) return { state: key, establishment: null };
+  return { state: key.slice(0, at) || null, establishment: key.slice(at + 1) || null };
+}
+
+/**
+ * Whether two current returns of one kind and period would report the same
+ * employees: same state, and either one covers the whole company/state or
+ * both are the same establishment. Such returns cannot both be current.
+ */
+export function scopesOverlap(a: string | null, b: string | null): boolean {
+  const x = parseFilingScope(a);
+  const y = parseFilingScope(b);
+  return x.state === y.state && (!x.establishment || !y.establishment || x.establishment === y.establishment);
+}
+
+/** Whether the payslip has the deduction (or ESI coverage) that puts the employee in this return. */
+export function liableForReturn(slip: FilingSlip, kind: GeneratedFilingKind): boolean {
+  switch (kind) {
+    case "PF_ECR": return lineAmount(slip.lines, "PF") > 0;
+    case "ESI_RETURN": return lineAmount(slip.lines, "ESI") > 0 || slip.statutory?.esiCovered === true;
+    case "PT_RETURN": return lineAmount(slip.lines, "PT") > 0;
+    case "LWF_RETURN": return lineAmount(slip.lines, "LWF") > 0;
+  }
+}
+
+const DEDUCTION_NAME: Record<GeneratedFilingKind, string> = { PF_ECR: "a PF deduction", ESI_RETURN: "ESI cover", PT_RETURN: "a PT deduction", LWF_RETURN: "an LWF deduction" };
+
+/**
+ * Warning for an establishment return: liable employees whose plant has no
+ * code are in no establishment's return (the "unassigned" group, which cannot
+ * be filed on its own). Null when there are none.
+ */
+export function unassignedWarning(unassigned: FilingSlip[], kind: GeneratedFilingKind): FilingError | null {
+  const liable = unassigned.filter((s) => liableForReturn(s, kind));
+  if (!liable.length) return null;
+  const plants = [...new Set(liable.map((s) => s.employee.plant?.name ?? "no plant"))].sort();
+  const codes = liable.slice(0, 10).map((s) => s.employee.employeeCode).join(", ");
+  return {
+    message: `${liable.length} employee(s) with ${DEDUCTION_NAME[kind]} are at plants with no ${ESTABLISHMENT_LABEL[kind]} (${plants.join(", ")}) and are in no establishment's return: ${codes}${liable.length > 10 ? ", ..." : ""}. Add the ${ESTABLISHMENT_LABEL[kind]} on the plant and generate its return, or use the ${kind === "PT_RETURN" || kind === "LWF_RETURN" ? "whole-state" : "whole-company"} return.`,
+    blocking: false,
+  };
+}
+
+/**
+ * Warning for a whole-company (or whole-state) return when the liable
+ * employees' plants carry more than one code: the portals take one return per
+ * establishment. Null when they share one code (or none), so such companies
+ * see no change.
+ */
+export function multipleEstablishmentsWarning(slips: FilingSlip[], kind: GeneratedFilingKind): FilingError | null {
+  const codes = [...new Set(slips.filter((s) => liableForReturn(s, kind)).map((s) => establishmentOf(s, kind)).filter((c): c is string => !!c))].sort();
+  if (codes.length < 2) return null;
+  return {
+    message: `These employees belong to ${codes.length} different ${ESTABLISHMENT_LABEL[kind]}s (${codes.join(", ")}). The portal takes one return per establishment: generate one return per code instead of this combined file.`,
+    blocking: false,
+  };
+}
+
+/**
+ * Establishment scope keys (see filingScopeKey) a month's payroll calls for:
+ * every code carried by the plant of an employee in that return (PF: a PF
+ * deduction, ESI: ESI cover; PT and LWF: every employee with a plant state,
+ * keyed by state and registration). Employees whose plant has no code are
+ * not counted (they are in no establishment's return). Sorted.
+ */
+export function expectedEstablishmentKeys(slips: FilingSlip[], kind: GeneratedFilingKind): string[] {
+  const byState = kind === "PT_RETURN" || kind === "LWF_RETURN";
+  const keys = new Set<string>();
+  for (const slip of slips) {
+    if (!byState && !liableForReturn(slip, kind)) continue;
+    const code = establishmentOf(slip, kind);
+    if (!code) continue;
+    const state = byState ? slipState(slip) : null;
+    if (byState && !state) continue;
+    keys.add(filingScopeKey(state, code)!);
+  }
+  return [...keys].sort();
+}
+
+export interface EstablishmentPlant extends PlantRegistrations {
+  id: string;
+  name: string;
+  state: string | null;
+  /** Current (not exited) employees at the plant. */
+  employees: number;
+}
+
+export interface EstablishmentEntry { key: string; code: string; state: string | null; plants: string[]; employees: number }
+export interface UnassignedEntry { state: string | null; plants: string[]; employees: number }
+
+/**
+ * Establishments of one kind of return from the plant master: one entry per
+ * code (per state and registration for PT and LWF), plus the plants without a
+ * code, grouped by state for PT/LWF. `unplaced` counts employees with no plant
+ * (PF, ESI only: they are in no state return anyway). `state` must already be
+ * a normalised state code.
+ */
+export function listEstablishments(plants: EstablishmentPlant[], kind: GeneratedFilingKind, unplaced = 0): { establishments: EstablishmentEntry[]; unassigned: UnassignedEntry[] } {
+  const byState = kind === "PT_RETURN" || kind === "LWF_RETURN";
+  const found = new Map<string, EstablishmentEntry>();
+  const missing = new Map<string, UnassignedEntry>();
+  for (const plant of plants) {
+    if (byState && !plant.state) continue;
+    const state = byState ? plant.state : null;
+    const code = normalizeEstablishmentCode(plant[ESTABLISHMENT_FIELD[kind]]);
+    if (code) {
+      const key = filingScopeKey(state, code)!;
+      const entry = found.get(key) ?? { key, code, state, plants: [], employees: 0 };
+      entry.plants.push(plant.name);
+      entry.employees += plant.employees;
+      found.set(key, entry);
+    } else {
+      const entry = missing.get(state ?? "") ?? { state, plants: [], employees: 0 };
+      entry.plants.push(plant.name);
+      entry.employees += plant.employees;
+      missing.set(state ?? "", entry);
+    }
+  }
+  if (!byState && unplaced > 0) {
+    const entry = missing.get("") ?? { state: null, plants: [], employees: 0 };
+    entry.plants.push("No plant");
+    entry.employees += unplaced;
+    missing.set("", entry);
+  }
+  const sortPlants = <T extends { plants: string[] }>(e: T) => ({ ...e, plants: [...e.plants].sort() });
+  return {
+    establishments: [...found.values()].map(sortPlants).sort((a, b) => a.key.localeCompare(b.key)),
+    unassigned: [...missing.values()].map(sortPlants).sort((a, b) => (a.state ?? "").localeCompare(b.state ?? "")),
+  };
 }

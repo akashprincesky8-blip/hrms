@@ -239,6 +239,7 @@ model Company {
   contractorLicences   ContractorLicence[]
   contractorChallans   ContractorChallan[]
   savedReports         SavedReport[]
+  fineRecoveries       FineRecovery[]
 }
 
 // Platform identities are separate from tenant users and have no tenant access.
@@ -305,11 +306,13 @@ model CompanySettings {
   billingJson   Json?
   biometricJson Json?
 
-  updatedAt       DateTime @updatedAt
+  updatedAt            DateTime @updatedAt
   /// Asset recovery rule: { minServiceMonths, belowServiceBasis, aboveServiceBasis, conditionFactors, maxRecoveryPercent }.
-  assetPolicyJson Json?
+  assetPolicyJson      Json?
   /// Expiry alert lead times in days per kind: { documents, certificates, licences }.
-  alertPolicyJson Json?
+  alertPolicyJson      Json?
+  /// Stage 6: fines cap and suspension subsistence policy (see src/lib/discipline-pay.ts).
+  disciplinePolicyJson Json?
 }
 
 model User {
@@ -408,6 +411,10 @@ model Location {
   userAccess            UserPlantAccess[]
   plantHolidays         PlantHoliday[]
   canteenMeals          CanteenMeal[]
+  /// Stage 6: industry and zone used to pick the published MIN_WAGE row.
+  minWageIndustry       String?
+  minWageZone           String?
+  payslips              Payslip[]
 
   @@unique([companyId, name])
 }
@@ -505,6 +512,10 @@ model Employee {
   assetRecoveries      AssetRecovery[]
   disciplinaryCases    DisciplinaryCase[]
   issuedLetters        IssuedLetter[]
+  /// Stage 6: minimum-wage skill category (UNSKILLED, SEMI_SKILLED, SKILLED, HIGHLY_SKILLED, CLERICAL).
+  skillCategory        String?
+  fineRecoveries       FineRecovery[]
+  incidentsInjured     SafetyIncident[]      @relation("IncidentInjured")
 
   @@unique([companyId, employeeCode])
   @@unique([companyId, email])
@@ -967,8 +978,13 @@ model Payslip {
   salaryHolds         SalaryHold[]
   leaveEncashments    LeaveEncashment[]
   canteenConsumptions CanteenConsumption[]
+  fineRecoveries      FineRecovery[]
+  /// Stage 6: the employee's plant when the slip was calculated; statutory returns group by it.
+  locationId          String?
+  location            Location?            @relation(fields: [locationId], references: [id], onDelete: SetNull)
 
   @@unique([payrollRunId, employeeId])
+  @@index([locationId])
 }
 
 // ---------- Recruitment (module: roadmap phase 2) ----------
@@ -1235,20 +1251,40 @@ model ContractorWorker {
 }
 
 model SafetyIncident {
-  id               String           @id @default(cuid())
-  companyId        String
-  company          Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  locationId       String?
-  location         Location?        @relation(fields: [locationId], references: [id], onDelete: SetNull)
-  employeeId       String?
-  employee         Employee?        @relation("IncidentReporter", fields: [employeeId], references: [id], onDelete: SetNull)
-  type             IncidentType
-  severity         IncidentSeverity @default(LOW)
-  description      String
-  correctiveAction String?
-  status           String           @default("OPEN") // OPEN | INVESTIGATING | CLOSED
-  reportedAt       DateTime         @default(now())
-  closedAt         DateTime?
+  id                  String           @id @default(cuid())
+  companyId           String
+  company             Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  locationId          String?
+  location            Location?        @relation(fields: [locationId], references: [id], onDelete: SetNull)
+  employeeId          String?
+  employee            Employee?        @relation("IncidentReporter", fields: [employeeId], references: [id], onDelete: SetNull)
+  type                IncidentType
+  severity            IncidentSeverity @default(LOW)
+  description         String
+  correctiveAction    String?
+  status              String           @default("OPEN") // OPEN | INVESTIGATING | CLOSED
+  reportedAt          DateTime         @default(now())
+  closedAt            DateTime?
+  incidentNo          String?
+  occurredAt          DateTime?
+  area                String?
+  injuredEmployeeId   String?
+  injuredEmployee     Employee?        @relation("IncidentInjured", fields: [injuredEmployeeId], references: [id], onDelete: SetNull)
+  injuryNature        String?
+  bodyPart            String?
+  lostDays            Int?
+  rootCause           String?
+  actionOwnerId       String?
+  actionDueOn         DateTime?        @db.Date
+  reportable          Boolean          @default(false)
+  authorityReportedOn DateTime?        @db.Date
+  authorityRef        String?
+  createdById         String?
+  closedById          String?
+  updatedAt           DateTime         @default(now()) @updatedAt
+
+  @@unique([companyId, incidentNo])
+  @@index([companyId, status, reportedAt])
 }
 
 model PPEIssue {
@@ -2836,6 +2872,7 @@ model DisciplinaryCase {
   updatedAt         DateTime             @updatedAt
   events            DisciplinaryEvent[]
   appeals           DisciplinaryAppeal[]
+  fineRecoveries    FineRecovery[]
 
   @@unique([companyId, caseNo])
   @@index([employeeId, status])
@@ -3118,4 +3155,27 @@ model ReportSnapshot {
   expiresAt   DateTime
 
   @@index([reportId, generatedAt])
+}
+
+// ---------- Stage 6: gap fixes ----------
+
+/// One fine instalment recovered through a payslip (amount > 0), or a refund
+/// paid back through a payslip after an appeal reduced the fine (amount < 0).
+/// Rows of a draft run are removed with the payslip when the run is
+/// recalculated (cascade).
+model FineRecovery {
+  id         String           @id @default(cuid())
+  companyId  String
+  company    Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  caseId     String
+  case       DisciplinaryCase @relation(fields: [caseId], references: [id], onDelete: Restrict)
+  employeeId String
+  employee   Employee         @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  payslipId  String
+  payslip    Payslip          @relation(fields: [payslipId], references: [id], onDelete: Cascade)
+  amount     Decimal          @db.Decimal(10, 2)
+  createdAt  DateTime         @default(now())
+
+  @@unique([caseId, payslipId])
+  @@index([companyId, employeeId])
 }

@@ -15,7 +15,9 @@ import { maskPan } from "../../_shared";
  *
  *   GET: HR (tax.certificates.manage, in scope) sees any status; the employee
  *   sees their own only once RELEASED. Part A is served by the documents API
- *   (/api/documents?id=…), which already limits employees to their own files.
+ *   (/api/documents?id=…), which limits employees to their own files and
+ *   hides a Part A from its employee until the Form 16 is RELEASED
+ *   (src/lib/form16-visibility.ts).
  *   PATCH (HR):
  *     attach-part-a { documentId, certificateNo }: a PDF already uploaded to
  *       the employee's documents (the TRACES certificate).

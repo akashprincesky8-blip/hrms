@@ -21,8 +21,9 @@ specification.
 
 1. Calculate payroll and have an administrator approve it (run status `LOCKED`).
    A run that is only calculated (`COMPLETED`) is refused with a message.
-2. Generate the return: choose the type, the payroll month and (PT, LWF) the
-   state. Problems are listed per employee:
+2. Generate the return: choose the type, the payroll month, (PT, LWF) the
+   state and, optionally, the establishment (see "Returns per establishment").
+   Problems are listed per employee:
    - **Must fix** (blocking): nothing is stored. Example: PF was deducted but
      the employee has no 12-digit UAN.
    - **Check** (warnings): the file is stored; read them before upload. They
@@ -33,7 +34,7 @@ specification.
    `GENERATED`.
 5. Regenerating a return replaces the current one: the old row becomes
    `SUPERSEDED` in the same transaction (the database allows only one
-   non-superseded return per company, type, period and state). A return that is
+   non-superseded return per company, type, period and scope). A return that is
    already `FILED` or `PAID` is replaced only when you tick "replace filed
    return" and give a reason; that reason is stored on the new return and in the
    audit log. File the revised return on the portal as a correction.
@@ -47,7 +48,80 @@ only, never the file contents.
 
 Users limited to some plants (`UserPlantAccess`) cannot generate or see the
 company-wide PF and ESI returns. They can work with a state's PT/LWF return
-only when every plant of the company in that state is one of theirs.
+only when every plant of the company in that state is one of theirs, and with
+an establishment's return only when every plant carrying that code is theirs.
+
+## Returns per establishment
+
+A company with several plants may be registered under several PF
+establishment codes, ESI employer codes, or PT/LWF registrations (for
+example one Maharashtra PTRC per site). These are set per plant on
+**Settings → Plants** (`Location.pfEstablishmentCode`, `esiEmployerCode`,
+`ptRegistrationNo`, `lwfRegistrationNo`). The portals take one return per
+establishment, so a return can be generated for one code:
+
+- `POST /api/compliance/filings { kind, month, state?, establishment }`. The
+  return then holds only employees whose plant carries that code (for PT and
+  LWF: in the chosen state). The plant is the one **on the payslip**
+  (`Payslip.locationId`, stamped when payroll calculates the run), so an
+  employee who moved plant after the month stays in the old plant's return.
+  Payslips calculated before Stage 6 have no plant; for those the employee's
+  current plant is used, and an employee who moved since is filed under the
+  new plant's code (move them back or file by hand if that is wrong). The
+  same plant decides the state for PT and LWF when payroll did not record
+  one. Without `establishment` the return is whole-company (PF, ESI) or
+  whole-state (PT, LWF) exactly as before.
+- `GET /api/compliance/filings` lists, per kind, the establishments (code,
+  plants, current employees) and the plants **without a code** (plus, for PF
+  and ESI, employees with no plant). The page offers them in the
+  "Establishment" picker.
+- File names carry the code: `ECR_<code>_YYYY-MM.txt`, `ESI_<code>_YYYY-MM.csv`,
+  `PT_<STATE>_<reg>_YYYY-MM.csv`, `LWF_<STATE>_<reg>_YYYY-MM.csv` (`/` in a code
+  becomes `-`). The PT file's first line names the registration. Totals keep
+  `establishment: { code, label, plants }`.
+- An unknown code (no plant has it, or none in the chosen state) is refused
+  with 422, as is a code whose plants have no employee on that payroll.
+
+Plants without a code form an **unassigned** group. It cannot be filed on its
+own: each establishment return carries a warning naming the liable employees
+(PF deducted, ESI covered, PT or LWF deducted) at uncoded plants, who are in no
+establishment's return. Set the code on the plant and generate its return, or
+use the whole-company return.
+
+When the liable employees' plants carry two or more codes, a whole-company or
+whole-state return gets a warning that the portal expects one return per
+establishment. A company whose plants all share one code (or have none) sees
+no change at all: no warning, and the whole-company file is the same as
+before.
+
+**One current return per employee.** A whole-company (or whole-state) return
+and an establishment return of the same kind and period cover the same
+people, so they cannot both be current: generating one supersedes the other
+(several establishment returns at once when a whole-company return is
+generated), with the usual rule that a `FILED` or `PAID` return is replaced
+only with "replace filed return" and a reason. Returns for different codes are
+independent.
+
+**Storage.** `StatutoryFiling` has no establishment column. The scope is kept
+in `StatutoryFiling.state`, which the "one current filing" index
+(`companyId, kind, period, COALESCE(state, '')` where not superseded) already
+covers: the state code, or null, for a whole-company/state return, and
+`<state>#<code>` for an establishment (`#MHBAN0012345` for PF and ESI,
+`MH#27123456789P` for PT). Codes never contain `#`. The API returns the parts as
+`stateCode` and `establishment`. `locationId` is set when exactly one plant
+carries the code.
+
+**Control tower.** The "Returns not filed" tile expects one whole-company PF
+and ESI return and one PT return per state, as before. When a kind is filed
+per establishment for the month (any establishment return of that kind and
+period, and no whole-company/state one), every establishment on that month's
+calculated or approved payroll becomes its own item (`PF ECR: <code>`,
+`PT return (MH): <reg>`), found from the plant on each payslip as above (PF:
+members with a PF deduction; ESI: covered employees; PT: everyone in the
+state). An establishment without a return counts as not generated and worsens
+the tile; employees at plants with no code are named in a note. Plant-
+restricted viewers still see only state PT returns whose plants are all
+theirs.
 
 ## Where the rates come from
 
@@ -110,9 +184,9 @@ of birth (age-58 check skipped); member turns 58 during the month (EPS should
 cover only the days before the birthday — check that line by hand).
 
 Not handled: arrears (the ECR arrear fields are not part of this layout),
-international workers, separate ECRs per establishment code (one ECR per
-company per month; if plants have different PF establishment codes, split the
-file by hand), exits (mark them on the portal).
+international workers, exits (mark them on the portal). For several PF
+establishment codes, generate one ECR per code (see "Returns per
+establishment").
 
 Totals: members, wages, EE share, EPS, difference, employer total, NCP days, and
 — only with a published PF rule — EDLI and admin charges as estimates. The

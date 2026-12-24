@@ -150,7 +150,8 @@ describe("payroll engine stage 3", () => {
     await db.payrollRun.create({ data: { id: "may", companyId: "c", month: "2025-05", status: "COMPLETED" } });
     await db.payslip.create({ data: { payrollRunId: "may", employeeId: "e5", workedDays: 26, paidDays: 26, lopDays: 0, grossEarnings: 20000, totalDeductions: 150, netPay: 19850, componentsJson: { lines: [{ code: "ESI", name: "ESI", type: "DEDUCTION", amount: 150 }] } } });
 
-    // Canteen (two June meals, one May meal already outside the month) and a benefit for e2.
+    // Canteen (two June meals, plus one May meal left unbilled after the May
+    // run completed, billed in June as arrears) and a benefit for e2.
     await db.canteenMeal.create({ data: { id: "meal", companyId: "c", code: "LUNCH", name: "Lunch", employeeRate: 25, effectiveFrom: d("2025-01-01"), status: "APPROVED", createdById: "u" } });
     await db.canteenConsumption.createMany({ data: [
       { id: "cc-1", companyId: "c", employeeId: "e2", date: d("2025-06-04"), mealId: "meal", mealCode: "LUNCH", quantity: 2, rate: 25, amount: 50, createdById: "u" },
@@ -244,12 +245,14 @@ describe("payroll engine stage 3", () => {
   it("adds canteen, benefit and encashment lines and links their rows", async () => {
     const e2 = slip("e2");
     expect(amount(e2, "CANTEEN")).toBe(80);
+    // The May meal was never billed (May's run is COMPLETED): June recovers it as arrears.
+    expect(e2.lines.find((l) => l.code === "CANTEEN_ARREARS")).toMatchObject({ type: "DEDUCTION", amount: 25, name: "Canteen arrears (2025-05)" });
     expect(amount(e2, "BEN_ANHEALTH")).toBe(300);
     expect(e2.employerBenefits).toEqual([expect.objectContaining({ code: "BEN_ANHEALTH", employee: 300, employer: 700, deducted: true })]);
     expect(e2.lines.find((l) => l.code === "LEAVE_ENC")).toMatchObject({ type: "EARNING", amount: 1500 });
     expect(e2.statutory.pfGrossWages).toBe(20000); // encashment is not PF wages
     const slipId = slips.get("e2")!.id;
-    expect((await shared.db.canteenConsumption.findMany({ orderBy: { id: "asc" } })).map((r) => [r.id, r.payslipId])).toEqual([["cc-1", slipId], ["cc-2", slipId], ["cc-may", null]]);
+    expect((await shared.db.canteenConsumption.findMany({ orderBy: { id: "asc" } })).map((r) => [r.id, r.payslipId])).toEqual([["cc-1", slipId], ["cc-2", slipId], ["cc-may", slipId]]);
     expect(await shared.db.leaveEncashment.findUniqueOrThrow({ where: { id: "enc-e2" } })).toMatchObject({ status: "APPLIED", payslipId: slipId });
     expect(await shared.db.leaveEncashment.findUniqueOrThrow({ where: { id: "enc-e3" } })).toMatchObject({ status: "APPROVED", payslipId: null });
     expect(await shared.db.salaryHold.findUniqueOrThrow({ where: { id: "hold-e3" } })).toMatchObject({ payslipId: slips.get("e3")!.id });
@@ -274,7 +277,7 @@ describe("payroll engine stage 3", () => {
   it("discards exactly what the run linked and links it again on recalculation", async () => {
     const response = await call(deleteRun, send("DELETE", `/api/payroll/run?id=${runId}`, { reason: "Recalculate after canteen fix" }));
     expect(response.status, await response.clone().text()).toBe(200);
-    expect((await response.json()).discarded).toMatchObject({ payslips: 7, canteenReleased: 2, encashmentsReleased: 1, holdsReleased: 1, overtimeReleased: 2 });
+    expect((await response.json()).discarded).toMatchObject({ payslips: 7, canteenReleased: 3, encashmentsReleased: 1, holdsReleased: 1, overtimeReleased: 2 });
     expect(await shared.db.canteenConsumption.count({ where: { payslipId: { not: null } } })).toBe(0);
     expect(await shared.db.leaveEncashment.findUniqueOrThrow({ where: { id: "enc-e2" } })).toMatchObject({ status: "APPROVED", payslipId: null });
     expect(await shared.db.salaryHold.findUniqueOrThrow({ where: { id: "hold-e3" } })).toMatchObject({ payslipId: null, status: "HELD" });
@@ -282,8 +285,8 @@ describe("payroll engine stage 3", () => {
     expect(await shared.db.payslip.count({ where: { payrollRunId: "may" } })).toBe(1);
 
     const again = await calculate();
-    expect(again.totalsJson).toMatchObject({ canteenEntriesBilled: 2, leaveEncashmentsApplied: 1, holdsAttached: 1 });
-    expect(await shared.db.canteenConsumption.count({ where: { payslipId: slips.get("e2")!.id } })).toBe(2);
+    expect(again.totalsJson).toMatchObject({ canteenEntriesBilled: 3, leaveEncashmentsApplied: 1, holdsAttached: 1 });
+    expect(await shared.db.canteenConsumption.count({ where: { payslipId: slips.get("e2")!.id } })).toBe(3);
   });
 
   it("leaves held payslips out of the bank payment and their overtime unpaid", async () => {

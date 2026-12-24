@@ -22,6 +22,7 @@ const PAGE_ROLES: [prefix: string, roles: string[]][] = [
   ["/recruitment", ["ADMIN", "HR", "MANAGER"]],
   ["/alerts", ["ADMIN", "HR"]],
   ["/control-tower", ["ADMIN", "HR"]],
+  ["/safety", ["ADMIN", "HR", "MANAGER", "EMPLOYEE"]],
   ["/performance/cycles", ["ADMIN", "HR"]],
   ["/employees", ["ADMIN", "HR", "MANAGER"]],
   ["/reports", ["ADMIN", "HR", "MANAGER"]],

@@ -7,6 +7,7 @@ import { api, post } from "@/lib/client";
 import { Badge, Card, EmptyState, Field, Modal, Spinner } from "@/components/ui";
 import { fmtDate, todayISO } from "@/lib/utils";
 import { statusTone } from "./tone";
+import PayPolicyButton from "./pay-policy";
 
 interface CaseRow {
   id: string; caseNo: string; category: string; incidentDate: string; status: string; statusLabel: string; access: "FULL" | "SUBJECT" | "RAISER";
@@ -49,7 +50,11 @@ export default function DisciplinaryPage() {
           <h1 className="text-xl font-bold text-slate-800">Disciplinary</h1>
           <p className="text-sm text-slate-500">Cases, show-cause notices, decisions and appeals</p>
         </div>
-        {viewer?.canRaise && <button className="btn-primary" onClick={() => setRaising(true)}><Plus size={15} /> Raise a case</button>}
+        <div className="flex flex-wrap gap-2">
+          {/* Fines and suspension pay: shown to ADMIN and HR only (it checks the role itself). */}
+          {viewer?.canManage && <PayPolicyButton />}
+          {viewer?.canRaise && <button className="btn-primary" onClick={() => setRaising(true)}><Plus size={15} /> Raise a case</button>}
+        </div>
       </div>
 
       {error && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}

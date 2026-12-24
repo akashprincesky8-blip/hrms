@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { Prisma, PrismaClient, Role } from "@prisma/client";
 import { writeAudit } from "./audit";
 import { notifyEmployee, notifyUsers, personName } from "./notify";
+import { hiddenFromEmployee } from "./form16-visibility";
 import { permissionScope } from "./permissions";
 import { addCalendarDays } from "./utils";
 
@@ -341,8 +342,11 @@ export async function sendExpiryAlerts(client: SendClient & ReadClient, companyI
           link: "/alerts",
         });
       }
+      // An unreleased Form 16 Part A must not reach its employee, not even as an expiry notice.
+      const hiddenDocs = await hiddenFromEmployee(tx, fresh.filter((i) => i.kind === "DOCUMENT").map((i) => ({ id: i.id, category: i.title })));
       for (const item of fresh) {
         if (!item.employee) continue;
+        if (item.kind === "DOCUMENT" && hiddenDocs.has(item.id)) continue;
         notifications += await notifyEmployee(tx, companyId, item.employee.id, { type: "ALERT", ...ownText(item), link: item.link });
       }
     }

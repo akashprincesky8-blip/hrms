@@ -11,12 +11,19 @@ type Kind = "PF_ECR" | "ESI_RETURN" | "PT_RETURN" | "LWF_RETURN" | "TDS_24Q";
 type Status = "GENERATED" | "FILED" | "PAID" | "SUPERSEDED";
 interface Problem { employeeCode?: string; name?: string; message: string; blocking: boolean }
 interface Filing {
-  id: string; kind: Kind; period: string; state: string | null; fileName: string; fileSha256: string; rowCount: number;
+  /** `state` is the stored scope key; `stateCode` and `establishment` are its parts. */
+  id: string; kind: Kind; period: string; state: string | null; stateCode: string | null; establishment: string | null; fileName: string; fileSha256: string; rowCount: number;
   totalsJson: Record<string, unknown> & { rateSource?: { label: string }; rounding?: string; warnings?: Problem[]; assumptions?: string[] };
   status: Status; challanRef: string | null; challanDate: string | null; amountPaid: string | null; notes: string | null;
   generatedById: string; generatedAt: string; filedById: string | null; filedAt: string | null;
 }
-interface ListResponse { filings: Filing[]; people: Record<string, string>; states: string[]; runs: { month: string; status: string; approvedAt: string | null }[]; allPlants: boolean }
+interface Establishment { key: string; code: string; state: string | null; plants: string[]; employees: number }
+interface Unassigned { state: string | null; plants: string[]; employees: number }
+type GeneratedKind = "PF_ECR" | "ESI_RETURN" | "PT_RETURN" | "LWF_RETURN";
+interface ListResponse {
+  filings: Filing[]; people: Record<string, string>; states: string[]; runs: { month: string; status: string; approvedAt: string | null }[]; allPlants: boolean;
+  establishments?: Record<GeneratedKind, { label: string; establishments: Establishment[]; unassigned: Unassigned[] }>;
+}
 
 const KIND_LABEL: Record<Kind, string> = { PF_ECR: "PF ECR", ESI_RETURN: "ESI contribution", PT_RETURN: "Professional tax", LWF_RETURN: "Labour welfare fund", TDS_24Q: "TDS 24Q" };
 const GENERATED: Kind[] = ["PF_ECR", "ESI_RETURN", "PT_RETURN", "LWF_RETURN"];
@@ -45,6 +52,13 @@ const HELP: Record<string, { upload: string; caution: string }> = {
 };
 
 const stateName = (code: string | null) => (code ? `${STATE_SUGGESTIONS.find((s) => s.code === code)?.name ?? code} (${code})` : "All plants");
+const SHORT_CODE: Record<GeneratedKind, string> = { PF_ECR: "PF code", ESI_RETURN: "ESI code", PT_RETURN: "PT reg.", LWF_RETURN: "LWF reg." };
+/** Where a return applies: state and/or establishment code. */
+function scopeLabel(f: Pick<Filing, "kind" | "stateCode" | "establishment">): string {
+  const parts = [f.stateCode ? stateName(f.stateCode) : null, f.establishment ? `${SHORT_CODE[f.kind as GeneratedKind] ?? "Code"} ${f.establishment}` : null].filter(Boolean);
+  return parts.join(" · ");
+}
+const plantList = (plants: string[]) => (plants.length > 3 ? `${plants.slice(0, 3).join(", ")} +${plants.length - 3}` : plants.join(", "));
 const inr = (v: unknown) => (typeof v === "number" ? `₹${v.toLocaleString("en-IN", { maximumFractionDigits: 2 })}` : "—");
 
 function headline(f: Filing): string {
@@ -71,7 +85,7 @@ export default function StatutoryFilingsPage() {
   const [data, setData] = useState<ListResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [filters, setFilters] = useState({ kind: "", period: "", showSuperseded: false });
-  const [form, setForm] = useState({ kind: "PF_ECR" as Kind, month: "", state: "" });
+  const [form, setForm] = useState({ kind: "PF_ECR" as Kind, month: "", state: "", establishment: "" });
   const [problems, setProblems] = useState<{ title: string; list: Problem[] } | null>(null);
   const [needsSupersede, setNeedsSupersede] = useState<string | null>(null);
   const [reason, setReason] = useState("");
@@ -98,7 +112,10 @@ export default function StatutoryFilingsPage() {
   async function generate(supersedeFiled = false) {
     setBusy(true); setProblems(null);
     try {
-      const body = { kind: form.kind, month: form.month, ...(STATE_KINDS.has(form.kind) ? { state: form.state } : {}), ...(supersedeFiled ? { supersedeFiled: true, reason } : {}) };
+      const body = {
+        kind: form.kind, month: form.month, ...(STATE_KINDS.has(form.kind) ? { state: form.state } : {}),
+        ...(form.establishment ? { establishment: form.establishment } : {}), ...(supersedeFiled ? { supersedeFiled: true, reason } : {}),
+      };
       const res = await fetch("/api/compliance/filings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       const out = await res.json().catch(() => ({ error: "Request failed" })) as { error?: string; errors?: Problem[]; filing?: Filing };
       if (res.status === 409 && /already (filed|paid)/.test(out.error ?? "")) { setNeedsSupersede(out.error!); return; }
@@ -108,7 +125,7 @@ export default function StatutoryFilingsPage() {
         return;
       }
       setNeedsSupersede(null); setReason("");
-      toast.success(`${KIND_LABEL[form.kind]} for ${form.month} generated (${out.filing?.rowCount ?? 0} rows)`);
+      toast.success(`${KIND_LABEL[form.kind]} for ${form.month}${form.establishment ? ` (${form.establishment})` : ""} generated (${out.filing?.rowCount ?? 0} rows)`);
       if (out.errors?.length) setProblems({ title: "Generated. Read these warnings before you upload the file", list: out.errors });
       await load();
     } finally { setBusy(false); }
@@ -136,6 +153,14 @@ export default function StatutoryFilingsPage() {
   }
 
   const help = HELP[form.kind];
+  // Establishments of the chosen return (PT/LWF: within the chosen state).
+  const stateKind = STATE_KINDS.has(form.kind);
+  const estInfo = data?.establishments?.[form.kind as GeneratedKind];
+  const estOptions = (estInfo?.establishments ?? []).filter((e) => !stateKind || e.state === form.state);
+  const unassigned = (estInfo?.unassigned ?? []).filter((u) => !stateKind || u.state === form.state);
+  const unassignedCount = unassigned.reduce((n, u) => n + u.employees, 0);
+  const wholeAllowed = stateKind || data?.allPlants !== false;
+  const pick = (patch: Partial<typeof form>) => { setForm({ ...form, ...patch }); setNeedsSupersede(null); setProblems(null); };
 
   return (
     <div className="space-y-5">
@@ -155,24 +180,33 @@ export default function StatutoryFilingsPage() {
       <Card title="Generate a return" subtitle="Only from a payroll run that has been approved">
         <div className="flex flex-wrap items-end gap-3">
           <Field label="Return">
-            <select className="input w-56" value={form.kind} onChange={(e) => { setForm({ ...form, kind: e.target.value as Kind }); setNeedsSupersede(null); setProblems(null); }}>
+            <select className="input w-56" value={form.kind} onChange={(e) => pick({ kind: e.target.value as Kind, establishment: "" })}>
               {GENERATED.map((k) => <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
             </select>
           </Field>
           <Field label="Payroll month">
             <input type="month" className="input w-44" value={form.month} onChange={(e) => { setForm({ ...form, month: e.target.value }); setNeedsSupersede(null); }} />
           </Field>
-          {STATE_KINDS.has(form.kind) ? (
+          {stateKind && (
             <Field label="State">
-              <select className="input w-56" value={form.state} onChange={(e) => setForm({ ...form, state: e.target.value })}>
+              <select className="input w-56" value={form.state} onChange={(e) => pick({ state: e.target.value, establishment: "" })}>
                 {!data?.states.length && <option value="">No plant has a state</option>}
                 {data?.states.map((s) => <option key={s} value={s}>{stateName(s)}</option>)}
               </select>
             </Field>
-          ) : (
+          )}
+          {estOptions.length > 0 || unassignedCount > 0 ? (
+            <Field label="Establishment" hint={estInfo ? `By the plant's ${estInfo.label}` : undefined}>
+              <select className="input w-72" value={form.establishment} onChange={(e) => pick({ establishment: e.target.value })}>
+                <option value="" disabled={!wholeAllowed}>{stateKind ? "Whole state" : "Whole company"}{wholeAllowed ? "" : " (needs every plant)"}</option>
+                {estOptions.map((e) => <option key={e.key} value={e.code}>{e.code}: {plantList(e.plants)} ({e.employees})</option>)}
+                {unassignedCount > 0 && <option value="__unassigned" disabled>No code: {plantList(unassigned.flatMap((u) => u.plants))} ({unassignedCount}), cannot be filed</option>}
+              </select>
+            </Field>
+          ) : !stateKind && (
             <Field label="Scope"><input className="input w-44" disabled value="Whole company" /></Field>
           )}
-          <button className="btn-primary" disabled={busy || !form.month || (STATE_KINDS.has(form.kind) && !form.state) || (!STATE_KINDS.has(form.kind) && data?.allPlants === false)} onClick={() => void generate()}>
+          <button className="btn-primary" disabled={busy || !form.month || (stateKind && !form.state) || (!form.establishment && !wholeAllowed)} onClick={() => void generate()}>
             {busy ? "Generating…" : "Generate"}
           </button>
         </div>
@@ -180,8 +214,14 @@ export default function StatutoryFilingsPage() {
           {!form.month ? null : !run ? <span className="text-slate-500">No payroll run for {form.month}.</span>
             : run.status === "LOCKED" ? <span className="text-emerald-700">Payroll for {form.month} is approved.</span>
             : <span className="text-amber-700">Payroll for {form.month} is {run.status === "COMPLETED" ? "calculated but not approved" : run.status.toLowerCase()}: approve it before generating returns.</span>}
-          {data?.allPlants === false && !STATE_KINDS.has(form.kind) && <span className="ml-2 text-amber-700">Company-wide returns need access to every plant.</span>}
+          {!wholeAllowed && !form.establishment && <span className="ml-2 text-amber-700">Company-wide returns need access to every plant; choose an establishment whose plants are all yours.</span>}
         </p>
+        {!form.establishment && estOptions.length > 1 && (
+          <p className="mt-1 text-xs text-amber-700">Plants carry {estOptions.length} different {estInfo?.label}s. The portal takes one return per establishment: choose each establishment in turn.</p>
+        )}
+        {unassignedCount > 0 && (estOptions.length > 0 || !!form.establishment) && (
+          <p className="mt-1 text-xs text-amber-700">{unassignedCount} current employee(s) are at plants without a {estInfo?.label} ({plantList(unassigned.flatMap((u) => u.plants))}) and fall in no establishment&apos;s return. Set the code on the plant, or use the {stateKind ? "whole-state" : "whole-company"} return.</p>
+        )}
         {help && (
           <div className="mt-3 space-y-1 rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-600">
             <p><span className="font-medium text-slate-700">Where it goes: </span>{help.upload}</p>
@@ -230,7 +270,7 @@ export default function StatutoryFilingsPage() {
                 <div className="flex flex-wrap items-center gap-2 text-sm">
                   <span className="font-semibold text-slate-800">{KIND_LABEL[f.kind]}</span>
                   <span className="text-slate-600">{f.period}</span>
-                  {f.state && <span className="text-slate-500">{stateName(f.state)}</span>}
+                  {scopeLabel(f) && <span className="text-slate-500">{scopeLabel(f)}</span>}
                   <Badge tone={STATUS_TONE[f.status]}>{STATUS_LABEL[f.status]}</Badge>
                   {!!f.totalsJson.warnings?.length && <Badge tone="amber">{f.totalsJson.warnings.length} warning{f.totalsJson.warnings.length === 1 ? "" : "s"}</Badge>}
                   <span className="text-slate-600">{headline(f)}</span>
@@ -263,7 +303,7 @@ export default function StatutoryFilingsPage() {
         </Card>
       )}
 
-      <Modal open={!!challan} onClose={() => !busy && setChallan(null)} title={challan ? `Record challan: ${KIND_LABEL[challan.filing.kind]} ${challan.filing.period}${challan.filing.state ? ` ${challan.filing.state}` : ""}` : ""}>
+      <Modal open={!!challan} onClose={() => !busy && setChallan(null)} title={challan ? `Record challan: ${KIND_LABEL[challan.filing.kind]} ${challan.filing.period}${scopeLabel(challan.filing) ? ` ${scopeLabel(challan.filing)}` : ""}` : ""}>
         {challan && (
           <div className="space-y-3">
             <p className="text-sm text-slate-600">Enter the payment as shown on the portal&apos;s challan / receipt. The return is then marked paid.</p>

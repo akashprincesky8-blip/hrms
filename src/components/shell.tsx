@@ -6,7 +6,7 @@ import { usePathname, useRouter } from "next/navigation";
 import {
   MapPin, Wallet, Files, MessagesSquare, ListChecks, Scale, Lock, Network, DoorOpen, PencilLine, Fingerprint,
   Layers, TrendingUp, PauseCircle, Coins, HeartPulse, UtensilsCrossed, Calculator, FileSpreadsheet, FileText, FileUp,
-  UserPlus, Target, GraduationCap, Package, Gavel, ShieldCheck, BellRing, ClipboardCheck, Gauge, Table2,
+  UserPlus, Target, GraduationCap, Package, Gavel, ShieldCheck, HardHat, BellRing, ClipboardCheck, Gauge, Table2,
   LayoutDashboard,
   Users,
   Clock,
@@ -58,6 +58,7 @@ const NAV = [
   { group: "Workday", href: "/shifts", label: "Shifts", icon: CalendarRange, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   { group: "Workday", href: "/field", label: "Sites & gate passes", icon: MapPin, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   { group: "Workday", href: "/gate", label: "Visitors & vehicles", icon: ShieldCheck, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
+  { group: "Workday", href: "/safety", label: "Safety incidents", icon: HardHat, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },
   { group: "Pay", href: "/payroll", label: "Payroll", icon: Banknote, roles: ["ADMIN", "HR"] },
   { group: "Pay", href: "/payroll", label: "My payslips", icon: Banknote, roles: ["MANAGER", "EMPLOYEE"] },
   { group: "Pay", href: "/finance", label: "Expenses & advances", icon: Wallet, roles: ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] },

@@ -6,6 +6,9 @@ import { api, post, patch, downloadCsv } from "@/lib/client";
 import { Card, Badge, Spinner, Modal, Field, EmptyState, statusTone } from "@/components/ui";
 import { fmtDate, fmtMoney, todayISO } from "@/lib/utils";
 import { LIFECYCLE_OPTIONS, lifecycleTone } from "../separations/tone";
+import { SKILL_CATEGORIES, SKILL_LABELS } from "@/lib/statutory-rules";
+
+const skillLabel = (value: string | null | undefined) => (value && value in SKILL_LABELS ? SKILL_LABELS[value as keyof typeof SKILL_LABELS] : null);
 
 interface Employee {
   id: string;
@@ -25,6 +28,8 @@ interface Employee {
   location?: { id: string; name: string } | null;
   defaultShift?: { id: string; name: string } | null;
   user?: { role: string; email: string } | null;
+  /** Minimum-wage skill category (UNSKILLED, SEMI_SKILLED, ...); null = not classified. */
+  skillCategory?: string | null;
 }
 
 interface EmployeeDetail extends Employee {
@@ -55,7 +60,7 @@ interface ManagerOption { id: string; employeeCode: string; firstName: string; l
 const EMPTY = {
   firstName: "", lastName: "", email: "", phone: "", employeeCode: "", dateOfJoining: "",
   departmentId: "", designationId: "", locationId: "", defaultShiftId: "",
-  employmentType: "PERMANENT", baseSalary: 0, createLogin: true,
+  employmentType: "PERMANENT", baseSalary: 0, skillCategory: "", createLogin: true,
 };
 // Edited only from the Edit dialog (the list does not carry them).
 const EMPTY_EXTRA = {
@@ -157,7 +162,7 @@ export default function EmployeesPage() {
       firstName: f.firstName, lastName: f.lastName, phone: f.phone,
       departmentId: f.departmentId || null, designationId: f.designationId || null,
       locationId: f.locationId || null, defaultShiftId: f.defaultShiftId || null,
-      employmentType: f.employmentType, baseSalary: Number(f.baseSalary), status,
+      employmentType: f.employmentType, baseSalary: Number(f.baseSalary), status, skillCategory: f.skillCategory || null,
       managerId: x.managerId || null, gender: x.gender || undefined, dateOfBirth: x.dateOfBirth || undefined,
       bankName: x.bankName, bankAccount: x.bankAccount, bankIfsc: x.bankIfsc,
       panNumber: x.panNumber, uanNumber: x.uanNumber, pfNumber: x.pfNumber, esiNumber: x.esiNumber,
@@ -172,7 +177,7 @@ export default function EmployeesPage() {
       employeeCode: e.employeeCode, dateOfJoining: e.dateOfJoining?.slice(0, 10) ?? "",
       departmentId: e.department?.id ?? "", designationId: e.designation?.id ?? "",
       locationId: e.location?.id ?? "", defaultShiftId: e.defaultShift?.id ?? "",
-      employmentType: e.employmentType, baseSalary: Number(e.baseSalary), createLogin: false,
+      employmentType: e.employmentType, baseSalary: Number(e.baseSalary), skillCategory: e.skillCategory ?? "", createLogin: false,
     };
     setForm(base);
     setEditStatus(e.status);
@@ -218,7 +223,7 @@ export default function EmployeesPage() {
   async function saveAdd() {
     setMsg(null);
     try {
-      const result = await post<{ temporaryPassword?: string }>("/api/employees", { ...form, baseSalary: Number(form.baseSalary) });
+      const result = await post<{ temporaryPassword?: string }>("/api/employees", { ...form, baseSalary: Number(form.baseSalary), skillCategory: form.skillCategory || undefined });
       setAddOpen(false);
       if (result.temporaryPassword) {
         setCopied(false);
@@ -332,6 +337,12 @@ export default function EmployeesPage() {
         <Field label="Employment type">
           <select className="input" value={form.employmentType} onChange={(e) => setForm({ ...form, employmentType: e.target.value })}>
             {["PERMANENT", "CONTRACT", "INTERN", "TRAINEE"].map((t) => <option key={t} value={t}>{t}</option>)}
+          </select>
+        </Field>
+        <Field label="Skill category (minimum wage)" hint="Matched with the plant's industry and zone in the published minimum-wage rule">
+          <select className="input" value={form.skillCategory} onChange={(e) => setForm({ ...form, skillCategory: e.target.value })}>
+            <option value="">Not set</option>
+            {SKILL_CATEGORIES.map((c) => <option key={c} value={c}>{SKILL_LABELS[c]}</option>)}
           </select>
         </Field>
         <Field label="Monthly basic (from this month)"><input type="number" min={0} inputMode="numeric" placeholder="e.g. 25000" className="input" value={form.baseSalary || ""} onChange={(e) => setForm({ ...form, baseSalary: Number(e.target.value) })} /></Field>
@@ -542,6 +553,7 @@ export default function EmployeesPage() {
               <p className="text-slate-500">Designation: <b className="text-slate-700">{detail.designation?.title ?? "—"}</b></p>
               <p className="text-slate-500">Location: <b className="text-slate-700">{detail.location?.name ?? "—"}</b></p>
               <p className="text-slate-500">Shift: <b className="text-slate-700">{detail.defaultShift?.name ?? "—"}</b></p>
+              <p className="text-slate-500">Skill category: <b className="text-slate-700">{skillLabel(detail.skillCategory) ?? "—"}</b></p>
               <p className="text-slate-500">Manager: <b className="text-slate-700">{detail.manager ? `${detail.manager.firstName} ${detail.manager.lastName}` : "—"}</b></p>
               {canEdit && <p className="text-slate-500">Monthly basic: <b className="text-slate-700">{fmtMoney(detail.baseSalary)}</b></p>}
               <p className="text-slate-500">Notice period: <b className="text-slate-700">{detail.noticePeriodDays != null ? `${detail.noticePeriodDays} days` : "—"}</b></p>

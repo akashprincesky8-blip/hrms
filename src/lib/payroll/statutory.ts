@@ -86,7 +86,8 @@ export interface EmployeeStatutory {
   input: StatutoryInput;
   /** Employer-side overrides for employerCosts(). */
   employer: { pf?: { employerRate: number; wageCeiling: number; ceilingApplies: boolean }; esi?: { employerRate: number; grossCeiling: number; continuing: boolean }; ptFromRule: boolean; lwfRule: boolean };
-  minWage: { checked: false; source: StatutorySource; reason: string } | null;
+  /** Published MIN_WAGE rule of the plant's state; the check itself is src/lib/min-wage.ts. */
+  minWageRule: Resolved<"MIN_WAGE"> | null;
 }
 
 /**
@@ -122,11 +123,5 @@ export function employeeStatutory(book: StatutoryBook, input: { state: string | 
       employer.lwfRule = true;
     }
   }
-  const minWage = state ? book.rule("MIN_WAGE", state) : null;
-  return {
-    input: out, employer,
-    // Employees carry no industry, zone or skill category, so the notified
-    // row cannot be chosen; the check is recorded as not done, never guessed.
-    minWage: minWage ? { checked: false, source: minWage.source, reason: "Employee has no industry, zone or skill category to match a minimum-wage row" } : null,
-  };
+  return { input: out, employer, minWageRule: state ? book.rule("MIN_WAGE", state) : null };
 }
