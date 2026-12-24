@@ -98,7 +98,14 @@ describe("payroll period guard concurrency", () => {
       await w2.query(`UPDATE AttendanceRecord SET notes = 'two' WHERE id = 'w2'`);
       let claimed = false;
       const claim = client.query(`INSERT INTO PayrollRun (id,companyId,month,status,updatedAt) VALUES ('oct','c','2025-10','PROCESSING',now())`).then(() => { claimed = true; });
-      expect(await waitForLockWait(observer, client.threadId)).toBe(true);
+      if (!(await waitForLockWait(observer, client.threadId))) {
+        // Say why: did the claim finish without waiting, or wait on something
+        // other than an InnoDB row lock?
+        const proc = await observer.query("SELECT STATE, INFO, TIME FROM information_schema.PROCESSLIST WHERE ID = ?", [client.threadId]);
+        const trx = await observer.query("SELECT trx_mysql_thread_id, trx_state, trx_query FROM information_schema.INNODB_TRX");
+        const locks = await observer.query("SELECT OBJECT_NAME, LOCK_TYPE, LOCK_MODE, LOCK_STATUS, LOCK_DATA, THREAD_ID FROM performance_schema.data_locks WHERE OBJECT_SCHEMA = DATABASE()");
+        throw new Error(`claim did not wait: claimed=${claimed} process=${JSON.stringify(proc.rows)} trx=${JSON.stringify(trx.rows)} locks=${JSON.stringify(locks.rows)}`);
+      }
       await w1.query("COMMIT");
       await observer.query("SELECT SLEEP(0.2)");
       expect(claimed).toBe(false); // the second writer still holds the month
