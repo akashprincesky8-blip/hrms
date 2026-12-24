@@ -343,6 +343,7 @@ export default function BiometricsPanel({ canManage }: { canManage: boolean }) {
                 <tr>
                   <th className="py-2">Device</th>
                   <th className="py-2">Location</th>
+                  <th className="py-2">Records</th>
                   <th className="py-2">Face</th>
                   <th className="py-2">Buddy</th>
                   <th className="py-2">Last seen</th>
@@ -359,6 +360,11 @@ export default function BiometricsPanel({ canManage }: { canManage: boolean }) {
                     <td className="py-2 text-slate-600">
                       {d.locationName ?? "—"}
                       {d.latitude != null && <span className="block text-[11px] text-slate-400">{d.radius} m geofence</span>}
+                    </td>
+                    <td className="py-2">
+                      <Badge tone={d.direction === "IN" ? "green" : d.direction === "OUT" ? "red" : "slate"}>
+                        {d.direction === "IN" ? "check-in only" : d.direction === "OUT" ? "check-out only" : "in & out"}
+                      </Badge>
                     </td>
                     <td className="py-2">
                       <button disabled={!canManage} onClick={() => void toggleDevice(d, "requireFace")}>
@@ -468,11 +474,11 @@ export default function BiometricsPanel({ canManage }: { canManage: boolean }) {
                 ))}
               </select>
             </Field>
-            <Field label="Direction" hint="A gate reader fixed to IN or OUT overrides what the machine sends">
+            <Field label="Direction" hint="Face phone: IN only = the check-in phone, OUT only = the check-out phone. A machine fixed to IN or OUT overrides what it sends.">
               <select className="input" value={form.direction} onChange={(e) => setForm({ ...form, direction: e.target.value as "IN" | "OUT" | "BOTH" })}>
                 <option value="BOTH">Both (IN and OUT)</option>
-                <option value="IN">IN only</option>
-                <option value="OUT">OUT only</option>
+                <option value="IN">IN only (check-in phone)</option>
+                <option value="OUT">OUT only (check-out phone)</option>
               </select>
             </Field>
           </div>
