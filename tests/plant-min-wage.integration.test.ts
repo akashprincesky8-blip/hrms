@@ -1,12 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
-import { PrismaPg } from "@prisma/adapter-pg";
-import EmbeddedPostgres from "embedded-postgres";
-import { createRequire } from "node:module";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:net";
+import { startTestDb, type TestDb, type SqlClient } from "./helpers/test-db";
 
 /**
  * A plant's minimum-wage industry and zone through the locations API, and the
@@ -31,30 +25,19 @@ const as = (role: string, sub: string, companyId = "c") => Object.assign(shared,
 const row = (industry: string, zone: string, skillCategory: string) => ({ industry, zone, skillCategory, basicPerMonth: 12000, vdaPerMonth: 1000, basicPerDay: null, vdaPerDay: null });
 
 describe("plant minimum-wage master", () => {
-  let pg: EmbeddedPostgres;
-  let dir: string;
-  let client: ReturnType<EmbeddedPostgres["getPgClient"]>;
+  let t: TestDb;
+  let client: SqlClient;
 
   beforeAll(async () => {
-    const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as { port: number }).port;
-    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-    dir = await mkdtemp(join(tmpdir(), "hrms-plant-wage-test-"));
-    pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: true, autoRehydrateSymlinks: true, onLog: () => {}, onError: () => {} });
-    await pg.initialise(); await pg.start();
-    client = pg.getPgClient(); await client.connect();
-    const root = join(process.cwd(), "prisma/migrations");
-    for (const name of (await readdir(root)).filter((n) => /^\d/.test(n)).sort()) await client.query(await readFile(join(root, name, "migration.sql"), "utf8"));
+    t = await startTestDb("plant-min-wage");
+    client = await t.connect();
     await client.query(`
-      INSERT INTO "Company" (id,name,code,"updatedAt") VALUES ('c','Company','C',now()),('c2','Other Co','C2',now());
-      INSERT INTO "Location" (id,"companyId",name,code) VALUES ('L1','c','Plant A','PA');
-      INSERT INTO "User" (id,email,"passwordHash",role,"companyId","updatedAt") VALUES
+      INSERT INTO Company (id,name,code,updatedAt) VALUES ('c','Company','C',now()),('c2','Other Co','C2',now());
+      INSERT INTO Location (id,companyId,name,code) VALUES ('L1','c','Plant A','PA');
+      INSERT INTO User (id,email,passwordHash,role,companyId,updatedAt) VALUES
         ('u-admin','admin@example.test','x','ADMIN','c',now()),('u-hr','hr@example.test','x','HR','c',now()),
         ('u-emp','emp@example.test','x','EMPLOYEE','c',now()),('u-admin2','admin2@example.test','x','ADMIN','c2',now());`);
-    const require = createRequire(import.meta.url);
-    const generated = require(join(process.cwd(), "node_modules/.prisma/route-test-client")) as { PrismaClient: new (options: unknown) => PrismaClient };
-    shared.db = new generated.PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:test@localhost:${port}/postgres` }) });
+    shared.db = t.db;
 
     const base = { kind: "MIN_WAGE", state: "MH", sourceRef: "Notification MW-1 dated 2026-01-01", createdById: "u-admin" };
     await shared.db.statutoryRule.createMany({ data: [
@@ -68,8 +51,7 @@ describe("plant minimum-wage master", () => {
   }, 120_000);
 
   afterAll(async () => {
-    await shared.db?.$disconnect(); await client?.end(); await pg?.stop();
-    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }).catch(() => {});
+    await t?.stop();
   }, 120_000);
 
   it("saves the industry and zone on create, trimmed, and returns them in the list", async () => {

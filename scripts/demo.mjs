@@ -1,12 +1,17 @@
 /**
  * Nypun HRMS zero-setup demo
- * Boots an embedded PostgreSQL, pushes the schema, seeds a demo
- * manufacturing company with 30 days of attendance data, and starts
- * the Next.js dev server. No Docker or external database needed.
+ * Uses a local MySQL server (8.0.16+): creates the demo database if it is
+ * missing, applies the migrations, seeds a demo manufacturing company with
+ * 30 days of attendance data, and starts Next.js.
  *
  *   npm run demo              # next dev (hot reload)
  *   npm run demo -- --prod    # next build + next start (fast; for demos/recordings)
  *   npm run demo -- --prod --skip-build   # next start on an existing build (CI)
+ *
+ * DATABASE_URL defaults to mysql://root:root@127.0.0.1:3306/hrms_demo. Only
+ * that URL's database is created (CREATE DATABASE IF NOT EXISTS); nothing
+ * else on the server is touched. The demo seed wipes and re-creates its own
+ * demo rows, so point it at a throwaway database.
  */
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -29,40 +34,46 @@ function binArgs(pkg, args) {
   return [path.join(path.dirname(require.resolve(`${pkg}/package.json`)), rel), ...args];
 }
 
-function ensureEmbeddedPostgres() {
+const DEFAULT_DATABASE_URL = "mysql://root:root@127.0.0.1:3306/hrms_demo";
+
+/** Create the URL's database if it does not exist yet (nothing else). */
+async function ensureDatabase(databaseUrl) {
+  let mysql;
   try {
-    return require("embedded-postgres").default;
+    mysql = require("mysql2/promise");
   } catch {
-    console.error("embedded-postgres is missing. Run npm ci before npm run demo.");
+    console.error("mysql2 is missing. Run npm ci before npm run demo.");
     process.exit(1);
   }
+  const url = new URL(databaseUrl);
+  if (url.protocol !== "mysql:") {
+    console.error(`DATABASE_URL must be a mysql:// URL (got ${url.protocol}//).`);
+    process.exit(1);
+  }
+  const database = decodeURIComponent(url.pathname.replace(/^\//, ""));
+  if (!/^[A-Za-z0-9_]{1,64}$/.test(database)) {
+    console.error(`DATABASE_URL needs a database name of letters, digits and _ (got "${database}").`);
+    process.exit(1);
+  }
+  const server = new URL(url);
+  server.pathname = "/";
+  const connection = await mysql.createConnection({ uri: server.toString() }).catch((error) => {
+    console.error(`Cannot reach MySQL at ${url.hostname}:${url.port || 3306} (${error.code || error.message}). Start MySQL 8.0.16+ or set DATABASE_URL.`);
+    process.exit(1);
+  });
+  try {
+    await connection.query(`CREATE DATABASE IF NOT EXISTS \`${database}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
+  } finally {
+    await connection.end();
+  }
+  return database;
 }
 
 async function main() {
-  const EmbeddedPostgres = ensureEmbeddedPostgres();
-  const dataDir = path.join(root, ".embedded-pg", "data");
-
-  const pg = new EmbeddedPostgres({
-    databaseDir: dataDir,
-    user: "nupurhrms",
-    password: "nupurhrms",
-    port: 55432,
-    persistent: true,
-  });
-
-  if (!fs.existsSync(dataDir)) {
-    console.log("🗄  Initialising embedded PostgreSQL...");
-    await pg.initialise();
-  }
-  await pg.start();
-  try {
-    await pg.createDatabase("nupurhrms");
-  } catch {
-    /* already exists */
-  }
-  console.log("✅ Embedded PostgreSQL running on port 55432");
-
-  process.env.DATABASE_URL = "postgresql://nupurhrms:nupurhrms@localhost:55432/nupurhrms?schema=public";
+  process.env.DATABASE_URL ||= DEFAULT_DATABASE_URL;
+  const database = await ensureDatabase(process.env.DATABASE_URL);
+  const where = new URL(process.env.DATABASE_URL);
+  console.log(`✅ MySQL database "${database}" ready on ${where.hostname}:${where.port || 3306}`);
   process.env.SESSION_SECRET ||= "demo-secret-not-for-production";
 
   // Install scripts may be skipped (npm allowScripts / --ignore-scripts), so
@@ -76,7 +87,6 @@ async function main() {
     const generated = fs.existsSync(path.join(root, "node_modules", ".prisma", "client", "index.js"));
     if (!generated) {
       if (generate.error) console.error(generate.error);
-      await pg.stop();
       process.exit(generate.status ?? 1);
     }
     console.warn("⚠  Could not regenerate the Prisma client (another server is probably running) — using the existing one.");
@@ -86,7 +96,6 @@ async function main() {
   const migrate = spawnSync(process.execPath, binArgs("prisma", ["migrate", "deploy"]), { stdio: "inherit", cwd: root, env: process.env });
   if (migrate.status !== 0) {
     if (migrate.error) console.error(migrate.error);
-    await pg.stop();
     process.exit(migrate.status ?? 1);
   }
 
@@ -105,7 +114,6 @@ async function main() {
   const seed = spawnSync(process.execPath, binArgs("tsx", ["prisma/seed.ts"]), { stdio: "inherit", cwd: root, env: process.env });
   if (seed.status !== 0) {
     if (seed.error) console.error(seed.error);
-    await pg.stop();
     process.exit(seed.status ?? 1);
   }
 
@@ -120,10 +128,7 @@ async function main() {
   if (prod && !skipBuild) {
     console.log("🏗  Building a production bundle (npm run demo -- --prod)...");
     const build = spawnSync(process.execPath, binArgs("next", ["build"]), { stdio: "inherit", cwd: root, env: { ...process.env, NODE_ENV: "production" } });
-    if (build.status !== 0) {
-      await pg.stop();
-      process.exit(build.status ?? 1);
-    }
+    if (build.status !== 0) process.exit(build.status ?? 1);
   }
   // Production mode refuses short/default session secrets, so a prod demo
   // gets a random per-run secret (sessions reset when the demo restarts).
@@ -147,13 +152,11 @@ async function main() {
 
   const shutdown = () => {
     dev.kill();
-    pg.stop().finally(() => process.exit(0));
+    process.exit(0);
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
-  dev.on("exit", (code) => {
-    pg.stop().finally(() => process.exit(code ?? 0));
-  });
+  dev.on("exit", (code) => process.exit(code ?? 0));
 }
 
 main().catch((err) => {

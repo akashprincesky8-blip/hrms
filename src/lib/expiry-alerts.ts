@@ -5,6 +5,7 @@ import { notifyEmployee, notifyUsers, personName } from "./notify";
 import { hiddenFromEmployee } from "./form16-visibility";
 import { permissionScope } from "./permissions";
 import { addCalendarDays } from "./utils";
+import { lockKey } from "./db-lock";
 
 /**
  * Expiry alerts: one list of everything that lapses, from four sources.
@@ -297,7 +298,7 @@ async function claim(tx: Tx, companyId: string, item: ExpiryItem, on: Date): Pro
     return (await tx.contractorLicence.updateMany({ where: { id: item.id, companyId, ...notCovered }, data: { alertedAt: on } })).count === 1;
   }
   const seen = await tx.auditLog.findFirst({
-    where: { companyId, action: "EXPIRY_ALERT_SENT", entity: item.kind === "DOCUMENT" ? "Document" : "EmployeeSkill", entityId: item.id, metaJson: { path: ["key"], equals: item.key } },
+    where: { companyId, action: "EXPIRY_ALERT_SENT", entity: item.kind === "DOCUMENT" ? "Document" : "EmployeeSkill", entityId: item.id, metaJson: { path: "$.key", equals: item.key } },
     select: { id: true },
   });
   return !seen;
@@ -316,7 +317,7 @@ export interface AlertRunResult { items: number; alerted: number; notifications:
 export async function sendExpiryAlerts(client: SendClient & ReadClient, companyId: string, onDate: Date): Promise<AlertRunResult> {
   const on = dayOf(onDate);
   return client.$transaction(async (tx) => {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`expiry-alerts:${companyId}`}))`;
+    await lockKey(tx, `expiry-alerts:${companyId}`);
     const items = await collectExpiries(tx, companyId, { on });
     const fresh: ExpiryItem[] = [];
     for (const item of items) {

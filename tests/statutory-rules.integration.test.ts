@@ -1,12 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
-import { PrismaPg } from "@prisma/adapter-pg";
-import EmbeddedPostgres from "embedded-postgres";
-import { createRequire } from "node:module";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:net";
+import { startTestDb, type TestDb, type SqlClient } from "./helpers/test-db";
 
 const shared = vi.hoisted(() => ({ db: null as unknown as PrismaClient, role: "ADMIN", sub: "maker", companyId: "c" }));
 vi.mock("@/lib/db", () => ({ get db() { return shared.db; } }));
@@ -40,32 +34,20 @@ async function publishRule(body: Record<string, unknown>) {
 }
 
 describe("statutory rule master (database)", () => {
-  let pg: EmbeddedPostgres;
-  let dir: string;
-  let client: ReturnType<EmbeddedPostgres["getPgClient"]>;
+  let t: TestDb;
+  let client: SqlClient;
 
   beforeAll(async () => {
-    const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as { port: number }).port;
-    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-    dir = await mkdtemp(join(tmpdir(), "hrms-statutory-test-"));
-    pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: true, autoRehydrateSymlinks: true, onLog: () => {}, onError: () => {} });
-    await pg.initialise(); await pg.start();
-    client = pg.getPgClient(); await client.connect();
-    const root = join(process.cwd(), "prisma/migrations");
-    for (const name of (await readdir(root)).filter((n) => /^\d/.test(n)).sort()) await client.query(await readFile(join(root, name, "migration.sql"), "utf8"));
-    await client.query(`INSERT INTO "Company" (id,name,code,"updatedAt") VALUES ('c','Company','C',now()), ('other','Other','O',now())`);
-    const require = createRequire(import.meta.url);
-    const generated = require(join(process.cwd(), "node_modules/.prisma/route-test-client")) as { PrismaClient: new (options: unknown) => PrismaClient };
-    shared.db = new generated.PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:test@localhost:${port}/postgres` }) });
+    t = await startTestDb("statutory-rules");
+    client = await t.connect();
+    await client.query(`INSERT INTO Company (id,name,code,updatedAt) VALUES ('c','Company','C',now()), ('other','Other','O',now())`);
+    shared.db = t.db;
   }, 120_000);
 
   beforeEach(() => as("maker", "HR"));
 
   afterAll(async () => {
-    await shared.db?.$disconnect(); await client?.end(); await pg?.stop();
-    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }).catch(() => {});
+    await t?.stop();
   }, 120_000);
 
   it("runs the maker-checker flow with audited transitions", async () => {
@@ -120,15 +102,15 @@ describe("statutory rule master (database)", () => {
     const res = await publishRule({ kind: "PT", state: "GJ", effectiveFrom: "2030-01-01", payload: pt });
     expect(res.status).toBe(200);
     const id = res.body.rule.id;
-    await expect(client.query(`UPDATE "StatutoryRule" SET "payloadJson"='{"slabs":[]}' WHERE id=$1`, [id])).rejects.toThrow(/immutable/);
-    await expect(client.query(`UPDATE "StatutoryRule" SET "effectiveFrom"='2029-01-01' WHERE id=$1`, [id])).rejects.toThrow(/immutable/);
-    await expect(client.query(`UPDATE "StatutoryRule" SET "sourceRef"='changed' WHERE id=$1`, [id])).rejects.toThrow(/immutable/);
-    await expect(client.query(`UPDATE "StatutoryRule" SET status='DRAFT' WHERE id=$1`, [id])).rejects.toThrow(/immutable/);
-    await expect(client.query(`DELETE FROM "StatutoryRule" WHERE id=$1`, [id])).rejects.toThrow(/cannot be deleted/);
+    await expect(client.query(`UPDATE StatutoryRule SET payloadJson='{"slabs":[]}' WHERE id=?`, [id])).rejects.toThrow(/immutable/);
+    await expect(client.query(`UPDATE StatutoryRule SET effectiveFrom='2029-01-01' WHERE id=?`, [id])).rejects.toThrow(/immutable/);
+    await expect(client.query(`UPDATE StatutoryRule SET sourceRef='changed' WHERE id=?`, [id])).rejects.toThrow(/immutable/);
+    await expect(client.query(`UPDATE StatutoryRule SET status='DRAFT' WHERE id=?`, [id])).rejects.toThrow(/immutable/);
+    await expect(client.query(`DELETE FROM StatutoryRule WHERE id=?`, [id])).rejects.toThrow(/cannot be deleted/);
     // Retiring is the one allowed change, and it is final.
     expect((await act({ action: "retire", id, reason: "Entered for the wrong state" })).status).toBe(200);
-    await expect(client.query(`UPDATE "StatutoryRule" SET status='PUBLISHED' WHERE id=$1`, [id])).rejects.toThrow(/cannot be reopened/);
-    await expect(client.query(`DELETE FROM "StatutoryRule" WHERE id=$1`, [id])).rejects.toThrow(/cannot be deleted/);
+    await expect(client.query(`UPDATE StatutoryRule SET status='PUBLISHED' WHERE id=?`, [id])).rejects.toThrow(/cannot be reopened/);
+    await expect(client.query(`DELETE FROM StatutoryRule WHERE id=?`, [id])).rejects.toThrow(/cannot be deleted/);
     const audit = await shared.db.auditLog.findFirst({ where: { entityId: id, action: "STATUTORY_RULE_RETIRED" } });
     expect(audit?.metaJson).toMatchObject({ reason: "Entered for the wrong state", old: { status: "PUBLISHED" }, new: { status: "RETIRED" } });
   });
@@ -177,14 +159,14 @@ describe("statutory rule master (database)", () => {
   });
 
   it("refuses a backdated publish or retirement inside a processed payroll month", async () => {
-    await client.query(`INSERT INTO "PayrollRun" (id,"companyId",month,status,"updatedAt") VALUES ('locked','c','2030-03','LOCKED',now()), ('done','c','2030-05','COMPLETED',now()), ('draft','c','2030-08','DRAFT',now())`);
+    await client.query(`INSERT INTO PayrollRun (id,companyId,month,status,updatedAt) VALUES ('locked','c','2030-03','LOCKED',now()), ('done','c','2030-05','COMPLETED',now()), ('draft','c','2030-08','DRAFT',now())`);
     const res = await publishRule({ kind: "LWF", state: "MH", effectiveFrom: "2030-03-15", payload: { employeeAmount: 1, employerAmount: 2, frequency: "YEARLY", deductionMonths: [12], wageCeiling: null } });
     expect(res.status).toBe(409);
     expect(res.body.error).toMatch(/2030-03 \(locked\), 2030-05 \(completed\)/);
     // Starting after the last processed month is fine; a DRAFT payroll does not block.
     const ok = await publishRule({ kind: "LWF", state: "MH", effectiveFrom: "2030-06-01", payload: { employeeAmount: 1, employerAmount: 2, frequency: "YEARLY", deductionMonths: [12], wageCeiling: null } });
     expect(ok.status).toBe(200);
-    await client.query(`UPDATE "PayrollRun" SET status='COMPLETED' WHERE id='draft'`);
+    await client.query(`UPDATE PayrollRun SET status='COMPLETED' WHERE id='draft'`);
     const retire = await act({ action: "retire", id: ok.body.rule.id, reason: "Withdrawn by the state" });
     expect(retire.status).toBe(409);
     expect(retire.body.error).toMatch(/2030-08 \(completed\)/);

@@ -16,6 +16,14 @@ import { applicationWhere, recruitViewer, STAGES } from "./recruitment";
 import { addCalendarDays, DATE_ONLY_RE, MONTH_RE, minutesInTimeZone, parseDateOnly, todayISO, zonedDateTimeToUtc } from "./utils";
 
 /**
+ * SavedReport.sharedRoles / recipientIds are JSON arrays of strings (MySQL has
+ * no scalar lists). Anything else stored there reads as an empty list.
+ */
+export function jsonStringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+}
+
+/**
  * Report builder: a registry of datasets a user may report on, and the engine
  * that turns a saved or ad-hoc configuration into rows or CSV.
  *
@@ -782,11 +790,11 @@ function filterWhere(def: FilterDef, op: FilterOp, value: NormalValue, tz: strin
     return whereAt(path, cond);
   }
   switch (op) {
-    case "eq": return whereAt(path, def.type === "string" ? { equals: value, mode: "insensitive" } : { equals: value });
+    case "eq": return whereAt(path, { equals: value }); // string columns compare case-insensitively (MySQL collation)
     case "in": return whereAt(path, { in: value });
     case "gte": return whereAt(path, { gte: value });
     case "lte": return whereAt(path, { lte: value });
-    case "contains": return whereAt(path, { contains: value, mode: "insensitive" });
+    case "contains": return whereAt(path, { contains: value });
     default: throw new Error(`Unsupported filter operator ${op}`);
   }
 }

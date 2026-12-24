@@ -63,7 +63,7 @@ export async function swappableDays(client: Client, companyId: string, requester
 
 async function loadSwap(tx: Tx, request: ApprovalRequest) {
   if (request.entityType !== SWAP_ENTITY) throw new ApiError(400, "This approval is not a shift swap");
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "ShiftSwapRequest" WHERE id = ${request.entityId} AND "companyId" = ${request.companyId} FOR UPDATE`;
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM ShiftSwapRequest WHERE id = ${request.entityId} AND companyId = ${request.companyId} FOR UPDATE`;
   if (!rows.length) throw new ApiError(404, "Shift swap request not found");
   const swap = await tx.shiftSwapRequest.findUniqueOrThrow({
     where: { id: request.entityId },
@@ -102,7 +102,7 @@ export const shiftSwapHandler: ApprovalHandler = {
     if (await isDateInLockedPayroll(request.companyId, swap.date)) throw new ApiError(409, PAYROLL_LOCKED_MESSAGE);
     // Serialise roster writes for both people (same order everywhere).
     for (const id of [swap.requesterId, swap.targetId].sort()) {
-      await tx.$queryRaw`SELECT id FROM "Employee" WHERE id = ${id} AND "companyId" = ${request.companyId} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM Employee WHERE id = ${id} AND companyId = ${request.companyId} FOR UPDATE`;
     }
     const { mine, theirs } = await swappableDays(tx, request.companyId, swap.requester, swap.target, swap.date);
     if (mine.shift!.id !== swap.fromShiftTypeId || theirs.shift!.id !== swap.toShiftTypeId) {

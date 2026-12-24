@@ -8,6 +8,7 @@ import {
 } from "@/lib/assets";
 import { companyDay } from "@/lib/lifecycle";
 import { permissionScope, requirePermission } from "@/lib/permissions";
+import { lockKey } from "@/lib/db-lock";
 
 const day = (value: string) => new Date(`${value}T00:00:00.000Z`);
 
@@ -28,7 +29,7 @@ export const GET = handle(async (req) => {
     AND: [
       await assetWhere(session, viewScope),
       ...(status && (ASSET_STATUSES as readonly string[]).includes(status) ? [{ status }] : []),
-      ...(q ? [{ OR: [{ name: { contains: q, mode: "insensitive" as const } }, { assetTag: { contains: q, mode: "insensitive" as const } }, { serialNumber: { contains: q, mode: "insensitive" as const } }, { category: { contains: q, mode: "insensitive" as const } }] }] : []),
+      ...(q ? [{ OR: [{ name: { contains: q } }, { assetTag: { contains: q } }, { serialNumber: { contains: q } }, { category: { contains: q } }] }] : []),
     ],
   };
   const [rows, today, { policy, source }] = await Promise.all([
@@ -90,8 +91,8 @@ export const POST = handle(async (req) => {
   }
   const asset = await db.$transaction(async (tx) => {
     if (d.assetTag) {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`asset-tag:${session.companyId}`}))`;
-      if (await tx.asset.count({ where: { companyId: session.companyId, assetTag: { equals: d.assetTag, mode: "insensitive" } } }))
+      await lockKey(tx, `asset-tag:${session.companyId}`);
+      if (await tx.asset.count({ where: { companyId: session.companyId, assetTag: { equals: d.assetTag } } }))
         throw new ApiError(409, "That asset tag is already in use");
     }
     const created = await tx.asset.create({

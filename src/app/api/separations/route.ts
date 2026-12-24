@@ -34,7 +34,7 @@ export const GET = handle(async (req) => {
     AND: [
       await visibleEmployees(session),
       ...(locationId ? [{ locationId }] : []),
-      ...(q ? [{ OR: [{ firstName: { contains: q, mode: "insensitive" as const } }, { lastName: { contains: q, mode: "insensitive" as const } }, { employeeCode: { contains: q, mode: "insensitive" as const } }] }] : []),
+      ...(q ? [{ OR: [{ firstName: { contains: q } }, { lastName: { contains: q } }, { employeeCode: { contains: q } }] }] : []),
     ],
   };
   const rows = await db.separation.findMany({

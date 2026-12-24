@@ -7,6 +7,7 @@ import { notifyEmployee, personName } from "./notify";
 import { plantIdsFor } from "./plant-scope";
 import { addCalendarDays } from "./utils";
 import { dayOf, isoDay } from "./expiry-alerts";
+import { lockKey } from "./db-lock";
 
 /**
  * Training: programmes, scheduled sessions, assignments (one row per
@@ -193,8 +194,8 @@ export async function sessionWhere(session: Actor): Promise<Prisma.TrainingSessi
 
 async function lockAssignment(tx: Tx, id: string, companyId: string) {
   const rows = await tx.$queryRaw<{ id: string }[]>`
-    SELECT a.id FROM "TrainingAssignment" a JOIN "TrainingProgram" p ON p.id = a."programId"
-    WHERE a.id = ${id} AND p."companyId" = ${companyId} FOR UPDATE OF a`;
+    SELECT a.id FROM TrainingAssignment a JOIN TrainingProgram p ON p.id = a.programId
+    WHERE a.id = ${id} AND p.companyId = ${companyId} FOR UPDATE OF a`;
   if (!rows.length) throw new ApiError(404, "Training assignment not found");
   const row = await tx.trainingAssignment.findUniqueOrThrow({
     where: { id },
@@ -215,7 +216,7 @@ export { lockAssignment };
  * employee at the session's plant, capacity left.
  */
 export async function assertSeat(tx: Tx, input: { companyId: string; sessionId: string; programId: string; employee: { id: string; locationId: string | null }; excludeAssignmentId?: string; allowPast?: boolean }) {
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "TrainingSession" WHERE id = ${input.sessionId} AND "companyId" = ${input.companyId} FOR UPDATE`;
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM TrainingSession WHERE id = ${input.sessionId} AND companyId = ${input.companyId} FOR UPDATE`;
   if (!rows.length) throw new ApiError(404, "Training session not found");
   const session = await tx.trainingSession.findUniqueOrThrow({ where: { id: input.sessionId } });
   if (session.programId !== input.programId) throw new ApiError(409, "That session is for a different programme");
@@ -256,7 +257,7 @@ export async function assignTraining(tx: Tx, actor: Actor, input: AssignInput) {
   if (!input.direct && employee.id === actor.employeeId) throw new ApiError(403, "You cannot nominate yourself");
 
   // Serialise per employee and programme (the unique row may not exist yet).
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`training:${program.id}:${employee.id}`}))`;
+  await lockKey(tx, `training:${program.id}:${employee.id}`);
   const existing = await tx.trainingAssignment.findUnique({ where: { programId_employeeId: { programId: program.id, employeeId: employee.id } } });
   if (existing && !REUSABLE_STATUSES.includes(existing.status as AssignmentStatus)) {
     const why = existing.status === "COMPLETED" ? "already holds this certification; reopen it for retraining when it is due" : existing.status === "NOMINATED" ? "is already nominated" : "is already assigned";
@@ -345,7 +346,7 @@ export async function issueCertificate(tx: Tx, input: IssueInput) {
     if (!doc) throw new ApiError(404, "Certificate document not found for this employee");
     if (doc.status === "REJECTED") throw new ApiError(409, "That document was rejected");
   }
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`training-cert:${input.employeeId}:${input.programId}`}))`;
+  await lockKey(tx, `training-cert:${input.employeeId}:${input.programId}`);
   const certifiedOn = dayOf(input.certifiedOn);
   const expiresOn = certificateExpiry(certifiedOn, program.validityMonths);
   const superseded = await tx.trainingCertificate.updateMany({

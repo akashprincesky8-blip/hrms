@@ -28,7 +28,7 @@ export const GET = handle(async (req) => {
   if (status && !(STATUSES as readonly string[]).includes(status)) return jsonError(`status must be one of ${STATUSES.join(", ")}`);
   const q = url.searchParams.get("q")?.trim().slice(0, 80) || "";
   const rows = await db.jobRequisition.findMany({
-    where: { AND: [requisitionWhere(viewer), status ? { status: status as RequisitionStatus } : {}, q ? { title: { contains: q, mode: "insensitive" } } : {}] },
+    where: { AND: [requisitionWhere(viewer), status ? { status: status as RequisitionStatus } : {}, q ? { title: { contains: q } } : {}] },
     include: { openings: { select: { id: true, isOpen: true, openings: true } } },
     orderBy: [{ createdAt: "desc" }],
     take: 300,

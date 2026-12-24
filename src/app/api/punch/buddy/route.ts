@@ -3,7 +3,7 @@ import { db } from "@/lib/db";
 import { ApiError, handle, jsonError } from "@/lib/api";
 import { authenticateKiosk, buddySecret, KIOSK_ROLES } from "@/lib/kiosk";
 import { descriptorDistance, resolveBiometricPolicy } from "@/lib/biometrics";
-import { looksReplayed } from "@/lib/face-match";
+import { looksReplayed, storedVector } from "@/lib/face-match";
 import { assertManagerTeam } from "@/lib/presence";
 import { readBodyOrNull } from "@/lib/kiosk-guard";
 
@@ -70,8 +70,9 @@ export const POST = handle(async (req: Request) => {
   const template = await db.faceTemplate.findFirst({
     where: { companyId: device.companyId, employeeId: user.employee.id, status: "ACTIVE" },
   });
-  if (!template?.vector?.length) throw new ApiError(403, "The verifying employee has no enrolled face. Ask HR to enroll it.");
-  const distance = descriptorDistance(template.vector, d.descriptor);
+  const vector = storedVector(template?.vector);
+  if (!template || !vector) throw new ApiError(403, "The verifying employee has no enrolled face. Ask HR to enroll it.");
+  const distance = descriptorDistance(vector, d.descriptor);
   const similarity = Number((1 - distance).toFixed(4));
   if (looksReplayed(distance) || similarity < policy.matchThreshold) {
     await db.faceAttempt.create({

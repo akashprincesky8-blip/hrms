@@ -100,7 +100,7 @@ export function shortfallOf(separation: Pick<Separation, "noticeStart" | "notice
 }
 
 async function lockSeparation(tx: Tx, id: string, companyId: string): Promise<Separation & { employee: Employee & { user: { id: string; role: string; isActive: boolean } | null } }> {
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "Separation" WHERE id = ${id} AND "companyId" = ${companyId} FOR UPDATE`;
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM Separation WHERE id = ${id} AND companyId = ${companyId} FOR UPDATE`;
   if (!rows.length) throw new ApiError(404, "Separation not found");
   return tx.separation.findUniqueOrThrow({ where: { id }, include: { employee: { include: { user: { select: { id: true, role: true, isActive: true } } } } } });
 }
@@ -133,7 +133,7 @@ export async function createSeparation(tx: Tx, actor: Actor, input: {
   noticeDays?: number | null; noticeStart?: string | null; requestedLastDay?: string | null; absentSince?: string | null;
 }) {
   const { companyId } = actor;
-  await tx.$queryRaw`SELECT id FROM "Employee" WHERE id = ${input.employeeId} AND "companyId" = ${companyId} FOR UPDATE`;
+  await tx.$queryRaw`SELECT id FROM Employee WHERE id = ${input.employeeId} AND companyId = ${companyId} FOR UPDATE`;
   const employee = await tx.employee.findFirst({ where: { id: input.employeeId, companyId }, include: { user: { select: { role: true } } } });
   if (!employee) throw new ApiError(404, "Employee not found");
   if (employee.status === "EXITED") throw new ApiError(409, "This employee has already exited");
@@ -468,11 +468,11 @@ export async function applyExitCleanup(tx: Tx, input: { companyId: string; emplo
   // Requests now left without an approver at their current level.
   if (userId) {
     const waiting = await tx.$queryRaw<{ id: string }[]>`
-      SELECT r.id FROM "ApprovalRequest" r
-      WHERE r."companyId" = ${companyId} AND r.status = 'PENDING'
+      SELECT r.id FROM ApprovalRequest r
+      WHERE r.companyId = ${companyId} AND r.status = 'PENDING'
         AND EXISTS (
-          SELECT 1 FROM jsonb_array_elements(r."stepsJson") s
-          WHERE (s->>'level')::int = r."currentLevel" AND (s->'userIds') ? ${userId}
+          SELECT 1 FROM JSON_TABLE(r.stepsJson, '$[*]' COLUMNS (lvl INT PATH '$.level', userIds JSON PATH '$.userIds')) s
+          WHERE s.lvl = r.currentLevel AND JSON_CONTAINS(s.userIds, JSON_QUOTE(${userId}))
         )
       LIMIT 500`;
     const rows = waiting.length ? await tx.approvalRequest.findMany({ where: { id: { in: waiting.map((w) => w.id) } }, include: { actions: { where: { decision: "APPROVED" }, select: { level: true, actorUserId: true, onBehalfOf: true } } } }) : [];

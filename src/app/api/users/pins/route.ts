@@ -29,7 +29,7 @@ export const GET = handle(async (req: Request) => {
   const employees = await db.employee.findMany({
     where: allOf(
       { companyId: session.companyId, status: { in: ["ACTIVE", "ON_LEAVE"] } },
-      q ? { OR: [{ employeeCode: { contains: q, mode: "insensitive" } }, { firstName: { contains: q, mode: "insensitive" } }, { lastName: { contains: q, mode: "insensitive" } }] } : {},
+      q ? { OR: [{ employeeCode: { contains: q } }, { firstName: { contains: q } }, { lastName: { contains: q } }] } : {},
       await approverEmployeeWhere(session),
     ),
     select: {

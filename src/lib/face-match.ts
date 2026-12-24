@@ -15,6 +15,16 @@ export interface EnrolledFace {
 }
 
 /**
+ * A stored template vector (FaceTemplate.vector, a JSON column) as numbers, or
+ * null when it is missing or not a non-empty array of finite numbers. Read
+ * every stored vector through this before matching.
+ */
+export function storedVector(value: unknown): number[] | null {
+  if (!Array.isArray(value) || value.length === 0) return null;
+  return value.every((n) => typeof n === "number" && Number.isFinite(n)) ? (value as number[]) : null;
+}
+
+/**
  * Closest enrolled face whose similarity (1 - euclidean distance) reaches
  * `threshold`, or null. Rows of a different length are skipped. A row is
  * abandoned as soon as its partial distance already rules it out, so a large

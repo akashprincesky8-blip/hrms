@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { Prisma, StatutoryRule } from "@prisma/client";
 import { db } from "@/lib/db";
+import { lockKey } from "@/lib/db-lock";
 import { writeAudit } from "@/lib/audit";
 import { ApiError, handle, jsonError, requireAuth } from "@/lib/api";
 import { dateOnlySchema } from "@/lib/validation";
@@ -38,7 +39,7 @@ function snapshot(rule: StatutoryRule) {
 }
 
 async function lockScope(tx: Prisma.TransactionClient, companyId: string, kind: string, state: string | null) {
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${scopeLockKey(companyId, kind, state)}))`;
+  await lockKey(tx, scopeLockKey(companyId, kind, state));
 }
 
 async function nextVersion(tx: Prisma.TransactionClient, companyId: string, kind: string, state: string | null) {

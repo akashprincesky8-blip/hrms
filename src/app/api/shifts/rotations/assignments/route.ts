@@ -44,7 +44,7 @@ const assignSchema = z.object({
 });
 
 async function lockEmployees(tx: Prisma.TransactionClient, companyId: string, ids: string[]) {
-  for (const id of [...ids].sort()) await tx.$queryRaw`SELECT id FROM "Employee" WHERE id = ${id} AND "companyId" = ${companyId} FOR UPDATE`;
+  for (const id of [...ids].sort()) await tx.$queryRaw`SELECT id FROM Employee WHERE id = ${id} AND companyId = ${companyId} FOR UPDATE`;
 }
 
 export const POST = handle(async (req: Request) => {

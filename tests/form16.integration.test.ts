@@ -1,12 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
-import { PrismaPg } from "@prisma/adapter-pg";
-import EmbeddedPostgres from "embedded-postgres";
-import { createRequire } from "node:module";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:net";
+import { startTestDb, type TestDb } from "./helpers/test-db";
 
 /**
  * Form 16 against a real embedded PostgreSQL: Part B from payroll, Part A
@@ -47,26 +41,13 @@ const decide = (who: Who, requestId: string, decision: "APPROVE" | "REJECT", com
   shared.db.$transaction((tx) => decideApproval(tx, { requestId, session: sessionOf(who), decision, comment }));
 
 describe("Form 16", () => {
-  let pg: EmbeddedPostgres;
-  let dir: string;
+  let t: TestDb;
   let lastFy: string;
   let thisFy: string;
 
   beforeAll(async () => {
-    const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as { port: number }).port;
-    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-    dir = await mkdtemp(join(tmpdir(), "hrms-form16-test-"));
-    pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: true, autoRehydrateSymlinks: true, onLog: () => {}, onError: () => {} });
-    await pg.initialise(); await pg.start();
-    const client = pg.getPgClient(); await client.connect();
-    const root = join(process.cwd(), "prisma/migrations");
-    for (const name of (await readdir(root)).filter((n) => /^\d/.test(n)).sort()) await client.query(await readFile(join(root, name, "migration.sql"), "utf8"));
-    await client.end();
-    const require = createRequire(import.meta.url);
-    const generated = require(join(process.cwd(), "node_modules/.prisma/route-test-client")) as { PrismaClient: new (options: unknown) => PrismaClient };
-    const db = new generated.PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:test@localhost:${port}/postgres` }) });
+    t = await startTestDb("form16");
+    const db = t.db;
     shared.db = db;
 
     await db.company.createMany({ data: [{ id: "c", name: "Company", legalName: "Company Private Limited", code: "C" }] });
@@ -94,8 +75,7 @@ describe("Form 16", () => {
   beforeEach(() => as(HR));
 
   afterAll(async () => {
-    await shared.db?.$disconnect(); await pg?.stop();
-    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }).catch(() => {});
+    await t?.stop();
   }, 120_000);
 
   it("prepares Part B from payroll only for an ended year and labels it as employer-prepared", async () => {

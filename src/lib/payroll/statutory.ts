@@ -1,4 +1,4 @@
-import type { Prisma, StatutoryRule } from "@prisma/client";
+import { Prisma, type StatutoryRule } from "@prisma/client";
 import type { StatutoryInput, StatutorySource } from "../rules";
 import { ApiError } from "../errors";
 import { parsePayload, periodMonths, scopeLabel, selectRule, type PayloadFor, type RuleKind } from "../statutory-rules";
@@ -100,11 +100,14 @@ export function earlierPeriodMonths(periods: readonly { fromMonth: number; toMon
 export async function esiCoveredEarlier(tx: Tx, companyId: string, months: string[]): Promise<Set<string>> {
   if (!months.length) return new Set();
   const rows = await tx.$queryRaw<{ employeeId: string }[]>`
-    SELECT DISTINCT p."employeeId" FROM "Payslip" p JOIN "PayrollRun" r ON r.id = p."payrollRunId"
-    WHERE r."companyId" = ${companyId} AND r.month = ANY(${months}::text[]) AND r.status IN ('COMPLETED', 'LOCKED')
-      AND (p."componentsJson" -> 'statutory' ->> 'esiCovered' = 'true'
-        OR EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p."componentsJson" -> 'lines') = 'array' THEN p."componentsJson" -> 'lines' ELSE '[]'::jsonb END) AS line
-          WHERE line ->> 'code' = 'ESI' AND CASE WHEN jsonb_typeof(line -> 'amount') = 'number' THEN (line ->> 'amount')::numeric ELSE 0 END > 0))`;
+    SELECT DISTINCT p.employeeId FROM Payslip p JOIN PayrollRun r ON r.id = p.payrollRunId
+    WHERE r.companyId = ${companyId} AND r.month IN (${Prisma.join(months)}) AND r.status IN ('COMPLETED', 'LOCKED')
+      AND (JSON_UNQUOTE(JSON_EXTRACT(p.componentsJson, '$.statutory.esiCovered')) = 'true'
+        OR EXISTS (SELECT 1 FROM JSON_TABLE(
+            CASE WHEN JSON_TYPE(JSON_EXTRACT(p.componentsJson, '$.lines')) = 'ARRAY' THEN JSON_EXTRACT(p.componentsJson, '$.lines') ELSE JSON_ARRAY() END,
+            '$[*]' COLUMNS (code VARCHAR(64) PATH '$.code', amount JSON PATH '$.amount')) AS line
+          WHERE line.code = 'ESI' COLLATE utf8mb4_bin
+            AND CASE WHEN JSON_TYPE(line.amount) IN ('INTEGER', 'UNSIGNED INTEGER', 'DECIMAL', 'DOUBLE') THEN CAST(line.amount AS DECIMAL(20, 4)) ELSE 0 END > 0))`;
   return new Set(rows.map((r) => r.employeeId));
 }
 

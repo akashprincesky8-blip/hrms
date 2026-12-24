@@ -28,7 +28,7 @@ export const GET = handle(async (req) => {
     status: { not: "EXITED" },
     AND: [
       await scopedEmployeeWhere(session, scope),
-      ...(q ? [{ OR: [{ firstName: { contains: q, mode: "insensitive" as const } }, { lastName: { contains: q, mode: "insensitive" as const } }, { employeeCode: { contains: q, mode: "insensitive" as const } }] }] : []),
+      ...(q ? [{ OR: [{ firstName: { contains: q } }, { lastName: { contains: q } }, { employeeCode: { contains: q } }] }] : []),
       ...(structureId ? [{ salary: { is: { structureId } } }] : []),
       ...(unassigned ? [{ salary: { is: null } }] : []),
     ],

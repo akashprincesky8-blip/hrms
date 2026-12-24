@@ -27,7 +27,7 @@ export const POST = handle<Ctx>(async (req, ctx) => {
   await db.$transaction(async (tx) => {
     const found = await tx.assetRecovery.findFirst({ where: { id, companyId: session.companyId, employee: allOf({ companyId: session.companyId }, employees) }, select: { id: true } });
     if (!found) throw new ApiError(404, "Recovery not found");
-    await tx.$queryRaw`SELECT id FROM "AssetRecovery" WHERE id = ${id} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM AssetRecovery WHERE id = ${id} FOR UPDATE`;
     const recovery = await tx.assetRecovery.findUniqueOrThrow({ where: { id } });
     if (d.action === "cancel") {
       if (recovery.status !== "PENDING" || !recovery.approvalRequestId) throw new ApiError(409, "Only a recovery awaiting approval can be cancelled");

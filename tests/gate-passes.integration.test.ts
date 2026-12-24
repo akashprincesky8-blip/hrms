@@ -1,12 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
-import { PrismaPg } from "@prisma/adapter-pg";
-import EmbeddedPostgres from "embedded-postgres";
-import { createRequire } from "node:module";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:net";
+import { startTestDb, type TestDb } from "./helpers/test-db";
 
 // Visitor and vehicle passes against the real migrations on a throwaway
 // embedded PostgreSQL: approval flows, the security desk per plant, check-in
@@ -45,8 +39,7 @@ const inMinutes = (minutes: number) => new Date(Date.now() + minutes * 60_000).t
 const year = () => new Date().toLocaleString("en-CA", { timeZone: "Asia/Kolkata", year: "numeric" });
 
 describe("gate: visitor and vehicle passes (database)", () => {
-  let pg: EmbeddedPostgres;
-  let dir: string;
+  let t: TestDb;
   let db: PrismaClient;
 
   const get = async (who: Who, handler: (r: Request, c: never) => Promise<Response>, path: string, c?: unknown) => { actAs(who); return json(await handler(req("GET", path), c as never)); };
@@ -63,20 +56,8 @@ describe("gate: visitor and vehicle passes (database)", () => {
   });
 
   beforeAll(async () => {
-    const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as { port: number }).port;
-    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-    dir = await mkdtemp(join(tmpdir(), "hrms-gate-"));
-    pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: true, autoRehydrateSymlinks: true, onLog: () => {}, onError: () => {} });
-    await pg.initialise(); await pg.start();
-    const client = pg.getPgClient(); await client.connect();
-    const root = join(process.cwd(), "prisma/migrations");
-    for (const name of (await readdir(root)).filter((n) => /^\d/.test(n)).sort()) await client.query(await readFile(join(root, name, "migration.sql"), "utf8"));
-    await client.end();
-    const require = createRequire(import.meta.url);
-    const generated = require(join(process.cwd(), "node_modules/.prisma/route-test-client")) as { PrismaClient: new (options: unknown) => PrismaClient };
-    db = new generated.PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:test@localhost:${port}/postgres` }) });
+    t = await startTestDb("gate-passes");
+    db = t.db;
     shared.db = db;
 
     await db.company.create({ data: { id: "c", name: "Company", code: "C" } });
@@ -91,8 +72,7 @@ describe("gate: visitor and vehicle passes (database)", () => {
   }, 180_000);
 
   afterAll(async () => {
-    await db?.$disconnect(); await pg?.stop();
-    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }).catch(() => {});
+    await t?.stop();
   }, 120_000);
 
   let firstPassId = "";
@@ -117,9 +97,11 @@ describe("gate: visitor and vehicle passes (database)", () => {
     expect(await db.visitor.count()).toBe(1);
 
     // The full ID number is stored nowhere: not on the visitor, not in the audit trail.
-    const raw = await db.$queryRawUnsafe<{ n: number }[]>(`SELECT (SELECT count(*) FROM "Visitor" v WHERE row_to_json(v)::text LIKE '%5678%9012%')::int
-      + (SELECT count(*) FROM "AuditLog" a WHERE a."metaJson"::text LIKE '%5678%9012%')::int AS n`);
-    expect(raw[0].n).toBe(0);
+    // Every column of every visitor row (MySQL has no row_to_json: serialise in JS), plus the audit metadata.
+    const visitorRows = await db.$queryRawUnsafe<Record<string, unknown>[]>("SELECT * FROM Visitor");
+    const visitorHits = visitorRows.filter((row) => /5678.*9012/.test(JSON.stringify(row, (_k, v) => (typeof v === "bigint" ? v.toString() : v)))).length;
+    const audit = await db.$queryRawUnsafe<{ n: bigint }[]>("SELECT COUNT(*) AS n FROM AuditLog a WHERE CAST(a.metaJson AS CHAR) LIKE '%5678%9012%'");
+    expect(visitorHits + Number(audit[0].n)).toBe(0);
     expect((await db.visitor.findUniqueOrThrow({ where: { id: visitorId } })).idNumberLast4).toBe("9012");
   });
 
@@ -195,7 +177,8 @@ describe("gate: visitor and vehicle passes (database)", () => {
 
     await decide(MGR, created.body.pass.approvalRequestId, "APPROVE");
     expect((await db.visitorPass.findUniqueOrThrow({ where: { id } })).status).toBe("APPROVED");
-    expect(await db.notification.count({ where: { userId: "u-host", title: { contains: "approved" } } })).toBe(1);
+    // Case-sensitive like PostgreSQL's `contains` (MySQL's collation would also match "Approval ..." titles).
+    expect((await db.notification.findMany({ where: { userId: "u-host" }, select: { title: true } })).filter((n) => n.title.includes("approved"))).toHaveLength(1);
     await db.approvalPolicy.delete({ where: { id: policy.id } });
   });
 

@@ -50,7 +50,7 @@ export const PATCH = handle<Ctx>(async (req, context) => {
     } else if (action.action === "extend-trial") {
       const now = new Date(), today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
       // Lock the company before calculating so concurrent extensions do not overwrite each other.
-      await tx.$queryRaw`SELECT id FROM "Company" WHERE id = ${id} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM Company WHERE id = ${id} FOR UPDATE`;
       const current = await tx.company.findUniqueOrThrow({ where: { id }, select: { trialEndsAt: true } });
       const base = current.trialEndsAt && current.trialEndsAt > today ? current.trialEndsAt : today;
       await tx.company.update({ where: { id }, data: { trialEndsAt: new Date(base.getTime() + action.days * 86400000) } });

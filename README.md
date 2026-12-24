@@ -78,7 +78,7 @@ The AI layer is optional — everything else works without it. To enable it, pro
 
 ### Option 1 — Zero-setup demo (recommended)
 
-Boots an embedded PostgreSQL, seeds a demo manufacturing company with 12 employees and attendance from the start of the previous month (so a full payroll month is ready to run), and starts the app:
+Uses a local **MySQL 8.0.16+** server (default `mysql://root:root@127.0.0.1:3306/hrms_demo`, override with `DATABASE_URL`): creates the `hrms_demo` database if it is missing, applies the migrations, seeds a demo manufacturing company with 12 employees and attendance from the start of the previous month (so a full payroll month is ready to run), and starts the app:
 
 ```bash
 npm ci
@@ -102,7 +102,7 @@ Music in the tutorial and teaser: Sascha Ende, ende.app (CC BY 4.0).
 ### Option 2 — Docker
 
 ```bash
-printf 'SESSION_SECRET=%s\nPOSTGRES_PASSWORD=%s\n' "$(openssl rand -base64 48)" "$(openssl rand -hex 24)" > .env   # hex: the password goes into DATABASE_URL unencoded
+printf 'SESSION_SECRET=%s\nMYSQL_PASSWORD=%s\nMYSQL_ROOT_PASSWORD=%s\n' "$(openssl rand -base64 48)" "$(openssl rand -hex 24)" "$(openssl rand -hex 24)" > .env   # hex: the password goes into DATABASE_URL unencoded
 docker compose up --build
 # optional demo data for a throwaway evaluation stack only (never real data);
 # the container runs NODE_ENV=production, so the seed needs ALLOW_DEMO_SEED:
@@ -113,7 +113,7 @@ docker compose run --rm -e ALLOW_DEMO_SEED=true migrate npx prisma db seed
 
 ```bash
 npm ci
-cp .env.example .env        # set DATABASE_URL + a unique SESSION_SECRET
+cp .env.example .env        # set DATABASE_URL (mysql://user:pass@host:3306/db) + a unique SESSION_SECRET
 npm run db:deploy           # apply committed migrations (required for payroll guards)
 npm run db:seed             # optional demo data; never seed production
 npm run dev
@@ -168,7 +168,7 @@ The engines are pure functions ([`src/lib/rules.ts`](./src/lib/rules.ts)) covere
 ## Tech stack
 
 - **Next.js 15** (App Router, TypeScript strict) — one codebase for UI + API
-- **Prisma 6** + **PostgreSQL** — 71 models covering the full HRMS vision
+- **Prisma 6** + **MySQL 8.0.16+** (utf8mb4; CHECK constraints, functional indexes, `FOR SHARE` locks and triggers guard payroll integrity) — the full HRMS data model
 - **Tailwind CSS** + lucide-react — clean, responsive UI
 - **jose** (JWT sessions) + **bcryptjs** + **Zod** — secure auth & validation
 - **GLM** via `z-ai-web-dev-sdk` (server-side only) — the Nypun AI assistant, announcement writer and report insights
@@ -182,7 +182,7 @@ The engines are pure functions ([`src/lib/rules.ts`](./src/lib/rules.ts)) covere
 ```
 ├── prisma/schema.prisma      # full-vision data model (71 models)
 ├── prisma/seed.ts            # demo manufacturing company + attendance since last month
-├── scripts/demo.mjs          # zero-setup demo (embedded PostgreSQL)
+├── scripts/demo.mjs          # zero-setup demo (local MySQL, database hrms_demo)
 ├── src/lib/rules.ts          # Overtime / LateArrival / Payroll engines
 ├── src/lib/attendance.ts     # shift resolution, punch computation, geo-fence
 ├── src/lib/ai.ts             # Nypun AI helper: shared GLM client, timeouts, prompt builders

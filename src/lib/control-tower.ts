@@ -1,4 +1,4 @@
-import type { AttendancePeriodStatus, FilingKind, FilingStatus, PayrollStatus, PermissionScope, Prisma, PrismaClient, Role } from "@prisma/client";
+import { Prisma, type AttendancePeriodStatus, type FilingKind, type FilingStatus, type PayrollStatus, type PermissionScope, type PrismaClient, type Role } from "@prisma/client";
 import { holidayOn } from "./attendance";
 import { approvalModuleLabel } from "./approvals";
 import { complianceOverview } from "./contractor-compliance";
@@ -236,6 +236,8 @@ export async function sectionAllowed(session: TowerSession, key: SectionKey, ctx
   return gate === null ? true : (await access(session, gate, ctx)) !== null;
 }
 
+/** `column IN (...)`, or FALSE for an empty list (MySQL has no `= ANY(array)`). */
+const sqlIn = (column: Prisma.Sql, values: string[]) => (values.length ? Prisma.sql`${column} IN (${Prisma.join(values)})` : Prisma.sql`FALSE`);
 const employeeIn = (plantIds: string[] | null): Prisma.EmployeeWhereInput => (plantIds ? { locationId: { in: plantIds } } : {});
 const locationIn = (plantIds: string[] | null) => (plantIds ? { locationId: { in: plantIds } } : {});
 
@@ -704,16 +706,16 @@ export async function complianceSection(db: Db, session: TowerSession, ctx: Towe
       const [people, held] = await Promise.all([
         db.employee.groupBy({ by: ["locationId"], where: { companyId, status: { not: "EXITED" }, ...employeeIn(plants) }, _count: { _all: true } }),
         db.$queryRaw<{ programId: string; n: bigint }[]>`
-          SELECT c."programId", COUNT(DISTINCT c."employeeId")::bigint AS n
-          FROM "TrainingCertificate" c
-          JOIN "Employee" e ON e.id = c."employeeId"
-          JOIN "TrainingProgram" p ON p.id = c."programId"
-          WHERE c."companyId" = ${companyId} AND e."companyId" = ${companyId} AND p."companyId" = ${companyId}
-            AND c."supersededAt" IS NULL AND (c."expiresOn" IS NULL OR c."expiresOn" >= ${on})
-            AND e.status <> 'EXITED' AND (p."locationId" IS NULL OR p."locationId" = e."locationId")
-            AND c."programId" = ANY(${inView.map((p) => p.id)}::text[])
-            AND (${plants}::text[] IS NULL OR e."locationId" = ANY(${plants}::text[]))
-          GROUP BY c."programId"`,
+          SELECT c.programId, COUNT(DISTINCT c.employeeId) AS n
+          FROM TrainingCertificate c
+          JOIN Employee e ON e.id = c.employeeId
+          JOIN TrainingProgram p ON p.id = c.programId
+          WHERE c.companyId = ${companyId} AND e.companyId = ${companyId} AND p.companyId = ${companyId}
+            AND c.supersededAt IS NULL AND (c.expiresOn IS NULL OR c.expiresOn >= ${on})
+            AND e.status <> 'EXITED' AND (p.locationId IS NULL OR p.locationId = e.locationId)
+            AND ${sqlIn(Prisma.sql`c.programId`, inView.map((p) => p.id))}
+            AND ${plants ? sqlIn(Prisma.sql`e.locationId`, plants) : Prisma.sql`TRUE`}
+          GROUP BY c.programId`,
       ]);
       const total = sum(people);
       const atPlant = new Map(people.map((row) => [row.locationId, row._count._all]));
@@ -830,11 +832,11 @@ export async function talentSection(db: Db, session: TowerSession, ctx: TowerCon
     if (cycles.length) {
       const plants = performance.plantIds;
       const rows = await db.$queryRaw<{ cycleId: string; status: string; n: bigint }[]>`
-        SELECT a."cycleId", a.status, COUNT(*)::bigint AS n
-        FROM "Appraisal" a JOIN "Employee" e ON e.id = a."employeeId"
-        WHERE a."cycleId" = ANY(${cycles.map((c) => c.id)}::text[]) AND e."companyId" = ${companyId}
-          AND (${plants}::text[] IS NULL OR e."locationId" = ANY(${plants}::text[]))
-        GROUP BY a."cycleId", a.status`;
+        SELECT a.cycleId, a.status, COUNT(*) AS n
+        FROM Appraisal a JOIN Employee e ON e.id = a.employeeId
+        WHERE ${sqlIn(Prisma.sql`a.cycleId`, cycles.map((c) => c.id))} AND e.companyId = ${companyId}
+          AND ${plants ? sqlIn(Prisma.sql`e.locationId`, plants) : Prisma.sql`TRUE`}
+        GROUP BY a.cycleId, a.status`;
       for (const cycle of cycles) {
         const own = rows.filter((row) => row.cycleId === cycle.id).map((row) => ({ status: row.status, n: Number(row.n) }));
         const total = own.reduce((n, row) => n + row.n, 0);

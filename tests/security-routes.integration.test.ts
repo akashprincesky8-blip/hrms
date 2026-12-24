@@ -1,13 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
-import { PrismaPg } from "@prisma/adapter-pg";
-import EmbeddedPostgres from "embedded-postgres";
-import { createRequire } from "node:module";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:net";
+import { startTestDb, type TestDb } from "./helpers/test-db";
 
 /**
  * Integration coverage for the security-critical routes that had none:
@@ -70,51 +64,22 @@ const jsonRequest = (url: string, method: string, body?: unknown) =>
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
 
-let pg: EmbeddedPostgres;
-let dir: string;
+let t: TestDb;
 
 beforeAll(async () => {
-  const server = createServer();
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const port = (server.address() as { port: number }).port;
-  await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
-  dir = await mkdtemp(join(tmpdir(), "hrms-security-test-"));
-  pg = new EmbeddedPostgres({
-    databaseDir: join(dir, "db"),
-    user: "postgres",
-    password: "test",
-    port,
-    persistent: true /* we delete the temp dir ourselves */,
-    autoRehydrateSymlinks: true,
-    onLog: () => {},
-    onError: () => {},
-  });
-  await pg.initialise();
-  await pg.start();
-  const client = pg.getPgClient();
-  await client.connect();
-  const migrations = join(process.cwd(), "prisma", "migrations");
-  for (const name of (await readdir(migrations)).filter((n) => /^\d/.test(n)).sort()) {
-    await client.query(await readFile(join(migrations, name, "migration.sql"), "utf8"));
-  }
-  await client.query(`INSERT INTO "Company" (id,name,code,"updatedAt","modulesJson") VALUES ('c','Company','C',now(),'{}');
-    INSERT INTO "Employee" (id,"companyId","employeeCode","firstName","lastName",email,"dateOfJoining","updatedAt") VALUES ('e','c','E1','Test','Employee','e@example.test','2020-01-01',now());
-    INSERT INTO "User" (id,email,"passwordHash","companyId",role,"updatedAt") VALUES
+  t = await startTestDb("security-routes");
+  const client = await t.connect();
+  await client.query(`INSERT INTO Company (id,name,code,updatedAt,modulesJson) VALUES ('c','Company','C',now(),'{}');
+    INSERT INTO Employee (id,companyId,employeeCode,firstName,lastName,email,dateOfJoining,updatedAt) VALUES ('e','c','E1','Test','Employee','e@example.test','2020-01-01',now());
+    INSERT INTO User (id,email,passwordHash,companyId,role,updatedAt) VALUES
       ('u1','admin1@example.test','x','c','ADMIN',now()),
       ('u2','admin2@example.test','x','c','ADMIN',now()),
       ('u3','worker@example.test','x','c','EMPLOYEE',now());`);
-  await client.end();
-  const require = createRequire(import.meta.url);
-  const generated = require(join(process.cwd(), "node_modules/.prisma/route-test-client")) as {
-    PrismaClient: new (options: unknown) => PrismaClient;
-  };
-  shared.db = new generated.PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:test@localhost:${port}/postgres` }) });
+  shared.db = t.db;
 }, 120_000);
 
 afterAll(async () => {
-  await shared.db?.$disconnect();
-  await pg?.stop();
-  await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  await t?.stop();
 });
 
 beforeEach(() => {
@@ -128,7 +93,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-describe("shared Postgres rate limiter", () => {
+describe("shared database rate limiter", () => {
   it("allows up to the fixed maximum inside one window and refunds on release", async () => {
     const key = `test:rl:${randomUUID()}`;
     const first = await sharedRateLimit(key, 2, 60_000);
@@ -155,10 +120,12 @@ describe("shared Postgres rate limiter", () => {
 
   it("starts a fresh budget once the window has passed", async () => {
     const key = `test:window:${randomUUID()}`;
-    expect((await sharedRateLimit(key, 1, 40)).allowed).toBe(true);
-    expect((await sharedRateLimit(key, 1, 40)).allowed).toBe(false);
-    await new Promise((r) => setTimeout(r, 60));
-    expect((await sharedRateLimit(key, 1, 40)).allowed).toBe(true);
+    // The window must outlast two round trips on a loaded test database;
+    // 40 ms was shorter than that and let the second attempt into a new window.
+    expect((await sharedRateLimit(key, 1, 1_000)).allowed).toBe(true);
+    expect((await sharedRateLimit(key, 1, 1_000)).allowed).toBe(false);
+    await new Promise((r) => setTimeout(r, 1_200));
+    expect((await sharedRateLimit(key, 1, 1_000)).allowed).toBe(true);
     await shared.db.rateLimitBucket.deleteMany({ where: { key } });
   });
 });

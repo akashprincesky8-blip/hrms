@@ -1,5 +1,6 @@
 import type { CanteenMeal, Prisma } from "@prisma/client";
 import { ApiError } from "./errors";
+import { lockKey } from "./db-lock";
 import { addCalendarDays } from "./utils";
 
 /**
@@ -25,6 +26,7 @@ import { addCalendarDays } from "./utils";
  */
 
 type Tx = Prisma.TransactionClient;
+type LockTx = Parameters<typeof lockKey>[0];
 type ReadClient = Pick<Tx, "canteenMeal">;
 
 export const CANTEEN_MEAL_ENTITY = "CanteenMeal";
@@ -43,8 +45,8 @@ export const roundPaise = (value: number) => Math.round((value + Number.EPSILON)
 const iso = (d: Date) => d.toISOString().slice(0, 10);
 
 /** Serialise rate changes and approvals of one meal code at one plant ("*" = all plants). */
-export function lockMealCode(tx: Pick<Tx, "$executeRaw">, companyId: string, code: string, locationId: string | null) {
-  return tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`canteen:${companyId}:${code}:${locationId ?? "*"}`}))`;
+export function lockMealCode(tx: LockTx, companyId: string, code: string, locationId: string | null) {
+  return lockKey(tx, `canteen:${companyId}:${code}:${locationId ?? "*"}`);
 }
 
 /**

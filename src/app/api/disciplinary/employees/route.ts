@@ -14,7 +14,7 @@ export const GET = handle(async (req) => {
         { companyId: session.companyId, status: { not: "EXITED" } },
         session.employeeId ? { id: { not: session.employeeId } } : {},
         await scopedEmployeeWhere(session, scope),
-        q ? { OR: [{ firstName: { contains: q, mode: "insensitive" } }, { lastName: { contains: q, mode: "insensitive" } }, { employeeCode: { contains: q, mode: "insensitive" } }] } : {},
+        q ? { OR: [{ firstName: { contains: q } }, { lastName: { contains: q } }, { employeeCode: { contains: q } }] } : {},
       ],
     },
     select: { id: true, employeeCode: true, firstName: true, lastName: true, designation: { select: { title: true } }, location: { select: { name: true } } },

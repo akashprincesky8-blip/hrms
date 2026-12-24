@@ -15,7 +15,7 @@ import { z } from "zod";
 import { db } from "./db";
 import type { Prisma } from "@prisma/client";
 import { ApiError } from "./errors";
-import { looksReplayed, matchDescriptor } from "./face-match";
+import { looksReplayed, matchDescriptor, storedVector } from "./face-match";
 
 export const BIOMETRIC_METHODS = ["FACE", "PASSKEY", "FACE_PASSKEY"] as const;
 export type PresenceMethod = (typeof BIOMETRIC_METHODS)[number];
@@ -153,7 +153,10 @@ export async function verifyFaceEvidence(input: {
     orderBy: { enrolledAt: "desc" },
     take: 5,
   });
-  const usable = templates.filter((t) => t.vector?.length);
+  const usable = templates.flatMap((t) => {
+    const vector = storedVector(t.vector);
+    return vector ? [{ ...t, vector }] : [];
+  });
   if (!usable.length) {
     throw new ApiError(403, "Face verification is not enrolled for this employee. Ask HR to enroll.");
   }
@@ -208,7 +211,11 @@ export async function identifyFace(input: {
     orderBy: [{ employeeId: "asc" }, { templateId: "asc" }],
     take: IDENTIFY_TEMPLATE_LIMIT,
   });
-  const best = matchDescriptor(input.descriptor, templates, input.policy.matchThreshold);
+  const usable = templates.flatMap((t) => {
+    const vector = storedVector(t.vector);
+    return vector ? [{ ...t, vector }] : [];
+  });
+  const best = matchDescriptor(input.descriptor, usable, input.policy.matchThreshold);
   if (best && looksReplayed(best.distance)) {
     await db.faceAttempt.create({
       data: { companyId: input.companyId, employeeId: best.row.employeeId, templateId: best.row.templateId, similarity: best.similarity, distance: best.distance, quality: input.quality, outcome: "REPLAY_SUSPECTED", stationId: input.stationId ?? null },
@@ -232,8 +239,9 @@ export async function verifyOperator(input: {
   const { companyId, operatorEmployeeId, operatorDescriptor, policy } = input;
   if (!operatorEmployeeId) throw new ApiError(403, "Sign in as an enrolled employee to verify a coworker");
   const template = await db.faceTemplate.findFirst({ where: { companyId, employeeId: operatorEmployeeId, status: "ACTIVE" } });
-  if (!template?.vector?.length) throw new ApiError(403, "Enroll your own face before verifying coworkers");
-  const match = templateMatches(template.vector, operatorDescriptor, policy.matchThreshold);
+  const vector = storedVector(template?.vector);
+  if (!template || !vector) throw new ApiError(403, "Enroll your own face before verifying coworkers");
+  const match = templateMatches(vector, operatorDescriptor, policy.matchThreshold);
   if (looksReplayed(match.distance)) throw new ApiError(403, REPLAY_MESSAGE);
   if (!match.matched) throw new ApiError(403, "The verifying employee's face did not match");
   return { operatorEmployeeId, templateId: template.templateId, similarity: match.similarity };

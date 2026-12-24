@@ -301,9 +301,9 @@ type CreditRow = { id: string; earnedOn: Date; days: unknown; usedDays: unknown;
 /** Lock the employee's credits for a leave type, oldest first. */
 async function lockCredits(tx: Tx, employeeId: string, leaveTypeId: string): Promise<CreditRow[]> {
   return tx.$queryRaw<CreditRow[]>`
-    SELECT id, "earnedOn", days, "usedDays", "expiredDays" FROM "CompOffCredit"
-    WHERE "employeeId" = ${employeeId} AND "leaveTypeId" = ${leaveTypeId}
-    ORDER BY "earnedOn" ASC, "createdAt" ASC, id ASC
+    SELECT id, earnedOn, days, usedDays, expiredDays FROM CompOffCredit
+    WHERE employeeId = ${employeeId} AND leaveTypeId = ${leaveTypeId}
+    ORDER BY earnedOn ASC, createdAt ASC, id ASC
     FOR UPDATE`;
 }
 

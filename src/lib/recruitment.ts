@@ -6,6 +6,7 @@ import { notifyUsers } from "./notify";
 import { companyDay } from "./lifecycle";
 import { permissionScope, scopeAtLeast } from "./permissions";
 import { plantIdsFor } from "./plant-scope";
+import { lockKey } from "./db-lock";
 
 /**
  * Recruitment: requisition -> opening -> candidates (applications) ->
@@ -243,11 +244,11 @@ export async function lockRow(tx: Tx, table: "JobRequisition" | "JobOpening" | "
   type Rows = { id: string }[];
   let rows: Rows;
   switch (table) {
-    case "JobRequisition": rows = await tx.$queryRaw<Rows>`SELECT id FROM "JobRequisition" WHERE id = ${id} AND "companyId" = ${companyId} FOR UPDATE`; break;
-    case "JobOpening": rows = await tx.$queryRaw<Rows>`SELECT id FROM "JobOpening" WHERE id = ${id} AND "companyId" = ${companyId} FOR UPDATE`; break;
-    case "JobApplication": rows = await tx.$queryRaw<Rows>`SELECT id FROM "JobApplication" WHERE id = ${id} AND "companyId" = ${companyId} FOR UPDATE`; break;
-    case "Offer": rows = await tx.$queryRaw<Rows>`SELECT id FROM "Offer" WHERE id = ${id} AND "companyId" = ${companyId} FOR UPDATE`; break;
-    case "Interview": rows = await tx.$queryRaw<Rows>`SELECT id FROM "Interview" WHERE id = ${id} AND "companyId" = ${companyId} FOR UPDATE`; break;
+    case "JobRequisition": rows = await tx.$queryRaw<Rows>`SELECT id FROM JobRequisition WHERE id = ${id} AND companyId = ${companyId} FOR UPDATE`; break;
+    case "JobOpening": rows = await tx.$queryRaw<Rows>`SELECT id FROM JobOpening WHERE id = ${id} AND companyId = ${companyId} FOR UPDATE`; break;
+    case "JobApplication": rows = await tx.$queryRaw<Rows>`SELECT id FROM JobApplication WHERE id = ${id} AND companyId = ${companyId} FOR UPDATE`; break;
+    case "Offer": rows = await tx.$queryRaw<Rows>`SELECT id FROM Offer WHERE id = ${id} AND companyId = ${companyId} FOR UPDATE`; break;
+    case "Interview": rows = await tx.$queryRaw<Rows>`SELECT id FROM Interview WHERE id = ${id} AND companyId = ${companyId} FOR UPDATE`; break;
   }
   return rows.length > 0;
 }
@@ -268,7 +269,7 @@ export interface ApplicationInput {
 /** Same email or phone already in this opening (optionally ignoring one application). */
 export async function duplicateCandidate(tx: Pick<Tx, "jobApplication">, openingId: string, email: string, phone: string | null | undefined, exceptId?: string) {
   const others = { openingId, ...(exceptId ? { id: { not: exceptId } } : {}) };
-  const byEmail = await tx.jobApplication.findFirst({ where: { ...others, email: { equals: email.trim(), mode: "insensitive" } }, select: { id: true, candidateName: true } });
+  const byEmail = await tx.jobApplication.findFirst({ where: { ...others, email: { equals: email.trim() } }, select: { id: true, candidateName: true } });
   if (byEmail) return byEmail;
   const key = phoneKey(phone);
   if (!key) return null;
@@ -279,7 +280,7 @@ export async function duplicateCandidate(tx: Pick<Tx, "jobApplication">, opening
 export async function addApplication(tx: Tx, viewer: RecruitViewer, input: ApplicationInput) {
   const { companyId, sub } = viewer.session;
   assertManage(viewer);
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`opening-candidates:${input.openingId}`}))`;
+  await lockKey(tx, `opening-candidates:${input.openingId}`);
   const opening = await tx.jobOpening.findFirst({ where: { AND: [{ id: input.openingId }, openingWhere(viewer)] }, select: { id: true, title: true, isOpen: true, closesOn: true } });
   if (!opening) throw new ApiError(404, "Opening not found");
   if (!opening.isOpen) throw new ApiError(409, "This opening is closed");

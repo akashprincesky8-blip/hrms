@@ -2,7 +2,7 @@ import { db } from "@/lib/db";
 import { handle, issueMessage, jsonError, requireAuth } from "@/lib/api";
 import { writeAudit } from "@/lib/audit";
 import { requirePermission } from "@/lib/permissions";
-import { requireReportAccess } from "@/lib/report-builder";
+import { jsonStringList, requireReportAccess } from "@/lib/report-builder";
 import { checkSchedule, parseConfig, recipientWarnings, reportView, requireReportsAccess, savedReportSchema, storableConfig } from "./_lib";
 
 /**
@@ -33,7 +33,7 @@ export const GET = handle(async (req) => {
   }
   const { build } = await requireReportsAccess(session);
   const reports = await db.savedReport.findMany({
-    where: { companyId: session.companyId, OR: [{ createdById: session.sub }, { sharedRoles: { has: session.role } }, { recipientIds: { has: session.sub } }] },
+    where: { companyId: session.companyId, OR: [{ createdById: session.sub }, { sharedRoles: { array_contains: [session.role] } }, { recipientIds: { array_contains: [session.sub] } }] },
     orderBy: [{ name: "asc" }], take: 500,
   });
   return Response.json({ reports: reports.map((r) => reportView(session, r)), canBuild: build !== "NONE" });
@@ -55,6 +55,6 @@ export const POST = handle(async (req) => {
       sharedRoles: parsed.data.sharedRoles, ...schedule, createdById: session.sub,
     },
   });
-  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "REPORT_SAVED", entity: "SavedReport", entityId: report.id, meta: { dataset: report.dataset, frequency: report.frequency, sharedRoles: report.sharedRoles, recipients: report.recipientIds.length } });
+  await writeAudit({ companyId: session.companyId, userId: session.sub, action: "REPORT_SAVED", entity: "SavedReport", entityId: report.id, meta: { dataset: report.dataset, frequency: report.frequency, sharedRoles: jsonStringList(report.sharedRoles), recipients: jsonStringList(report.recipientIds).length } });
   return Response.json({ report: reportView(session, report), warnings: await recipientWarnings(session.companyId, config.data, schedule.recipientIds) }, { status: 201 });
 });

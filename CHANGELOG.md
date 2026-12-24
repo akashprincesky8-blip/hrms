@@ -6,6 +6,19 @@ semver-ish with `0.x` while the product is in MVP.
 
 ## [Unreleased] — Installable app (PWA), offline outbox, push notifications and module audit fixes
 
+### Changed — database is now MySQL
+
+- Nypun HRMS runs on MySQL 8.0.16+ (8.4 recommended) instead of PostgreSQL.
+  `DATABASE_URL` is a `mysql://` URL; tables use `utf8mb4_unicode_ci`.
+- A fresh baseline (`20270101000000_mysql_baseline`) and the payroll/attendance
+  guard triggers (`20270101000100_mysql_guards`) replace the PostgreSQL
+  migrations, which are kept in `prisma/migrations-postgres-archive/` for
+  history. There is no in-place upgrade of a PostgreSQL database.
+- Period and attendance-month locks are rows in `HrmsLock` (`src/lib/db-lock.ts`);
+  interactive transactions default to READ COMMITTED.
+- Integration tests create throwaway `hrms_t_*` MySQL databases instead of an
+  embedded PostgreSQL; `npm run demo` uses the `hrms_demo` database.
+
 ### Added — installable app
 
 - Full manifest (all icon sizes, maskable icons, shortcuts, `display_override`,

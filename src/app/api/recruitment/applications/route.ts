@@ -25,7 +25,7 @@ export const GET = handle(async (req) => {
       applicationWhere(viewer),
       openingId ? { openingId } : {},
       stage ? { stage } : {},
-      q ? { OR: [{ candidateName: { contains: q, mode: "insensitive" } }, { email: { contains: q, mode: "insensitive" } }, { phone: { contains: q } }] } : {},
+      q ? { OR: [{ candidateName: { contains: q } }, { email: { contains: q } }, { phone: { contains: q } }] } : {},
     ] },
     include: applicationInclude,
     orderBy: { appliedAt: "desc" },

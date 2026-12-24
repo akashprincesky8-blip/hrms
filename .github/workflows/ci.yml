@@ -11,15 +11,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
-      # Shadow database for the migration drift check only.
-      postgres:
-        image: postgres:16-alpine
+      # MySQL for the database-backed tests (each suite creates and drops its
+      # own hrms_t_* database), the migration drift check and the e2e run.
+      mysql:
+        image: mysql:8.4
         env:
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: shadow
-        ports: ["5432:5432"]
+          MYSQL_ROOT_PASSWORD: root
+        ports: ["3306:3306"]
         options: >-
-          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 3s --health-retries 10
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -proot --silent" --health-interval 5s --health-timeout 3s --health-retries 30
+    env:
+      TEST_MYSQL_URL: mysql://root:root@127.0.0.1:3306
     steps:
       - uses: actions/checkout@v7
       - name: Setup Node.js
@@ -36,7 +38,7 @@ jobs:
         env:
           # `prisma validate` resolves env("DATABASE_URL") and fails when it
           # is unset; the value is never connected to during validation.
-          DATABASE_URL: postgresql://ci:ci@localhost:5432/ci?schema=public
+          DATABASE_URL: mysql://ci:ci@localhost:3306/ci
       - name: Lint
         run: npm run lint
       - name: Typecheck
@@ -50,20 +52,25 @@ jobs:
           exit "$status"
       - name: Unit + integration tests with coverage (lib layer, gated)
         # One run: test:coverage executes the full suite, so a separate
-        # `npm test` would run every embedded-Postgres suite twice.
+        # `npm test` would run every MySQL-backed suite twice.
         run: npm run test:coverage
       - name: Migrations match schema.prisma
         # Migrations are hand-written SQL; fail if they drift from the schema.
+        # On MySQL the shadow database must exist; Prisma empties it before
+        # use. Linux MySQL keeps table-name case (lower_case_table_names=0),
+        # which this check needs: on Windows/macOS servers it reports every
+        # table as changed.
         run: |
+          mysql -h 127.0.0.1 -uroot -proot -e "CREATE DATABASE IF NOT EXISTS hrms_shadow"
           npx prisma migrate diff \
             --from-migrations prisma/migrations \
             --to-schema-datamodel prisma/schema.prisma \
-            --shadow-database-url "postgresql://postgres:postgres@localhost:5432/shadow" \
+            --shadow-database-url "mysql://root:root@127.0.0.1:3306/hrms_shadow" \
             --exit-code
       - name: Build
         run: npm run build
         env:
-          DATABASE_URL: postgresql://ci:ci@localhost:5432/ci?schema=public
+          DATABASE_URL: mysql://ci:ci@localhost:3306/ci
           SESSION_SECRET: ci-only-build-secret-at-least-32-characters
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
@@ -71,6 +78,7 @@ jobs:
         run: npm run test:e2e
         env:
           SESSION_SECRET: ci-e2e-secret-at-least-32-characters-long
+          E2E_DATABASE_URL: mysql://root:root@127.0.0.1:3306/hrms_e2e
           TZ: UTC
       - name: Upload Playwright report on failure
         if: failure()

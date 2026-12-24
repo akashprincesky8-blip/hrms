@@ -111,7 +111,7 @@ export const PATCH = handle<Ctx>(async (req, { params }) => {
   if (selfReviewDue && managerReviewDue && managerReviewDue < selfReviewDue) return jsonError("The manager review is due on or after the self review");
 
   const updated = await db.$transaction(async (tx) => {
-    const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "AppraisalCycle" WHERE id = ${id} AND "companyId" = ${session.companyId} FOR UPDATE`;
+    const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM AppraisalCycle WHERE id = ${id} AND companyId = ${session.companyId} FOR UPDATE`;
     if (!rows.length) throw new ApiError(404, "Appraisal cycle not found");
     const cycle = await tx.appraisalCycle.findUniqueOrThrow({ where: { id } });
     if (cycle.status === "CLOSED") throw new ApiError(409, "A closed cycle cannot be changed");
@@ -138,7 +138,7 @@ export const DELETE = handle<Ctx>(async (_req, { params }) => {
   await requirePermission(session, "performance.calibrate", "COMPANY");
   const { id } = await params;
   await db.$transaction(async (tx) => {
-    const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "AppraisalCycle" WHERE id = ${id} AND "companyId" = ${session.companyId} FOR UPDATE`;
+    const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM AppraisalCycle WHERE id = ${id} AND companyId = ${session.companyId} FOR UPDATE`;
     if (!rows.length) throw new ApiError(404, "Appraisal cycle not found");
     const cycle = await tx.appraisalCycle.findUniqueOrThrow({ where: { id } });
     if (cycle.status !== "DRAFT") throw new ApiError(409, "Only a draft cycle can be deleted");

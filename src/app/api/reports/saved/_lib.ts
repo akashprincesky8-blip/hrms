@@ -5,7 +5,7 @@ import { CSV_BOM } from "@/lib/client";
 import { ApiError } from "@/lib/errors";
 import { permissionScope } from "@/lib/permissions";
 import {
-  csvFileName, DATASETS, datasetAccess, deniedFields, reportConfigSchema, reportCsv, reportSessions, storedConfig,
+  csvFileName, DATASETS, datasetAccess, deniedFields, jsonStringList, reportConfigSchema, reportCsv, reportSessions, storedConfig,
   type ReportConfig, type ReportResult, type ReportSession,
 } from "@/lib/report-builder";
 
@@ -52,7 +52,7 @@ export function storableConfig(config: ReportConfig): Prisma.InputJsonValue {
 /** A saved report of the company the session may open: its owner, a role it is shared with, or a schedule recipient. */
 export async function loadVisibleReport(session: ReportSession, id: string) {
   const report = await db.savedReport.findFirst({ where: { id, companyId: session.companyId } });
-  if (!report || (report.createdById !== session.sub && !report.sharedRoles.includes(session.role) && !report.recipientIds.includes(session.sub))) throw new ApiError(404, "Report not found");
+  if (!report || (report.createdById !== session.sub && !jsonStringList(report.sharedRoles).includes(session.role) && !jsonStringList(report.recipientIds).includes(session.sub))) throw new ApiError(404, "Report not found");
   return report;
 }
 
@@ -130,8 +130,8 @@ export function reportView(session: ReportSession, report: SavedReport) {
   const editable = canEdit(session, report);
   return {
     id: report.id, name: report.name, dataset: report.dataset, datasetLabel: DATASETS[report.dataset as keyof typeof DATASETS]?.label ?? report.dataset,
-    config: report.configJson, sharedRoles: report.sharedRoles, frequency: report.frequency, scheduleDay: report.scheduleDay,
-    recipientIds: editable ? report.recipientIds : undefined, lastRunAt: report.lastRunAt, createdAt: report.createdAt, updatedAt: report.updatedAt,
+    config: report.configJson, sharedRoles: jsonStringList(report.sharedRoles), frequency: report.frequency, scheduleDay: report.scheduleDay,
+    recipientIds: editable ? jsonStringList(report.recipientIds) : undefined, lastRunAt: report.lastRunAt, createdAt: report.createdAt, updatedAt: report.updatedAt,
     mine: report.createdById === session.sub, canEdit: editable,
   };
 }

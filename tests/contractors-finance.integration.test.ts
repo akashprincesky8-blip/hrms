@@ -1,12 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
-import { PrismaPg } from "@prisma/adapter-pg";
-import EmbeddedPostgres from "embedded-postgres";
-import { createRequire } from "node:module";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:net";
+import { startTestDb, type TestDb } from "./helpers/test-db";
 
 // Audit fixes for contractors, supplier invoices, client invoices, finance,
 // Tally sync and the AI assistant, against the real migrations.
@@ -78,8 +72,7 @@ async function upload(who: Who, fields: Record<string, string>) {
 }
 
 describe("contractors, invoices, finance and AI audit fixes (database)", () => {
-  let pg: EmbeddedPostgres;
-  let dir: string;
+  let t: TestDb;
   let db: PrismaClient;
   const env = { gstin: process.env.COMPANY_GSTIN, state: process.env.COMPANY_STATE_CODE, key: process.env.DOCUMENT_KEY_HEX };
 
@@ -87,20 +80,8 @@ describe("contractors, invoices, finance and AI audit fixes (database)", () => {
     process.env.COMPANY_GSTIN = GJ; // a Gujarat company: the old code only allowed GST for state 27
     process.env.COMPANY_STATE_CODE = "24";
     process.env.DOCUMENT_KEY_HEX = "ab".repeat(32);
-    const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as { port: number }).port;
-    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-    dir = await mkdtemp(join(tmpdir(), "hrms-contractors-finance-"));
-    pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: true, autoRehydrateSymlinks: true, onLog: () => {}, onError: () => {} });
-    await pg.initialise(); await pg.start();
-    const client = pg.getPgClient(); await client.connect();
-    const root = join(process.cwd(), "prisma/migrations");
-    for (const name of (await readdir(root)).filter((n) => /^\d/.test(n)).sort()) await client.query(await readFile(join(root, name, "migration.sql"), "utf8"));
-    await client.end();
-    const require = createRequire(import.meta.url);
-    const generated = require(join(process.cwd(), "node_modules/.prisma/route-test-client")) as { PrismaClient: new (options: unknown) => PrismaClient };
-    db = new generated.PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:test@localhost:${port}/postgres` }) });
+    t = await startTestDb("contractors-finance");
+    db = t.db;
     shared.db = db;
     clearModuleCache();
 
@@ -131,16 +112,11 @@ describe("contractors, invoices, finance and AI audit fixes (database)", () => {
     for (const [key, value] of [["COMPANY_GSTIN", env.gstin], ["COMPANY_STATE_CODE", env.state], ["DOCUMENT_KEY_HEX", env.key]] as const) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
-    // The pg driver adapter can keep the losing connection of the concurrent
-    // Serializable approval test checked out, so pool.end() would wait forever;
-    // bound it (embedded Postgres' fast stop closes any connection left).
-    await Promise.race([db?.$disconnect(), new Promise((resolve) => setTimeout(resolve, 5_000))]);
-    await pg?.stop();
-    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }).catch(() => {});
+    await t?.stop(); // bounded disconnect, then drops the test database
   }, 120_000);
 
   it("drops the no-op supplier invoice period trigger (audit D12)", async () => {
-    const rows = await db.$queryRaw<{ n: bigint }[]>`SELECT count(*) AS n FROM pg_trigger WHERE tgname = 'invoice_period_guard'`;
+    const rows = await db.$queryRaw<{ n: bigint }[]>`SELECT COUNT(*) AS n FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND (TRIGGER_NAME = 'invoice_period_guard' OR EVENT_OBJECT_TABLE = 'SupplierInvoice')`;
     expect(Number(rows[0].n)).toBe(0);
   });
 
@@ -197,7 +173,7 @@ describe("contractors, invoices, finance and AI audit fixes (database)", () => {
     expect(mh.body.error).toMatch(/state 27.*state 24/);
     expect((await create("INV-1", "2026-11", { gst: 180, supplierGstin: GJ })).status).toBe(200);
     expect((await create("INV-2", "2026-11")).status).toBe(200);
-    const audit = await db.auditLog.findFirst({ where: { action: "SUPPLIER_INVOICE_CREATE", metaJson: { path: ["supplierGstin"], equals: GJ } } });
+    const audit = await db.auditLog.findFirst({ where: { action: "SUPPLIER_INVOICE_CREATE", metaJson: { path: "$.supplierGstin", equals: GJ } } });
     expect(audit).not.toBeNull();
 
     const list = await call(HR, supplierInvoices, "GET", "/api/contractors/invoices?month=2026-11&id=p1");

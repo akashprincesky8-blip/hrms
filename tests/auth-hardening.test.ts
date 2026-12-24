@@ -160,13 +160,15 @@ describe("demo seed guard (audit D8)", () => {
       "postgresql://u:p@localhost:5432/db", "postgresql://u:p@127.0.0.1/db", "postgresql://u:p@[::1]:5432/db",
       "postgresql://nupurhrms:nupurhrms@localhost:55432/nupurhrms?schema=public",
       "postgresql://u:p@localhost/db?host=/var/run/postgresql",
+      "mysql://root:root@127.0.0.1:3306/hrms_demo", "mysql://u:p@localhost:3306/hrms_e2e",
+      "mysql://u:p@localhost/db?socket=/var/run/mysqld/mysqld.sock",
     ]) {
       expect(demoSeedRefusal({ DATABASE_URL: url }), url).toBeNull();
     }
   });
 
   it("refuses remote, ambiguous or missing databases unless explicitly allowed", () => {
-    for (const url of ["postgresql://u:p@db:5432/db", "postgresql://u:p@prod.example.com/db", "postgresql://u:p@localhost.evil.example/db", "postgresql://u:p@localhost/db?host=prod.example.com", "not a url", undefined]) {
+    for (const url of ["postgresql://u:p@db:5432/db", "postgresql://u:p@prod.example.com/db", "postgresql://u:p@localhost.evil.example/db", "postgresql://u:p@localhost/db?host=prod.example.com", "mysql://u:p@db.example.com:3306/hrlast", "mysql://u:p@db:3306/db?socket=/tmp/mysql.sock&host=prod.example.com", "not a url", undefined]) {
       expect(demoSeedRefusal({ DATABASE_URL: url }), String(url)).toMatch(/./);
     }
     expect(demoSeedRefusal({ DATABASE_URL: "postgresql://u:p@db:5432/db", ALLOW_DEMO_SEED: "true" })).toBeNull();

@@ -164,7 +164,7 @@ export type LoadedAppraisal = { appraisal: Appraisal; cycle: AppraisalCycle; goa
 
 /** Lock the appraisal row for this transaction, then load it with its cycle and goals. */
 export async function lockAppraisal(tx: Tx, companyId: string, id: string): Promise<LoadedAppraisal> {
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "Appraisal" WHERE id = ${id} AND "companyId" = ${companyId} FOR UPDATE`;
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM Appraisal WHERE id = ${id} AND companyId = ${companyId} FOR UPDATE`;
   if (!rows.length) throw new ApiError(404, "Appraisal not found");
   return loadAppraisal(tx, companyId, id);
 }

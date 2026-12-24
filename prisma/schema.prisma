@@ -9,7 +9,7 @@ generator client {
 }
 
 datasource db {
-  provider = "postgresql"
+  provider = "mysql"
   url      = env("DATABASE_URL")
 }
 
@@ -154,12 +154,12 @@ model Company {
   id                       String                 @id @default(cuid())
   name                     String
   code                     String                 @unique
-  legalName                String?
+  legalName                String?                @db.Text
   // Country preset drives statutory defaults (e.g. "IN" → PF/ESI/PT/TDS, Factories Act-style OT rules)
   country                  String                 @default("IN")
   currency                 String                 @default("INR")
   timezone                 String                 @default("Asia/Kolkata")
-  logoUrl                  String?
+  logoUrl                  String?                @db.Text
   isSuspended              Boolean                @default(false)
   createdByPlatformAdminId String?
   createdByPlatformAdmin   PlatformAdmin?         @relation(fields: [createdByPlatformAdminId], references: [id], onDelete: SetNull)
@@ -249,7 +249,7 @@ model PlatformAdmin {
   id            String             @id @default(cuid())
   slot          Int                @unique
   name          String
-  email         String             @unique
+  email         String             @unique @db.VarChar(254)
   passwordHash  String
   isActive      Boolean            @default(true)
   tokenVersion  Int                @default(0)
@@ -264,7 +264,7 @@ model PlatformPlan {
   name         String    @unique
   monthlyPrice Decimal   @default(0) @db.Decimal(12, 2)
   annualPrice  Decimal   @default(0) @db.Decimal(12, 2)
-  description  String?
+  description  String?   @db.Text
   isActive     Boolean   @default(true)
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
@@ -320,7 +320,7 @@ model CompanySettings {
 model User {
   webAuthnCredentials WebAuthnCredential[]
   id                  String               @id @default(cuid())
-  email               String               @unique
+  email               String               @unique @db.VarChar(254)
   passwordHash        String
   role                Role                 @default(EMPLOYEE)
   companyId           String
@@ -386,7 +386,7 @@ model Location {
   companyId             String
   company               Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
   name                  String
-  address               String?
+  address               String?           @db.Text
   geoLat                Float?
   geoLng                Float?
   // Geo-fence radius for mobile punch-in validation (meters). Factory
@@ -414,7 +414,7 @@ model Location {
   plantHolidays         PlantHoliday[]
   canteenMeals          CanteenMeal[]
   /// Stage 6: industry and zone used to pick the published MIN_WAGE row.
-  minWageIndustry       String?
+  minWageIndustry       String?           @db.VarChar(255) // zod max 200
   minWageZone           String?
   payslips              Payslip[]
 
@@ -440,14 +440,14 @@ model Employee {
   userId          String?                 @unique
   firstName       String
   lastName        String
-  email           String
+  email           String                  @db.VarChar(254)
   phone           String?
   gender          Gender?
-  dateOfBirth     DateTime?
-  dateOfJoining   DateTime
+  dateOfBirth     DateTime?               @db.Date
+  dateOfJoining   DateTime                @db.Date
   dateOfLeaving   DateTime?               @db.Date
-  photoUrl        String?
-  address         String?
+  photoUrl        String?                 @db.Text
+  address         String?                 @db.Text
 
   departmentId  String?
   department    Department?  @relation(fields: [departmentId], references: [id], onDelete: SetNull)
@@ -590,7 +590,7 @@ model ShiftSwapRequest {
   date              DateTime?        @db.Date
   fromShiftTypeId   String?
   toShiftTypeId     String?
-  reason            String?
+  reason            String?          @db.Text
   approvalRequestId String?
   decidedAt         DateTime?
 }
@@ -634,7 +634,7 @@ model AttendanceRecord {
   otMinutes Int @default(0)
 
   isRegularized Boolean @default(false)
-  notes         String?
+  notes         String? @db.Text
 
   // Presence verification captured at each punch (see src/lib/biometrics.ts).
   biometricJson  Json?
@@ -660,7 +660,7 @@ model PunchVerification {
   companyId  String
   employeeId String
   tokenHash  String            @unique
-  purpose    String
+  purpose    String            @db.Text
   moment     String
   expiresAt  DateTime
   consumedAt DateTime?
@@ -679,7 +679,7 @@ model FaceTemplate {
   employeeId  String
   employee    Employee      @relation(fields: [employeeId], references: [id], onDelete: Cascade)
   templateId  String        @unique
-  vector      Float[]
+  vector      Json // was Float[] (PostgreSQL array): JSON array on MySQL
   samples     Int           @default(0)
   quality     Float?
   engine      String        @default("face-api")
@@ -716,7 +716,8 @@ model WebAuthnCredential {
   companyId    String
   userId       String
   user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  credentialId String    @unique
+  /// base64url, compared case-sensitively: utf8mb4_bin (set in the baseline migration).
+  credentialId String    @unique @db.VarChar(768)
   publicKey    Bytes
   counter      Int       @default(0)
   transports   Json?
@@ -734,7 +735,8 @@ model WebAuthnChallenge {
   id        String   @id @default(cuid())
   companyId String
   userId    String
-  challenge String   @unique
+  /// base64url, compared case-sensitively: utf8mb4_bin (set in the baseline migration).
+  challenge String   @unique @db.VarChar(255)
   purpose   String
   expiresAt DateTime
   createdAt DateTime @default(now())
@@ -784,11 +786,11 @@ model RegularizationRequest {
   date       DateTime      @db.Date
   checkInAt  DateTime
   checkOutAt DateTime
-  reason     String
+  reason     String        @db.Text
   status     RequestStatus @default(PENDING)
   reviewerId String?
   reviewedAt DateTime?
-  reviewNote String?
+  reviewNote String?       @db.Text
   createdAt  DateTime      @default(now())
 
   @@unique([employeeId, date])
@@ -827,7 +829,7 @@ model OvertimeLog {
   status         OvertimeStatus @default(AUTO_DRAFT)
   approvedById   String?
   approvedAt     DateTime?
-  reason         String?
+  reason         String?        @db.Text
   payslipId      String?
   payslip        Payslip?       @relation(fields: [payslipId], references: [id], onDelete: SetNull)
 
@@ -891,13 +893,13 @@ model LeaveRequest {
   endDate       DateTime           @db.Date
   days          Decimal            @db.Decimal(6, 2)
   isHalfDay     Boolean            @default(false)
-  reason        String
-  attachmentUrl String?
+  reason        String             @db.Text
+  attachmentUrl String?            @db.Text
   status        LeaveRequestStatus @default(PENDING)
   reviewerId    String?
   reviewer      Employee?          @relation("LeaveReviewer", fields: [reviewerId], references: [id], onDelete: SetNull)
   reviewedAt    DateTime?
-  reviewNote    String?
+  reviewNote    String?            @db.Text
   createdAt     DateTime           @default(now())
 
   @@index([employeeId, status])
@@ -916,7 +918,7 @@ model SalaryStructure {
   isDefault      Boolean @default(false)
 
   employees   EmployeeSalary[]
-  description String?
+  description String?          @db.Text
   isActive    Boolean          @default(true)
   updatedAt   DateTime         @default(now()) @updatedAt
 
@@ -933,13 +935,36 @@ model EmployeeSalary {
   effectiveFrom DateTime        @db.Date
 }
 
-// Internal serialization sentinel maintained by database triggers.
-model PayrollPeriodGuard {
-  companyId String
-  month     String
-  version   BigInt @default(0)
+/// Transaction-scoped named locks (src/lib/db-lock.ts), the MySQL stand-in for
+/// PostgreSQL advisory locks. One row per key, e.g. `period:<companyId>:<YYYY-MM>`
+/// (payroll period) or `attlock:<companyId>:<YYYY-MM>` (attendance lock). The
+/// guard triggers in prisma/migrations/*_mysql_guards take the same keys
+/// FOR SHARE / FOR UPDATE. Replaces PostgreSQL's PayrollPeriodGuard table.
+model HrmsLock {
+  lockKey String @id @db.VarChar(255)
+}
 
-  @@id([companyId, month])
+/// "I am about to write under this key" markers left by the guard triggers when
+/// a HrmsLock key does not exist yet (one row per key and connection, so
+/// concurrent writers never collide). Triggers cannot create the HrmsLock row
+/// itself without X-locking it, so an exclusive claim (hrms_lock_claim) locks
+/// and deletes these rows, which makes it wait for every in-flight writer.
+model HrmsLockIntent {
+  lockKey String @db.VarChar(255)
+  connId  BigInt
+
+  @@id([lockKey, connId])
+}
+
+/// Per-transaction switches read by the guard triggers (src/lib/db-lock.ts
+/// withTxFlag): a row (CONNECTION_ID(), 'payroll_write') written inside the
+/// transaction and deleted before it ends (a rollback removes it as well).
+/// Replaces PostgreSQL's set_config('hrms.payroll_write', 'on', true).
+model HrmsTxFlag {
+  connId BigInt
+  flag   String @db.VarChar(32)
+
+  @@id([connId, flag])
 }
 
 model PayrollRun {
@@ -1006,8 +1031,8 @@ model JobOpening {
   id           String   @id @default(cuid())
   companyId    String
   company      Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  title        String
-  description  String?
+  title        String   @db.Text
+  description  String?  @db.Text
   departmentId String?
   openings     Int      @default(1)
   isOpen       Boolean  @default(true)
@@ -1026,13 +1051,13 @@ model JobApplication {
   id               String      @id @default(cuid())
   openingId        String
   opening          JobOpening  @relation(fields: [openingId], references: [id], onDelete: Cascade)
-  candidateName    String
-  email            String
+  candidateName    String      @db.Text
+  email            String      @db.VarChar(254)
   phone            String?
-  resumeUrl        String?
+  resumeUrl        String?     @db.Text
   stage            String      @default("APPLIED") // APPLIED | SCREENING | INTERVIEW | OFFER | HIRED | REJECTED
   rating           Int?
-  notes            String?
+  notes            String?     @db.Text
   appliedAt        DateTime    @default(now())
   companyId        String?
   source           String?
@@ -1040,7 +1065,7 @@ model JobApplication {
   expectedCtc      Decimal?    @db.Decimal(14, 2)
   noticeDays       Int?
   resumeDocumentId String?
-  rejectReason     String?
+  rejectReason     String?     @db.Text
   employeeId       String?
   updatedAt        DateTime    @default(now()) @updatedAt
   interviews       Interview[]
@@ -1052,10 +1077,10 @@ model JobApplication {
 model Goal {
   id           String    @id @default(cuid())
   employeeId   String
-  title        String
-  kra          String? // key result area
+  title        String    @db.Text
+  kra          String?   @db.Text // key result area
   weightage    Int       @default(20) // percent
-  target       String?
+  target       String?   @db.Text
   progress     Int       @default(0) // percent
   dueDate      DateTime?
   createdAt    DateTime  @default(now())
@@ -1077,8 +1102,8 @@ model Appraisal {
   selfRating              Decimal?  @db.Decimal(4, 2)
   managerRating           Decimal?  @db.Decimal(4, 2)
   finalRating             Decimal?  @db.Decimal(4, 2)
-  strengths               String?
-  improvements            String?
+  strengths               String?   @db.Text
+  improvements            String?   @db.Text
   status                  String    @default("DRAFT")
   createdAt               DateTime  @default(now())
   companyId               String?
@@ -1128,9 +1153,9 @@ model TrainingProgram {
   id          String   @id @default(cuid())
   companyId   String
   company     Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  title       String
+  title       String   @db.Text
   category    String   @default("GENERAL")
-  description String?
+  description String?  @db.Text
   durationHrs Int      @default(1)
   isMandatory Boolean  @default(false) // e.g. safety induction for the plant
   createdAt   DateTime @default(now())
@@ -1165,18 +1190,18 @@ model TrainingAssignment {
 // ---------- Expenses & assets (module: roadmap phase 2) ----------
 
 model ExpenseClaim {
-  reviewNote   String?
+  reviewNote   String?       @db.Text
   paidAt       DateTime?
   paymentRef   String?
   id           String        @id @default(cuid())
   employeeId   String
   employee     Employee      @relation(fields: [employeeId], references: [id], onDelete: Cascade)
-  title        String
+  title        String        @db.Text
   category     String        @default("TRAVEL")
   amount       Decimal       @db.Decimal(12, 2)
   currency     String        @default("INR")
   expenseDate  DateTime      @db.Date
-  receiptUrl   String?
+  receiptUrl   String?       @db.Text
   status       RequestStatus @default(PENDING)
   reviewedById String?
   reviewedAt   DateTime?
@@ -1201,7 +1226,7 @@ model Asset {
   usefulLifeMonths   Int?
   salvageValue       Decimal?          @db.Decimal(12, 2)
   status             String            @default("IN_STOCK")
-  condition          String?
+  condition          String?           @db.Text
   updatedAt          DateTime          @default(now()) @updatedAt
 }
 
@@ -1213,10 +1238,10 @@ model AssetAssignment {
   employee           Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
   assignedAt         DateTime  @default(now())
   returnedAt         DateTime?
-  condition          String?
+  condition          String?   @db.Text
   issuedById         String?
-  conditionAtIssue   String?
-  conditionAtReturn  String?
+  conditionAtIssue   String?   @db.Text
+  conditionAtReturn  String?   @db.Text
   returnAcceptedById String?
   acknowledgedAt     DateTime?
   dueBackOn          DateTime? @db.Date
@@ -1256,7 +1281,7 @@ model ContractorWorker {
   contractorId String
   name         String
   badgeNo      String?
-  idProof      String?
+  idProof      String?    @db.Text
   trade        String? // fitter, welder, helper...
   isActive     Boolean    @default(true)
 
@@ -1273,25 +1298,25 @@ model SafetyIncident {
   employee            Employee?        @relation("IncidentReporter", fields: [employeeId], references: [id], onDelete: SetNull)
   type                IncidentType
   severity            IncidentSeverity @default(LOW)
-  description         String
-  correctiveAction    String?
+  description         String           @db.Text
+  correctiveAction    String?          @db.Text
   status              String           @default("OPEN") // OPEN | INVESTIGATING | CLOSED
   reportedAt          DateTime         @default(now())
   closedAt            DateTime?
   incidentNo          String?
   occurredAt          DateTime?
-  area                String?
+  area                String?          @db.Text
   injuredEmployeeId   String?
   injuredEmployee     Employee?        @relation("IncidentInjured", fields: [injuredEmployeeId], references: [id], onDelete: SetNull)
-  injuryNature        String?
-  bodyPart            String?
+  injuryNature        String?          @db.Text
+  bodyPart            String?          @db.Text
   lostDays            Int?
-  rootCause           String?
+  rootCause           String?          @db.Text
   actionOwnerId       String?
   actionDueOn         DateTime?        @db.Date
   reportable          Boolean          @default(false)
   authorityReportedOn DateTime?        @db.Date
-  authorityRef        String?
+  authorityRef        String?          @db.Text
   createdById         String?
   closedById          String?
   updatedAt           DateTime         @default(now()) @updatedAt
@@ -1304,11 +1329,11 @@ model PPEIssue {
   id          String    @id @default(cuid())
   employeeId  String
   employee    Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
-  item        String // helmet, gloves, safety shoes, goggles...
+  item        String    @db.Text // helmet, gloves, safety shoes, goggles...
   issuedAt    DateTime  @default(now())
   returnDueAt DateTime?
   returnedAt  DateTime?
-  condition   String?
+  condition   String?   @db.Text
 }
 
 // ---------- Communication, documents & audit ----------
@@ -1317,8 +1342,8 @@ model Announcement {
   id           String               @id @default(cuid())
   companyId    String
   company      Company              @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  title        String
-  body         String
+  title        String               @db.Text
+  body         String               @db.Text
   audience     AnnouncementAudience @default(ALL)
   departmentId String?
   department   Department?          @relation(fields: [departmentId], references: [id], onDelete: SetNull)
@@ -1330,10 +1355,10 @@ model Notification {
   id        String    @id @default(cuid())
   userId    String
   user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  title     String
-  body      String?
+  title     String    @db.Text
+  body      String?   @db.Text
   type      String    @default("INFO")
-  link      String?
+  link      String?   @db.Text
   isRead    Boolean   @default(false)
   createdAt DateTime  @default(now())
   /// Set once the web-push dispatcher has handled it (sent or skipped).
@@ -1350,10 +1375,13 @@ model PushSubscription {
   id         String    @id @default(cuid())
   userId     String
   user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  endpoint   String    @unique
-  p256dh     String
+  /// Push service URLs can exceed 191 characters (validation allows 1000); the
+  /// unique index covers the first 768 (InnoDB 3072-byte key limit). Capability URL with a
+  /// case-sensitive token: utf8mb4_bin (set in the baseline migration).
+  endpoint   String    @unique(length: 768) @db.VarChar(1000)
+  p256dh     String    @db.VarChar(255) // zod max 200
   auth       String
-  userAgent  String?
+  userAgent  String?   @db.Text
   createdAt  DateTime  @default(now())
   lastUsedAt DateTime?
 
@@ -1364,11 +1392,12 @@ model PushSubscription {
 /// to a key is stored and returned again for repeats.
 model IdempotencyKey {
   id        String   @id @default(cuid())
+  /// Client-chosen [A-Za-z0-9_-] key, compared case-sensitively: utf8mb4_bin (set in the baseline migration).
   key       String   @unique
   userId    String?
-  path      String
+  path      String   @db.Text
   status    Int?
-  body      String?
+  body      String?  @db.LongText
   createdAt DateTime @default(now())
 
   @@index([createdAt])
@@ -1381,13 +1410,13 @@ model Document {
   status     RequestStatus @default(PENDING)
   verifiedBy String?
   verifiedAt DateTime?
-  remarks    String?
+  remarks    String?       @db.Text
   id         String        @id @default(cuid())
   employeeId String?
   employee   Employee?     @relation(fields: [employeeId], references: [id], onDelete: Cascade)
   name       String
   type       DocumentType  @default(OTHER)
-  fileUrl    String
+  fileUrl    String        @db.Text
   expiryDate DateTime?     @db.Date
   uploadedAt DateTime      @default(now())
   /// Audit fixes: tenant and owner, so candidate resumes and contractor proofs can be stored.
@@ -1440,15 +1469,15 @@ model Client {
   type          ClientType @default(CUSTOMER)
   gstin         String?
   pan           String?
-  addressLine1  String?
-  addressLine2  String?
+  addressLine1  String?    @db.Text
+  addressLine2  String?    @db.Text
   city          String?
   state         String?
   pincode       String?
   country       String     @default("India")
   contactPerson String?
   phone         String?
-  email         String?
+  email         String?    @db.VarChar(254)
   isActive      Boolean    @default(true)
   createdAt     DateTime   @default(now())
   updatedAt     DateTime   @updatedAt
@@ -1482,8 +1511,8 @@ model Invoice {
   total      Decimal @db.Decimal(12, 2)
   amountPaid Decimal @default(0) @db.Decimal(12, 2)
 
-  notes              String?
-  termsText          String?
+  notes              String?   @db.Text
+  termsText          String?   @db.Text
   createdById        String?
   tallySyncedAt      DateTime?
   tallySyncVersion   String?
@@ -1504,7 +1533,7 @@ model InvoiceLine {
   id          String  @id @default(cuid())
   invoiceId   String
   invoice     Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
-  description String
+  description String  @db.Text
   hsnCode     String? // SAC/HSN code, e.g. 998514 for manpower supply
   qty         Decimal @default(1) @db.Decimal(10, 3)
   rate        Decimal @db.Decimal(12, 2)
@@ -1519,12 +1548,12 @@ model TallySyncLog {
   id            String   @id @default(cuid())
   companyId     String
   company       Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  endpoint      String
+  endpoint      String   @db.Text
   version       String   @default("prime2.1")
   kind          String // SYNC | EXPORT_MASTERS | EXPORT_VOUCHERS | STATUS
   status        String // SUCCESS | ERROR
   voucherCount  Int      @default(0)
-  message       String?
+  message       String?  @db.Text
   initiatedById String?
   createdAt     DateTime @default(now())
 
@@ -1543,10 +1572,10 @@ model LateAdjustment {
    */
   requestedSeconds Int?
   approvedSeconds  Int?
-  reason           String
+  reason           String           @db.Text
   status           RequestStatus    @default(PENDING)
   reviewerId       String?
-  reviewNote       String?
+  reviewNote       String?          @db.Text
   reviewedAt       DateTime?
   createdAt        DateTime         @default(now())
 
@@ -1570,7 +1599,7 @@ model WorkSite {
   clientId    String
   client      Client           @relation(fields: [clientId], references: [id], onDelete: Restrict)
   name        String
-  address     String
+  address     String           @db.Text
   lat         Float
   lng         Float
   radius      Int
@@ -1589,8 +1618,8 @@ model SiteAssignment {
   shiftId    String
   shift      ShiftType         @relation(fields: [shiftId], references: [id], onDelete: Restrict)
   date       DateTime          @db.Date
-  purpose    String
-  supervisor String
+  purpose    String            @db.Text
+  supervisor String            @db.Text
   assignedBy String
   createdAt  DateTime          @default(now())
   attendance AttendanceRecord?
@@ -1605,13 +1634,13 @@ model GatePass {
   date        DateTime         @db.Date
   attendance  AttendanceRecord @relation(fields: [employeeId, date], references: [employeeId, date], onDelete: Restrict)
   kind        String
-  destination String
-  reason      String
+  destination String           @db.Text
+  reason      String           @db.Text
   expectedAt  DateTime
   status      RequestStatus    @default(PENDING)
   paid        Boolean          @default(true)
   reviewer    String?
-  note        String?
+  note        String?          @db.Text
   exitAt      DateTime?
   returnAt    DateTime?
   exitPoint   Json?
@@ -1626,11 +1655,11 @@ model SalaryAdvance {
   id         String        @id @default(cuid())
   employeeId String
   employee   Employee      @relation(fields: [employeeId], references: [id], onDelete: Restrict)
-  reason     String
+  reason     String        @db.Text
   amount     Decimal       @db.Decimal(12, 2)
   status     RequestStatus @default(PENDING)
   reviewer   String?
-  note       String?
+  note       String?       @db.Text
   paidAt     DateTime?
   paymentRef String?
   createdAt  DateTime      @default(now())
@@ -1663,11 +1692,11 @@ model CashEntry {
   date      DateTime      @db.Date
   amount    Decimal       @db.Decimal(12, 2)
   category  String
-  purpose   String
+  purpose   String        @db.Text
   createdBy String
   reviewer  String?
   status    RequestStatus @default(PENDING)
-  note      String?
+  note      String?       @db.Text
 
   @@unique([companyId, voucher])
 }
@@ -1676,7 +1705,7 @@ model HRTask {
   id          String           @id @default(cuid())
   companyId   String
   company     Company          @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  title       String
+  title       String           @db.Text
   assignedTo  String
   createdBy   String
   due         DateTime         @db.Date
@@ -1695,7 +1724,7 @@ model TaskComment {
   taskId    String
   task      HRTask   @relation(fields: [taskId], references: [id], onDelete: Restrict)
   author    String
-  body      String
+  body      String   @db.Text
   createdAt DateTime @default(now())
 
   @@index([taskId, createdAt])
@@ -1713,7 +1742,7 @@ model ExitCase {
   net              Decimal              @db.Decimal(14, 2)
   status           String               @default("PENDING")
   reviewer         String?
-  note             String?
+  note             String?              @db.Text
   paymentRef       String?
   paidAt           DateTime?
   paidOn           DateTime?            @db.Date
@@ -1735,7 +1764,7 @@ model CompensationPolicy {
   proposedBy String
   reviewedBy String?
   reviewedAt DateTime?
-  note       String?
+  note       String?       @db.Text
   status     RequestStatus @default(PENDING)
   createdAt  DateTime      @default(now())
 
@@ -1760,7 +1789,7 @@ model SupplierInvoice {
   preparedBy      String
   reviewedBy      String?
   reviewedAt      DateTime?
-  note            String?
+  note            String?                 @db.Text
   paymentRef      String?
   paidAt          DateTime?
   paidOn          DateTime?               @db.Date
@@ -1775,7 +1804,7 @@ model TaskAttachment {
   taskId     String
   task       HRTask   @relation(fields: [taskId], references: [id], onDelete: Cascade)
   companyId  String
-  filename   String
+  filename   String   @db.Text
   mime       String
   size       Int
   encrypted  Bytes
@@ -1814,12 +1843,12 @@ model HourExtensionRequest {
   requestedAt      DateTime
   requestedMinutes Int
   approvedMinutes  Int?
-  reason           String
+  reason           String            @db.Text
   category         OvertimeType      @default(WEEKDAY)
   compOffMinutes   Int               @default(0)
   status           RequestStatus     @default(PENDING)
   reviewerId       String?
-  reviewNote       String?
+  reviewNote       String?           @db.Text
   reviewedAt       DateTime?
   attendance       AttendanceRecord? @relation(fields: [attendanceId], references: [id], onDelete: Cascade)
   attendanceId     String?
@@ -1937,7 +1966,7 @@ model ApprovalRequest {
   module            String
   entityType        String
   entityId          String
-  title             String
+  title             String           @db.Text
   requesterUserId   String?
   subjectEmployeeId String?
   policyId          String?
@@ -1970,7 +1999,7 @@ model ApprovalAction {
   actorUserId String
   onBehalfOf  String?
   decision    String
-  comment     String?
+  comment     String?         @db.Text
   createdAt   DateTime        @default(now())
 
   @@index([requestId])
@@ -1985,7 +2014,7 @@ model ApprovalDelegation {
   module     String?
   startsOn   DateTime @db.Date
   endsOn     DateTime @db.Date
-  reason     String?
+  reason     String?  @db.Text
   createdAt  DateTime @default(now())
 
   @@index([companyId, fromUserId])
@@ -2010,8 +2039,8 @@ model StatutoryRule {
   effectiveFrom DateTime   @db.Date
   effectiveTo   DateTime?  @db.Date
   payloadJson   Json
-  sourceRef     String
-  notes         String?
+  sourceRef     String     @db.Text
+  notes         String?    @db.Text
   status        RuleStatus @default(DRAFT)
   version       Int        @default(1)
   supersedesId  String?
@@ -2055,7 +2084,7 @@ model Separation {
   employee          Employee        @relation(fields: [employeeId], references: [id], onDelete: NoAction)
   type              SeparationType
   stage             SeparationStage @default(REQUESTED)
-  reason            String
+  reason            String          @db.Text
   requestedOn       DateTime        @db.Date
   noticeDays        Int             @default(0)
   noticeStart       DateTime?       @db.Date
@@ -2085,7 +2114,7 @@ model EmployeeStatusHistory {
   toStatus    EmployeeStatus
   lifecycle   String
   effectiveOn DateTime        @db.Date
-  reason      String?
+  reason      String?         @db.Text
   changedById String?
   createdAt   DateTime        @default(now())
 
@@ -2142,7 +2171,7 @@ model PunchLog {
   status        PunchLogStatus   @default(PENDING)
   duplicateOfId String?
   attendanceId  String?
-  error         String?
+  error         String?          @db.Text
   importBatch   String?
   receivedAt    DateTime         @default(now())
   processedAt   DateTime?
@@ -2194,7 +2223,7 @@ model AttendancePeriodEvent {
   action       String
   userId       String
   departmentId String?
-  reason       String?
+  reason       String?          @db.Text
   createdAt    DateTime         @default(now())
 
   @@index([periodId, createdAt])
@@ -2210,7 +2239,7 @@ model AttendanceCorrection {
   attendanceId  String?
   beforeJson    Json?
   afterJson     Json
-  reason        String
+  reason        String   @db.Text
   correctedById String
   createdAt     DateTime @default(now())
 
@@ -2301,9 +2330,9 @@ model SalaryIncrement {
   newStructureId    String?
   newDesignationId  String?
   percent           Decimal?            @db.Decimal(7, 2)
-  reason            String
+  reason            String              @db.Text
   /// Where the proposal came from, e.g. "appraisal:<id>".
-  sourceRef         String?
+  sourceRef         String?             @db.Text
   status            PayrollChangeStatus @default(PENDING)
   approvalRequestId String?
   requestedById     String
@@ -2336,11 +2365,11 @@ model SalaryHold {
   month             String
   payslipId         String?
   payslip           Payslip?         @relation(fields: [payslipId], references: [id], onDelete: SetNull)
-  reason            String
+  reason            String           @db.Text
   status            SalaryHoldStatus @default(PENDING)
   holdApprovalId    String?
   releaseApprovalId String?
-  releaseReason     String?
+  releaseReason     String?          @db.Text
   requestedById     String
   releasedById      String?
   releasedAt        DateTime?
@@ -2411,8 +2440,8 @@ model StatutoryFiling {
   locationId    String?
   payrollRunId  String?
   payrollRun    PayrollRun?  @relation(fields: [payrollRunId], references: [id], onDelete: SetNull)
-  fileName      String
-  content       String
+  fileName      String       @db.Text
+  content       String       @db.LongText
   fileSha256    String
   rowCount      Int
   totalsJson    Json
@@ -2420,7 +2449,7 @@ model StatutoryFiling {
   challanRef    String?
   challanDate   DateTime?    @db.Date
   amountPaid    Decimal?     @db.Decimal(14, 2)
-  notes         String?
+  notes         String?      @db.Text
   generatedById String
   generatedAt   DateTime     @default(now())
   filedById     String?
@@ -2461,7 +2490,7 @@ model TaxDeclaration {
   submittedAt          DateTime?
   verifiedById         String?
   verifiedAt           DateTime?
-  remarks              String?
+  remarks              String?           @db.Text
   createdAt            DateTime          @default(now())
   updatedAt            DateTime          @updatedAt
 
@@ -2533,7 +2562,7 @@ model BenefitPlan {
   deductViaPayroll Boolean            @default(true)
   maxDependants    Int                @default(0)
   isActive         Boolean            @default(true)
-  notes            String?
+  notes            String?            @db.Text
   createdAt        DateTime           @default(now())
   updatedAt        DateTime           @updatedAt
   enrolments       BenefitEnrolment[]
@@ -2646,14 +2675,14 @@ model JobRequisition {
   id                 String            @id @default(cuid())
   companyId          String
   company            Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  title              String
+  title              String            @db.Text
   departmentId       String?
   designationId      String?
   locationId         String?
   employmentType     EmploymentType    @default(PERMANENT)
   headcount          Int               @default(1)
   reason             RequisitionReason
-  reasonNote         String
+  reasonNote         String            @db.Text
   replacesEmployeeId String?
   budgetMonthlyMin   Decimal?          @db.Decimal(12, 2)
   budgetMonthlyMax   Decimal?          @db.Decimal(12, 2)
@@ -2688,7 +2717,7 @@ model Interview {
   scheduledAt       DateTime
   interviewerUserId String?
   rating            Int?
-  feedback          String?
+  feedback          String?         @db.Text
   result            InterviewResult @default(PENDING)
   createdById       String
   createdAt         DateTime        @default(now())
@@ -2730,7 +2759,7 @@ model Offer {
   letterId          String?
   employeeId        String?
   decidedAt         DateTime?
-  declineReason     String?
+  declineReason     String?        @db.Text
   createdById       String
   createdAt         DateTime       @default(now())
   updatedAt         DateTime       @updatedAt
@@ -2801,8 +2830,8 @@ model TrainingSession {
   locationId  String?
   startsAt    DateTime
   endsAt      DateTime
-  venue       String?
-  trainer     String?
+  venue       String?  @db.Text
+  trainer     String?  @db.Text
   capacity    Int      @default(30)
   status      String   @default("SCHEDULED")
   createdById String
@@ -2833,7 +2862,7 @@ model AssetRecovery {
   employeeId        String
   employee          Employee            @relation(fields: [employeeId], references: [id], onDelete: Restrict)
   exitCaseId        String?
-  reason            String
+  reason            String              @db.Text
   serviceMonths     Int
   bookValue         Decimal             @db.Decimal(12, 2)
   conditionFactor   Decimal             @db.Decimal(5, 2)
@@ -2841,7 +2870,7 @@ model AssetRecovery {
   approvedAmount    Decimal?            @db.Decimal(12, 2)
   /// The asset policy and inputs used for the figure.
   workingJson       Json
-  note              String?
+  note              String?             @db.Text
   status            AssetRecoveryStatus @default(PENDING)
   approvalRequestId String?
   requestedById     String
@@ -2883,7 +2912,7 @@ model DisciplinaryCase {
   category          String
   severity          String               @default("MINOR")
   incidentDate      DateTime             @db.Date
-  description       String
+  description       String               @db.Text
   witnessesJson     Json?
   status            DisciplinaryStatus   @default(OPEN)
   proposedAction    DisciplinaryAction?
@@ -2891,7 +2920,7 @@ model DisciplinaryCase {
   actionFrom        DateTime?            @db.Date
   actionTo          DateTime?            @db.Date
   fineAmount        Decimal?             @db.Decimal(10, 2)
-  decisionNote      String?
+  decisionNote      String?              @db.Text
   approvalRequestId String?
   createdById       String
   decidedById       String?
@@ -2912,7 +2941,7 @@ model DisciplinaryEvent {
   case       DisciplinaryCase @relation(fields: [caseId], references: [id], onDelete: Cascade)
   kind       String
   on         DateTime         @db.Date
-  note       String?
+  note       String?          @db.Text
   letterId   String?
   documentId String?
   byUserId   String
@@ -2926,9 +2955,9 @@ model DisciplinaryAppeal {
   caseId      String
   case        DisciplinaryCase    @relation(fields: [caseId], references: [id], onDelete: Cascade)
   filedOn     DateTime            @db.Date
-  grounds     String
+  grounds     String              @db.Text
   status      String              @default("PENDING")
-  decision    String?
+  decision    String?             @db.Text
   newAction   DisciplinaryAction?
   decidedById String?
   decidedOn   DateTime?           @db.Date
@@ -2944,8 +2973,8 @@ model LetterTemplate {
   company     Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
   kind        String
   name        String
-  subject     String
-  body        String
+  subject     String   @db.Text
+  body        String   @db.LongText
   isActive    Boolean  @default(true)
   version     Int      @default(1)
   createdById String
@@ -2963,11 +2992,11 @@ model IssuedLetter {
   templateId String?
   kind       String
   refNo      String
-  subject    String
-  body       String
+  subject    String    @db.Text
+  body       String    @db.LongText
   employeeId String?
   employee   Employee? @relation(fields: [employeeId], references: [id], onDelete: SetNull)
-  recipient  String?
+  recipient  String?   @db.Text
   entityType String?
   entityId   String?
   issuedOn   DateTime  @db.Date
@@ -2994,7 +3023,7 @@ model Visitor {
   company         Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
   name            String
   phone           String
-  organisation    String?
+  organisation    String?       @db.Text
   idType          String?
   /// Last 4 characters only; the full number is never stored.
   idNumberLast4   String?
@@ -3015,7 +3044,7 @@ model VisitorPass {
   visitor           Visitor        @relation(fields: [visitorId], references: [id], onDelete: Restrict)
   hostEmployeeId    String
   passNo            String
-  purpose           String
+  purpose           String         @db.Text
   expectedAt        DateTime
   validTo           DateTime
   status            GatePassStatus @default(PENDING)
@@ -3045,7 +3074,7 @@ model VehiclePass {
   driverName        String
   driverPhone       String?
   transporter       String?
-  purpose           String
+  purpose           String         @db.Text
   materialJson      Json?
   expectedAt        DateTime
   status            GatePassStatus @default(PENDING)
@@ -3105,7 +3134,7 @@ model ContractorChallan {
   status       String     @default("SUBMITTED")
   verifiedById String?
   verifiedAt   DateTime?
-  remarks      String?
+  remarks      String?    @db.Text
   createdById  String
   createdAt    DateTime   @default(now())
   updatedAt    DateTime   @updatedAt
@@ -3133,7 +3162,7 @@ model ScheduledJobRun {
   startedAt   DateTime     @default(now())
   finishedAt  DateTime?
   resultJson  Json?
-  error       String?
+  error       String?      @db.Text
 
   @@index([job, startedAt])
   @@index([companyId, startedAt])
@@ -3156,11 +3185,11 @@ model SavedReport {
   /// { columns: [...], filters: [...], groupBy?, sort? }
   configJson   Json
   /// Roles that may run it besides the owner (never more than their own permissions allow).
-  sharedRoles  Role[]
+  sharedRoles  Json // was Role[] (PostgreSQL array): JSON array on MySQL
   frequency    ReportFrequency  @default(NONE)
   /// Weekday (0-6) for WEEKLY, day of month (1-28) for MONTHLY.
   scheduleDay  Int?
-  recipientIds String[]
+  recipientIds Json // was String[] (PostgreSQL array): JSON array on MySQL
   lastRunAt    DateTime?
   createdById  String
   createdAt    DateTime         @default(now())
@@ -3178,7 +3207,7 @@ model ReportSnapshot {
   companyId   String
   runById     String
   rowCount    Int
-  content     String
+  content     String      @db.LongText
   generatedAt DateTime    @default(now())
   expiresAt   DateTime
 

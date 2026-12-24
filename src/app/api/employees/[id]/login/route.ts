@@ -21,7 +21,7 @@ export const POST = handle<Ctx>(async (_req, ctx) => {
   // A plant-limited user creates logins only for employees of their plants.
   const plant = await plantEmployeeFilter(session);
   const email = await db.$transaction(async (tx) => {
-    await tx.$queryRaw`SELECT id FROM "Employee" WHERE id = ${id} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM Employee WHERE id = ${id} FOR UPDATE`;
     const employee = await tx.employee.findFirst({ where: { id, companyId: session.companyId, AND: [plant] } });
     if (!employee) throw new ApiError(404, "Employee not found");
     if (employee.userId) throw new ApiError(409, "This employee already has a login");

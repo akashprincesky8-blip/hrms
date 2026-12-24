@@ -8,7 +8,7 @@ Thanks for helping build the best HR platform for every industry!
 git clone https://github.com/akashprincesky8-blip/hrms.git && cd hrms
 npm ci
 cp .env.example .env          # set DATABASE_URL + SESSION_SECRET
-npm run demo                  # easiest: embedded PG + seed + dev server
+npm run demo                  # easiest: local MySQL (hrms_demo) + seed + dev server
 # or: npm run db:deploy && npm run db:seed && npm run dev
 ```
 
@@ -17,9 +17,9 @@ npm run demo                  # easiest: embedded PG + seed + dev server
 | Command | What it does |
 | --- | --- |
 | `npm run dev` | Next.js dev server |
-| `npm run demo` | embedded PostgreSQL + seed + dev server |
+| `npm run demo` | creates the `hrms_demo` MySQL database, migrates, seeds, starts the dev server |
 | `npm run typecheck` | strict TypeScript check |
-| `npm test` | Vitest unit + embedded-PostgreSQL integration tests |
+| `npm test` | Vitest unit + MySQL integration tests (throwaway `hrms_t_*` databases) |
 | `npm run test:coverage` | same suite with the coverage gate CI enforces |
 | `npm run lint` | ESLint (CI fails on any warning) |
 | `npm run test:e2e` | Playwright end-to-end suite (starts its own demo on port 3100) |
@@ -56,14 +56,15 @@ By contributing you agree that your contributions are licensed under the MIT Lic
 
 Use committed migrations (`npm run db:deploy`) for local databases too. `db:push` does not install the SQL payroll guard triggers and is not a substitute for migrations.
 
-The unit suite also runs database-backed API tests using an isolated embedded
-PostgreSQL instance and a separate Prisma driver-adapter client. `npm test` and
-`npm run test:coverage` generate that test client automatically; they never use
-or reset your configured application database. The Playwright suite uses the
-seeded demo database described above.
+The unit suite also runs database-backed API tests. Each test file creates its
+own throwaway `hrms_t_*` database on the MySQL server in `TEST_MYSQL_URL`
+(default `mysql://root:root@127.0.0.1:3306`), applies the committed migrations
+and drops the database afterwards (`tests/helpers/test-db.ts`). They never use or
+reset your configured application database. The Playwright suite uses the seeded
+`hrms_e2e` demo database (`E2E_DATABASE_URL`).
 
 For authentication changes, retain tests that exercise real JWT signing, cookie
-selection, `getFreshSession` and `requireAuth` against the isolated PostgreSQL DB
+selection, `getFreshSession` and `requireAuth` against the isolated MySQL test database
 (`tests/session-boundary.integration.test.ts`). Mocking `getFreshSession` is useful
 for route scoping tests but cannot prove session-purpose isolation or revocation.
 Run `npm run lint` and `npm run test:coverage` as well as typecheck before review.

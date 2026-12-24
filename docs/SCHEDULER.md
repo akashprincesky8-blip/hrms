@@ -37,6 +37,7 @@ companies still run, so the endpoint answers `200` even then: watch the
 | `comp-off-expiry` | Lapses unused comp-off days once their expiry date (earned date + the company's comp-off expiry days, default 90) has passed, and tells the employee | daily |
 | `shift-swap-expiry` | Cancels shift swaps still pending on or after their date (and their open approval), audits `SHIFT_SWAP_EXPIRED` and tells the people involved | daily |
 | `forgotten-checkout` | Finds check-ins from the last 7 days that no checkout can close any more (older than today, except a night shift still in its checkout grace) and asks the employee to submit a regularization for that date; their reporting manager (HR and administrators when there is none) is told too. Once per record (audit `FORGOTTEN_CHECKOUT_FLAGGED`); the attendance record itself is never changed (no automatic checkout or absence), and dates with a pending or approved regularization are skipped | daily (more often is harmless) |
+| `lock-keys` | Database lock housekeeping: creates this and next month's payroll-period and attendance-lock keys (`HrmsLock`) on the company's calendar, so the guard triggers can hold them directly, and removes leftover `HrmsLockIntent` markers of months more than two back (waits at most 2 seconds for a live writer; the rest is left for the next run) | daily (more often is harmless) |
 
 Every job runs once per active (not suspended) company. Calling `/api/cron/run`
 every 15 minutes covers all of them; use `?job=` if you want different

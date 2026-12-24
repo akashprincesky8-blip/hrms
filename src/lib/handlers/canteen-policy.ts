@@ -22,7 +22,7 @@ const iso = (d: Date) => d.toISOString().slice(0, 10);
 
 async function lockMeal(tx: Tx, request: ApprovalRequest): Promise<CanteenMeal> {
   if (request.entityType !== CANTEEN_MEAL_ENTITY) throw new ApiError(400, "This approval is not a canteen rate");
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "CanteenMeal" WHERE id = ${request.entityId} AND "companyId" = ${request.companyId} FOR UPDATE`;
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM CanteenMeal WHERE id = ${request.entityId} AND companyId = ${request.companyId} FOR UPDATE`;
   if (!rows.length) throw new ApiError(404, "Canteen rate not found");
   return tx.canteenMeal.findUniqueOrThrow({ where: { id: request.entityId } });
 }

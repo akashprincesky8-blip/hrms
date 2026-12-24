@@ -68,11 +68,15 @@ export function dispatchPendingPush(): Promise<void> {
   if (running) return running;
   running = (async () => {
     try {
-      // Claim atomically so two server instances never push the same row.
-      const claimed = await db.$queryRaw<{ id: string; userId: string; type: string; link: string | null; createdAt: Date }[]>`
-        UPDATE "Notification" SET "pushedAt" = NOW()
-        WHERE id IN (SELECT id FROM "Notification" WHERE "pushedAt" IS NULL ORDER BY "createdAt" LIMIT 200 FOR UPDATE SKIP LOCKED)
-        RETURNING id, "userId", type, link, "createdAt"`;
+      // Claim atomically so two server instances never push the same row:
+      // lock a batch (skipping rows another instance holds) and stamp it in one transaction.
+      const claimed = await db.$transaction(async (tx) => {
+        const rows = await tx.$queryRaw<{ id: string; userId: string; type: string; link: string | null; createdAt: Date }[]>`
+          SELECT id, userId, type, link, createdAt FROM Notification
+          WHERE pushedAt IS NULL ORDER BY createdAt LIMIT 200 FOR UPDATE SKIP LOCKED`;
+        if (rows.length) await tx.notification.updateMany({ where: { id: { in: rows.map((n) => n.id) }, pushedAt: null }, data: { pushedAt: new Date() } });
+        return rows;
+      });
       if (!claimed.length || !ensureConfigured()) return;
       const fresh = claimed.filter((n) => Date.now() - new Date(n.createdAt).getTime() < MAX_AGE_MS);
       const userIds = [...new Set(fresh.map((n) => n.userId))];

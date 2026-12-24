@@ -99,7 +99,7 @@ export const POST = handle(async (req: Request) => {
   if (elsewhere) return jsonError(`${shift.name} belongs to another plant than ${elsewhere.firstName} ${elsewhere.lastName}'s`, 409);
 
   const result = await db.$transaction(async (tx) => {
-    for (const id of [...ids].sort()) await tx.$queryRaw`SELECT id FROM "Employee" WHERE id = ${id} AND "companyId" = ${session.companyId} FOR UPDATE`;
+    for (const id of [...ids].sort()) await tx.$queryRaw`SELECT id FROM Employee WHERE id = ${id} AND companyId = ${session.companyId} FOR UPDATE`;
     const inside = await tx.shiftAssignment.findMany({ where: { employeeId: { in: ids }, startDate: { gte: startDate, lte: endDate } } });
     const conflict = inside.find((row) => !row.endDate || row.endDate > endDate);
     if (conflict) {

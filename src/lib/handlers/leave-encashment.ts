@@ -22,7 +22,7 @@ export const LEAVE_ENCASHMENT_LINK = "/leave/encashment";
 
 async function lockEncashment(tx: Tx, request: ApprovalRequest) {
   if (request.entityType !== LEAVE_ENCASHMENT_ENTITY) throw new ApiError(400, "This approval is not a leave encashment");
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "LeaveEncashment" WHERE id = ${request.entityId} AND "companyId" = ${request.companyId} FOR UPDATE`;
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM LeaveEncashment WHERE id = ${request.entityId} AND companyId = ${request.companyId} FOR UPDATE`;
   if (!rows.length) throw new ApiError(404, "Leave encashment not found");
   return tx.leaveEncashment.findUniqueOrThrow({ where: { id: request.entityId }, include: { leaveType: { select: { name: true } } } });
 }

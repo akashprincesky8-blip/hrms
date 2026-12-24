@@ -1,12 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
-import { PrismaPg } from "@prisma/adapter-pg";
-import EmbeddedPostgres from "embedded-postgres";
-import { createRequire } from "node:module";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:net";
+import { startTestDb, type TestDb, type SqlClient } from "./helpers/test-db";
 
 /**
  * Disciplinary fines and suspension, and the minimum-wage check, through the
@@ -40,9 +34,8 @@ type Slip = {
 };
 
 describe("disciplinary pay and minimum wage in payroll", () => {
-  let pg: EmbeddedPostgres;
-  let dir: string;
-  let client: ReturnType<EmbeddedPostgres["getPgClient"]>;
+  let t: TestDb;
+  let client: SqlClient;
   const slips = new Map<string, { id: string; lopDays: number; paidDays: number; json: Slip }>();
   let runId = "";
 
@@ -67,29 +60,19 @@ describe("disciplinary pay and minimum wage in payroll", () => {
   const lines = (employeeId: string, code: string) => slip(employeeId).lines.filter((l) => l.code === code);
 
   beforeAll(async () => {
-    const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as { port: number }).port;
-    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-    dir = await mkdtemp(join(tmpdir(), "hrms-discipline-pay-"));
-    pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: true, autoRehydrateSymlinks: true, onLog: () => {}, onError: () => {} });
-    await pg.initialise(); await pg.start();
-    client = pg.getPgClient(); await client.connect();
-    const root = join(process.cwd(), "prisma/migrations");
-    for (const name of (await readdir(root)).filter((n) => /^\d/.test(n)).sort()) await client.query(await readFile(join(root, name, "migration.sql"), "utf8"));
-    await client.query(`INSERT INTO "Company" (id,name,code,"updatedAt") VALUES ('c','Company','C',now());
-      INSERT INTO "Location" (id,"companyId",name,state,"minWageIndustry","minWageZone") VALUES ('mh','c','Pune plant','MH','Engineering','Zone I');
-      INSERT INTO "Employee" (id,"companyId","employeeCode","firstName","lastName",email,"dateOfJoining","baseSalary","locationId","skillCategory","updatedAt") VALUES
+    t = await startTestDb("discipline-pay");
+    client = await t.connect();
+    await client.query(`INSERT INTO Company (id,name,code,updatedAt) VALUES ('c','Company','C',now());
+      INSERT INTO Location (id,companyId,name,state,minWageIndustry,minWageZone) VALUES ('mh','c','Pune plant','MH','Engineering','Zone I');
+      INSERT INTO Employee (id,companyId,employeeCode,firstName,lastName,email,dateOfJoining,baseSalary,locationId,skillCategory,updatedAt) VALUES
         ('f1','c','F1','Fine','One','f1@example.test','2020-01-01',20000,'mh','SKILLED',now()),
         ('f2','c','F2','Fine','Two','f2@example.test','2020-01-01',20000,'mh','SKILLED',now()),
         ('s1','c','S1','Suspended','One','s1@example.test','2020-01-01',20000,'mh','SKILLED',now()),
         ('m1','c','M1','Minimum','One','m1@example.test','2020-01-01',12000,'mh','SKILLED',now()),
         ('n1','c','N1','NoSkill','One','n1@example.test','2020-01-01',20000,'mh',NULL,now());
-      INSERT INTO "Employee" (id,"companyId","employeeCode","firstName","lastName",email,"dateOfJoining","dateOfLeaving","baseSalary","locationId","skillCategory","updatedAt") VALUES
+      INSERT INTO Employee (id,companyId,employeeCode,firstName,lastName,email,dateOfJoining,dateOfLeaving,baseSalary,locationId,skillCategory,updatedAt) VALUES
         ('fx','c','FX','Exited','One','fx@example.test','2020-01-01','2025-06-30',20000,'mh','SKILLED',now());`);
-    const require = createRequire(import.meta.url);
-    const generated = require(join(process.cwd(), "node_modules/.prisma/route-test-client")) as { PrismaClient: new (options: unknown) => PrismaClient };
-    shared.db = new generated.PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:test@localhost:${port}/postgres` }) });
+    shared.db = t.db;
     const db = shared.db;
 
     // Present every day of June to September, except s1 while suspended
@@ -126,8 +109,7 @@ describe("disciplinary pay and minimum wage in payroll", () => {
   }, 180_000);
 
   afterAll(async () => {
-    await shared.db?.$disconnect(); await client?.end(); await pg?.stop();
-    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }).catch(() => {});
+    await t?.stop();
   }, 120_000);
 
   it("blocks completing the run under the minimum-wage block policy", async () => {

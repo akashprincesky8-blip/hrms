@@ -160,7 +160,7 @@ export const DELETE = handle(async (req) => {
   const policy = await db.approvalPolicy.findFirst({ where: { id, companyId: session.companyId }, select: { id: true, name: true, module: true } });
   if (!policy) return jsonError("Approval policy not found", 404);
   await db.$transaction(async (tx) => {
-    await tx.$queryRaw`SELECT id FROM "ApprovalPolicy" WHERE id = ${id} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM ApprovalPolicy WHERE id = ${id} FOR UPDATE`;
     const pending = await tx.approvalRequest.count({ where: { policyId: id, status: "PENDING" } });
     if (pending) throw new ApiError(409, `${pending} pending request${pending === 1 ? " uses" : "s use"} this policy; deactivate it instead`);
     await tx.approvalPolicy.delete({ where: { id } });

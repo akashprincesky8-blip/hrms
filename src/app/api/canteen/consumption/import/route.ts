@@ -38,7 +38,7 @@ export const POST = handle(async (req) => {
 
   const codes = [...new Set(rows.map((r) => r.employeeCode))];
   const employees = await db.employee.findMany({
-    where: { AND: [{ companyId: session.companyId, employeeCode: { in: codes, mode: "insensitive" } }, await scopedEmployeeWhere(session, scope)] },
+    where: { AND: [{ companyId: session.companyId, employeeCode: { in: codes } }, await scopedEmployeeWhere(session, scope)] },
     select: { id: true, employeeCode: true, locationId: true, dateOfJoining: true, dateOfLeaving: true },
   });
   const byCode = new Map(employees.map((e) => [e.employeeCode.toUpperCase(), e]));

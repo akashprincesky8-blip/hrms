@@ -1,6 +1,7 @@
 import type { PermissionScope, Prisma, Role } from "@prisma/client";
 import { db } from "./db";
 import { ApiError } from "./errors";
+import { lockKey } from "./db-lock";
 
 /**
  * Plant (location) scoping.
@@ -54,8 +55,8 @@ export function allOf(...fragments: Prisma.EmployeeWhereInput[]): Prisma.Employe
  * saves cannot claim one plant code, and deleting a plant cannot race a user
  * being limited to it (a cascade would silently widen that user to all plants).
  */
-export function lockPlants(tx: Pick<Prisma.TransactionClient, "$executeRaw">, companyId: string) {
-  return tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`plants:${companyId}`}))`;
+export function lockPlants(tx: Pick<Prisma.TransactionClient, "$executeRaw" | "$executeRawUnsafe" | "$queryRaw">, companyId: string) {
+  return lockKey(tx, `plants:${companyId}`);
 }
 
 const NOBODY: Prisma.EmployeeWhereInput = { id: { in: [] } };

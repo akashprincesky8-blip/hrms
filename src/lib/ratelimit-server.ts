@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { db } from "./db";
+import { withTxRetry } from "./tx-retry";
 import type { RateLimitResult } from "./ratelimit";
 
 function safeKey(key: string): string {
@@ -11,7 +12,7 @@ export interface SharedRateLimitOptions {
   consume?: boolean;
 }
 
-/** Atomic PostgreSQL fixed-window reservation, shared across all replicas. */
+/** Atomic fixed-window reservation in the database, shared across all replicas. */
 export async function sharedRateLimit(key: string, max: number, windowMs: number, options?: SharedRateLimitOptions): Promise<RateLimitResult> {
   const hashed = safeKey(key);
   const now = new Date();
@@ -25,23 +26,36 @@ export async function sharedRateLimit(key: string, max: number, windowMs: number
       ...(allowed ? {} : { retryAfterSeconds: Math.max(1, Math.ceil((bucket.windowStart.getTime() + windowMs - now.getTime()) / 1000)) }) };
   }
 
-  // The WHERE on the conflict update guarantees that over-limit requests do
-  // not consume or acquire a reservation. It also avoids peek-then-increment
-  // races and serializable transaction retries under a concurrent burst.
-  const rows = await db.$queryRaw<{ count: number; windowStart: Date }[]>`
-    INSERT INTO "RateLimitBucket" ("key", "windowStart", "count", "updatedAt")
-    VALUES (${hashed}, ${now}, 1, ${now})
-    ON CONFLICT ("key") DO UPDATE SET
-      "windowStart" = CASE WHEN "RateLimitBucket"."windowStart" <= ${cutoff} THEN EXCLUDED."windowStart" ELSE "RateLimitBucket"."windowStart" END,
-      "count" = CASE WHEN "RateLimitBucket"."windowStart" <= ${cutoff} THEN 1 ELSE "RateLimitBucket"."count" + 1 END,
-      "updatedAt" = EXCLUDED."updatedAt"
-    WHERE "RateLimitBucket"."windowStart" <= ${cutoff} OR "RateLimitBucket"."count" < ${max}
-    RETURNING "count", "windowStart"`;
-  bucket = rows[0] ?? null;
-  if (!bucket) {
-    const current = await db.rateLimitBucket.findUnique({ where: { key: hashed }, select: { windowStart: true } });
-    return { allowed: false, remaining: 0, retryAfterSeconds: current ? Math.max(1, Math.ceil((current.windowStart.getTime() + windowMs - now.getTime()) / 1000)) : 1 };
+  // One short transaction per attempt: the upsert creates the bucket or takes
+  // its row lock (ON DUPLICATE KEY UPDATE locks exclusively, so concurrent
+  // attempts on one key queue instead of deadlocking), the locking read sees
+  // the current window, and only an attempt within the limit writes. An
+  // over-limit attempt neither consumes nor moves the window.
+  const decision = await withTxRetry(() => db.$transaction(async (tx) => {
+    await tx.$executeRaw`
+      INSERT INTO RateLimitBucket (\`key\`, windowStart, \`count\`, updatedAt)
+      VALUES (${hashed}, ${now}, 0, ${now})
+      ON DUPLICATE KEY UPDATE \`key\` = \`key\``;
+    const rows = await tx.$queryRaw<{ count: number | bigint; windowStart: Date }[]>`
+      SELECT \`count\`, windowStart FROM RateLimitBucket WHERE \`key\` = ${hashed} FOR UPDATE`;
+    const current = rows[0];
+    if (!current) return null;
+    const count = Number(current.count);
+    const windowStart = new Date(current.windowStart);
+    if (windowStart <= cutoff) {
+      await tx.rateLimitBucket.update({ where: { key: hashed }, data: { windowStart: now, count: 1, updatedAt: now } });
+      return { allowed: true as const, count: 1, windowStart: now };
+    }
+    if (count < max) {
+      await tx.rateLimitBucket.update({ where: { key: hashed }, data: { count: count + 1, updatedAt: now } });
+      return { allowed: true as const, count: count + 1, windowStart };
+    }
+    return { allowed: false as const, windowStart };
+  }));
+  if (!decision?.allowed) {
+    return { allowed: false, remaining: 0, retryAfterSeconds: decision ? Math.max(1, Math.ceil((decision.windowStart.getTime() + windowMs - now.getTime()) / 1000)) : 1 };
   }
+  bucket = { count: decision.count, windowStart: decision.windowStart };
   if (Math.random() < 0.01) {
     void db.rateLimitBucket.deleteMany({ where: { updatedAt: { lt: new Date(Date.now() - 24 * 60 * 60 * 1000) } } }).catch(() => undefined);
   }

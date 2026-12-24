@@ -9,6 +9,7 @@ import { companyDay } from "@/lib/lifecycle";
 import { notifyEmployee } from "@/lib/notify";
 import { requirePermission } from "@/lib/permissions";
 import { scopedEmployeeWhere } from "@/lib/plant-scope";
+import { lockKey } from "@/lib/db-lock";
 
 type Ctx = { params: Promise<{ id: string }> };
 const day = (value: string) => new Date(`${value}T00:00:00.000Z`);
@@ -64,8 +65,8 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
       }
     }
     if (d.assetTag) {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`asset-tag:${session.companyId}`}))`;
-      if (await tx.asset.count({ where: { companyId: session.companyId, id: { not: id }, assetTag: { equals: d.assetTag, mode: "insensitive" } } }))
+      await lockKey(tx, `asset-tag:${session.companyId}`);
+      if (await tx.asset.count({ where: { companyId: session.companyId, id: { not: id }, assetTag: { equals: d.assetTag } } }))
         throw new ApiError(409, "That asset tag is already in use");
     }
     await tx.asset.update({

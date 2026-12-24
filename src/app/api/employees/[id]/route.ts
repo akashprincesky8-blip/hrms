@@ -12,6 +12,7 @@ import type { Prisma } from "@prisma/client";
 import { applyExitCleanup } from "@/lib/handlers/separation";
 import { applyExitEffects, assertExitAllowed, assertNoOpenSeparation, companyDay, exitEmployee, lastWorkingDay, lifecycleMap, noticeShortfallDays, recordStatusChange } from "@/lib/lifecycle";
 import { assertUniqueIdentity, assertValidManager, auditChanges, bankAccountSchema, ifscSchema, panSchema, skillCategorySchema, stripForManager, uanSchema } from "../_lib";
+import { lockKey } from "@/lib/db-lock";
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -193,13 +194,13 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
     if (managerChange) {
       // One reporting-line change per company at a time, so two concurrent
       // edits cannot each pass the loop check and close a loop together.
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`reporting:${session.companyId}`}))`;
+      await lockKey(tx, `reporting:${session.companyId}`);
       await assertValidManager(tx, session.companyId, id, d.managerId!);
     }
     // A separation in progress owns the exit: relieve or withdraw it there.
     if (exiting) await assertNoOpenSeparation(tx, id);
     if (rehiring || leavingChange) {
-      await tx.$queryRaw`SELECT id FROM "Employee" WHERE id=${id} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM Employee WHERE id = ${id} FOR UPDATE`;
       if (await openSettlements(tx, id)) {
         throw new ApiError(409, rehiring
           ? "This employee has a full and final settlement under review or awaiting payment; close or reject it before rehiring"
@@ -207,7 +208,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
       }
     }
     if (d.baseSalary !== undefined) {
-      await tx.$queryRaw`SELECT id FROM "Employee" WHERE id=${id} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM Employee WHERE id = ${id} FOR UPDATE`;
       const previous = await tx.employee.findUniqueOrThrow({ where: { id }, include: { salary: true } });
       const oldBasic = previous.salary?.basicAmount ?? previous.baseSalary;
       if (Number(oldBasic) !== d.baseSalary) {

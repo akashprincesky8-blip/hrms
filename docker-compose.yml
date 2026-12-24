@@ -1,21 +1,25 @@
 services:
   db:
-    image: postgres:16-alpine
+    image: mysql:8.4
     restart: unless-stopped
+    # utf8mb4 everywhere; the migrations create database triggers, which a
+    # non-SUPER account may only do with binary logging trusted for them.
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci", "--log-bin-trust-function-creators=1", "--default-time-zone=+00:00"]
     environment:
-      POSTGRES_USER: nupurhrms
-      # No default: use a URL-safe password (e.g. openssl rand -hex 24), since
-      # it is interpolated into DATABASE_URL below without URL encoding.
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env to a long random value}
-      POSTGRES_DB: nupurhrms
+      MYSQL_DATABASE: nupurhrms
+      MYSQL_USER: nupurhrms
+      # No defaults: use URL-safe passwords (e.g. openssl rand -hex 24), since
+      # MYSQL_PASSWORD is interpolated into DATABASE_URL below without URL encoding.
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env to a long random value}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env to a long random value}
       TZ: UTC
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - mysqldata:/var/lib/mysql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U nupurhrms"]
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
       interval: 5s
       timeout: 3s
-      retries: 10
+      retries: 30
 
   migrate:
     build:
@@ -25,7 +29,7 @@ services:
       db:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql://nupurhrms:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env to a long random value}@db:5432/nupurhrms?schema=public
+      DATABASE_URL: mysql://nupurhrms:${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env to a long random value}@db:3306/nupurhrms
       TZ: UTC
       # The demo seed (known passwords) refuses any non-localhost database,
       # and "db" is not localhost. For a throwaway evaluation stack only:
@@ -43,7 +47,7 @@ services:
       migrate:
         condition: service_completed_successfully
     environment:
-      DATABASE_URL: postgresql://nupurhrms:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env to a long random value}@db:5432/nupurhrms?schema=public
+      DATABASE_URL: mysql://nupurhrms:${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env to a long random value}@db:3306/nupurhrms
       SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET to at least 32 random characters}
       TZ: UTC
       TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
@@ -68,4 +72,4 @@ services:
       - "3000:3000"
 
 volumes:
-  pgdata:
+  mysqldata:

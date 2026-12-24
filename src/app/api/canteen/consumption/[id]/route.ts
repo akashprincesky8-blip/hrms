@@ -19,7 +19,7 @@ export const DELETE = handle<Ctx>(async (_req, ctx) => {
   if (!visible) return jsonError("Canteen entry not found", 404);
   await db.$transaction(async (tx) => {
     await assertPayrollOpen(tx, session.companyId, visible.date, visible.date, "Deleting this canteen entry");
-    const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "CanteenConsumption" WHERE id = ${id} AND "companyId" = ${session.companyId} FOR UPDATE`;
+    const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM CanteenConsumption WHERE id = ${id} AND companyId = ${session.companyId} FOR UPDATE`;
     if (!rows.length) throw new ApiError(404, "Canteen entry not found");
     const entry = await tx.canteenConsumption.findUniqueOrThrow({ where: { id } });
     if (entry.payslipId) throw new ApiError(409, "This entry is already deducted on a payslip");

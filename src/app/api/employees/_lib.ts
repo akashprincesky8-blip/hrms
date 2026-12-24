@@ -39,7 +39,7 @@ export async function assertUniqueIdentity(
   const others = { companyId, status: { not: "EXITED" as const }, ...(excludeId ? { id: { not: excludeId } } : {}) };
   if (input.panNumber) {
     const clash = await client.employee.findFirst({
-      where: { ...others, panNumber: { equals: input.panNumber, mode: "insensitive" } },
+      where: { ...others, panNumber: { equals: input.panNumber } },
       select: { employeeCode: true },
     });
     if (clash) throw new ApiError(409, `This PAN is already recorded for employee ${clash.employeeCode}`);

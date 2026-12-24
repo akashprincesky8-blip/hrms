@@ -1,12 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
-import { PrismaPg } from "@prisma/adapter-pg";
-import EmbeddedPostgres from "embedded-postgres";
-import { createRequire } from "node:module";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:net";
+import { startTestDb, type TestDb } from "./helpers/test-db";
 
 // The attendance lock workflow against the real migrations (including the
 // lock trigger) on a throwaway embedded PostgreSQL; never the developer's database.
@@ -25,6 +19,7 @@ import { DEFAULT_LATE_RULES, DEFAULT_OT_RULES, DEFAULT_PAYROLL_RULES } from "../
 import { GET as view, POST as act } from "../src/app/api/attendance/lock/route";
 import { POST as runPayroll } from "../src/app/api/payroll/run/route";
 
+import { withTxFlag } from "../src/lib/db-lock";
 const send = (method: string, path: string, data?: unknown) => new Request(`http://localhost${path}`, { method, headers: { "content-type": "application/json" }, body: data === undefined ? undefined : JSON.stringify(data) });
 
 type Who = { sub: string; role: string; employeeId?: string; companyId?: string };
@@ -42,8 +37,7 @@ const OTHER: Who = { sub: "u2-admin", role: "ADMIN", companyId: "c2" };
 const d = (day: string) => new Date(day);
 
 describe("attendance lock workflow (database)", () => {
-  let pg: EmbeddedPostgres;
-  let dir: string;
+  let t: TestDb;
   let db: PrismaClient;
 
   const get = async (who: Who, month: string, locationId?: string) => {
@@ -77,20 +71,8 @@ describe("attendance lock workflow (database)", () => {
   };
 
   beforeAll(async () => {
-    const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as { port: number }).port;
-    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-    dir = await mkdtemp(join(tmpdir(), "hrms-attendance-lock-"));
-    pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: true /* we delete the temp dir ourselves, with retries */, autoRehydrateSymlinks: true, onLog: () => {}, onError: () => {} });
-    await pg.initialise(); await pg.start();
-    const client = pg.getPgClient(); await client.connect();
-    const root = join(process.cwd(), "prisma/migrations");
-    for (const name of (await readdir(root)).filter((n) => /^\d/.test(n)).sort()) await client.query(await readFile(join(root, name, "migration.sql"), "utf8"));
-    await client.end();
-    const require = createRequire(import.meta.url);
-    const generated = require(join(process.cwd(), "node_modules/.prisma/route-test-client")) as { PrismaClient: new (options: unknown) => PrismaClient };
-    db = new generated.PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:test@localhost:${port}/postgres` }) });
+    t = await startTestDb("attendance-lock");
+    db = t.db;
     shared.db = db;
 
     await db.company.createMany({ data: [{ id: "c", name: "Company", code: "C" }, { id: "c2", name: "Other", code: "C2" }] });
@@ -108,8 +90,7 @@ describe("attendance lock workflow (database)", () => {
   }, 180_000);
 
   afterAll(async () => {
-    await db?.$disconnect(); await pg?.stop();
-    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }).catch(() => {});
+    await t?.stop();
   }, 120_000);
 
   it("refuses to prepare while exceptions remain, and only for HR/ADMIN after the month ended", async () => {
@@ -216,10 +197,9 @@ describe("attendance lock workflow (database)", () => {
     await expect(db.attendanceRecord.update({ where: { id: "a-feb" }, data: { date: d("2025-01-20") } })).rejects.toThrow(locked);
 
     // Payroll materialises absences inside its own flagged transaction.
-    await db.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT set_config('hrms.payroll_write', 'on', true)`;
+    await db.$transaction(async (tx) => withTxFlag(tx, "payroll_write", async () => {
       await tx.attendanceRecord.create({ data: { id: "a-payroll", companyId: "c", employeeId: "e-b1", date: d("2025-01-16"), status: "ABSENT" } });
-    });
+    }));
     expect(await db.attendanceRecord.count({ where: { id: "a-payroll" } })).toBe(1);
     // Another tenant's same month is untouched.
     await db.attendanceRecord.create({ data: { companyId: "c2", employeeId: "e-x", date: d("2025-01-10"), status: "PRESENT" } });

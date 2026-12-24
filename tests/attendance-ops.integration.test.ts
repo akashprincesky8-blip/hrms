@@ -1,12 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
-import { PrismaPg } from "@prisma/adapter-pg";
-import EmbeddedPostgres from "embedded-postgres";
-import { createRequire } from "node:module";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:net";
+import { startTestDb, type TestDb } from "./helpers/test-db";
 
 /**
  * Attendance operations audit fixes, against the real migrations on a
@@ -39,6 +33,7 @@ import { GET as field } from "../src/app/api/field/route";
 import { GET as lockView } from "../src/app/api/attendance/lock/route";
 import { collectExceptions } from "../src/lib/attendance-lock";
 
+import { withTxFlag } from "../src/lib/db-lock";
 type Who = { sub: string; role: string; employeeId?: string };
 const HR: Who = { sub: "u-hr", role: "HR", employeeId: "e-hr" };
 const HR_B: Who = { sub: "u-hrb", role: "HR" };
@@ -57,27 +52,14 @@ const approveOt = (id: string, body: Record<string, unknown> = { status: "APPROV
   call(reviewOvertime as never, send("PATCH", `/api/overtime/${id}`, body), { params: Promise.resolve({ id }) });
 
 describe("attendance operations (database)", () => {
-  let pg: EmbeddedPostgres;
-  let dir: string;
+  let t: TestDb;
   let db: PrismaClient;
   let general = "";
   let night = "";
 
   beforeAll(async () => {
-    const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as { port: number }).port;
-    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-    dir = await mkdtemp(join(tmpdir(), "hrms-attendance-ops-"));
-    pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: true, autoRehydrateSymlinks: true, onLog: () => {}, onError: () => {} });
-    await pg.initialise(); await pg.start();
-    const client = pg.getPgClient(); await client.connect();
-    const root = join(process.cwd(), "prisma/migrations");
-    for (const name of (await readdir(root)).filter((n) => /^\d/.test(n)).sort()) await client.query(await readFile(join(root, name, "migration.sql"), "utf8"));
-    await client.end();
-    const require = createRequire(import.meta.url);
-    const generated = require(join(process.cwd(), "node_modules/.prisma/route-test-client")) as { PrismaClient: new (options: unknown) => PrismaClient };
-    db = new generated.PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:test@localhost:${port}/postgres` }) });
+    t = await startTestDb("attendance-ops");
+    db = t.db;
     shared.db = db;
 
     await db.company.create({ data: { id: "c", name: "Company", code: "C" } });
@@ -97,8 +79,7 @@ describe("attendance operations (database)", () => {
   }, 240_000);
 
   afterAll(async () => {
-    await db?.$disconnect(); await pg?.stop();
-    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }).catch(() => {});
+    await t?.stop();
   }, 120_000);
 
   it("prices an overtime approval like checkout: plant holiday and night premium (M1)", async () => {
@@ -197,10 +178,9 @@ describe("attendance operations (database)", () => {
     await expect(db.overtimeLog.update({ where: { id: pending.id }, data: { status: "APPROVED" } })).rejects.toThrow(locked);
     await expect(db.hourExtensionRequest.create({ data: { companyId: "c", employeeId: "e-a1", date: d("2025-03-06"), sessionEnd: new Date(), requestedAt: new Date(), requestedMinutes: 60, reason: "Late" } })).rejects.toThrow(locked);
     // Payroll's own flagged transaction (marking overtime paid) still works.
-    await db.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT set_config('hrms.payroll_write', 'on', true)`;
+    await db.$transaction(async (tx) => withTxFlag(tx, "payroll_write", async () => {
       await tx.overtimeLog.update({ where: { id: pending.id }, data: { payableMinutes: 90 } });
-    });
+    }));
 
     as(HR);
     const review = await approveOt(pending.id);

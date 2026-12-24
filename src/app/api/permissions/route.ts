@@ -6,6 +6,7 @@ import { writeAudit } from "@/lib/audit";
 import {
   PERMISSIONS, PERMISSION_KEYS, ROLES, SCOPES, type Permission, allowedScopes, defaultScope, isLocked, isPermission, requirePermission, resolveScope,
 } from "@/lib/permissions";
+import { lockKey } from "@/lib/db-lock";
 
 /**
  * Role permission matrix.
@@ -69,7 +70,7 @@ export const PUT = handle(async (req: Request) => {
   }
 
   const result = await db.$transaction(async (tx) => {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`permissions:${session.companyId}`}))`;
+    await lockKey(tx, `permissions:${session.companyId}`);
     const rows = await tx.rolePermission.findMany({ where: { companyId: session.companyId }, select: { role: true, permission: true, scope: true } });
     const stored = new Map(rows.map((row) => [`${row.role}:${row.permission}`, row.scope]));
     const diff: { role: Role; permission: string; before: PermissionScope; after: PermissionScope }[] = [];

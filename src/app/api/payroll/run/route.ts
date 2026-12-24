@@ -2,6 +2,7 @@ import {resolveTerms,employerCosts} from "@/lib/compensation";
 import { compensation, assertStatutoryEnabled, remainingLate } from "@/lib/payroll-inputs";
 import { Prisma, type OvertimeStatus } from "@prisma/client";
 import { db } from "@/lib/db";
+import { lockKey, periodLockKey, withTxFlag } from "@/lib/db-lock";
 import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
 import { getCompanySettings } from "@/lib/attendance";
 import { payrollLockBlock } from "@/lib/attendance-lock";
@@ -28,6 +29,26 @@ import { z } from "zod";
  * month has no calculated or approved run; the override is audited.
  */
 const runSchema = z.object({ month: monthSchema, force: z.boolean().optional(), reason: z.string().trim().max(500).optional() });
+
+/**
+ * Lock order for PayrollRun writes: the period key (exclusive) BEFORE the run
+ * row. The period-guard triggers of every guarded writer hold the period key
+ * shared and then read PayrollRun FOR SHARE, and a PayrollRun write's own
+ * trigger claims the period key exclusive after the row is locked; taking
+ * the key first makes that claim a re-lock and never waits while holding the
+ * row (no deadlock with guarded writers, no S -> X upgrade).
+ */
+function claimPeriod(tx: Prisma.TransactionClient, companyId: string, month: string) {
+  return lockKey(tx, periodLockKey(companyId, month));
+}
+
+/** A single PayrollRun write in its own transaction, period key first. */
+function writeRun<T>(companyId: string, month: string, write: (tx: Prisma.TransactionClient) => Promise<T>) {
+  return db.$transaction(async (tx) => {
+    await claimPeriod(tx, companyId, month);
+    return write(tx);
+  });
+}
 
 function previousMonthOf(month: string): string {
   const [y, m] = month.split("-").map(Number);
@@ -60,49 +81,67 @@ async function discardCompleted(session: { companyId: string; sub: string }, run
   const start = monthStart(run.month), end = monthEnd(run.month);
   const lastDay = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate()));
   return db.$transaction(async (tx) => {
+    // Period first, then the run row (claimPeriod): the run delete's trigger
+    // claims the same key, and guarded writes below would otherwise hold it
+    // shared first and need an S -> X upgrade.
+    await claimPeriod(tx, companyId, run.month);
     // Row lock: a concurrent approval waits here and then finds no run.
-    const claimed = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "PayrollRun" WHERE id = ${run.id} AND "companyId" = ${companyId} AND status = 'COMPLETED' AND "approvedAt" IS NULL AND "paidAt" IS NULL FOR UPDATE`;
+    const claimed = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM PayrollRun WHERE id = ${run.id} AND companyId = ${companyId} AND status = 'COMPLETED' AND approvedAt IS NULL AND paidAt IS NULL FOR UPDATE`;
     if (claimed.length !== 1) throw new ApiError(409, "Payroll run changed; reload and try again");
-    await tx.$queryRaw`SELECT set_config('hrms.payroll_write', 'on', true)`;
-    const slipIds = (await tx.payslip.findMany({ where: { payrollRunId: run.id }, select: { id: true } })).map((slip) => slip.id);
-    if (slipIds.length && await tx.invoiceReconciliation.count({ where: { payslipId: { in: slipIds } } }))
-      throw new ApiError(409, "Payslips in this run are reconciled to supplier invoices; reverse those reconciliations first");
-    if (slipIds.length && await tx.overtimeLog.count({ where: { companyId, payslipId: { in: slipIds }, status: "PAID" } }))
-      throw new ApiError(409, "Overtime in this run is already marked paid");
-    if (await tx.statutoryFiling.count({ where: { companyId, payrollRunId: run.id, status: { not: "SUPERSEDED" } } }))
-      throw new ApiError(409, "Statutory filings were generated from this run; supersede them before discarding it");
-    const canteen = slipIds.length
-      ? await tx.canteenConsumption.updateMany({ where: { companyId, payslipId: { in: slipIds } }, data: { payslipId: null } })
-      : { count: 0 };
-    const encashments = slipIds.length
-      ? await tx.leaveEncashment.updateMany({ where: { companyId, payslipId: { in: slipIds }, status: "APPLIED" }, data: { payslipId: null, status: "APPROVED" } })
-      : { count: 0 };
-    const holds = slipIds.length
-      ? await tx.salaryHold.updateMany({ where: { companyId, payslipId: { in: slipIds } }, data: { payslipId: null } })
-      : { count: 0 };
-    const overtime = slipIds.length
-      ? await tx.overtimeLog.updateMany({ where: { companyId, payslipId: { in: slipIds } }, data: { payslipId: null, payableMinutes: null } })
-      : { count: 0 };
-    const dues = await tx.advanceDue.updateMany({ where: { runId: run.id }, data: { runId: null } });
-    // Fine recoveries go with their payslips (cascade); counted for the record.
-    const fines = slipIds.length ? await tx.fineRecovery.count({ where: { companyId, payslipId: { in: slipIds } } }) : 0;
-    // While a run holds the period, the database guard lets only payroll's own
-    // transaction insert attendance, so unpunched rows created since the run
-    // was claimed are exactly the ones it materialised.
-    const materialised: Prisma.AttendanceRecordWhereInput = {
-      companyId, date: { gte: start, lte: lastDay }, createdAt: { gte: run.createdAt },
-      status: { in: [...MATERIALISED_STATUSES] }, checkInAt: null, checkOutAt: null, workedMinutes: 0,
-    };
-    const expectedAbsent = (run.totalsJson as { absencesMaterialized?: unknown } | null)?.absencesMaterialized;
-    if (typeof expectedAbsent === "number" && await tx.attendanceRecord.count({ where: { ...materialised, status: "ABSENT" } }) !== expectedAbsent)
-      throw new ApiError(409, "Materialised absences no longer match this run; discard refused to protect attendance records");
-    const attendance = await tx.attendanceRecord.deleteMany({ where: materialised });
-    await tx.payrollRun.delete({ where: { id: run.id } }); // payslips cascade
-    await tx.auditLog.create({ data: { companyId, userId: session.sub, action: "PAYROLL_RUN_DISCARDED", entity: "PayrollRun", entityId: run.id,
-      metaJson: { month: run.month, reason, payslips: slipIds.length, overtimeReleased: overtime.count, advanceDuesReleased: dues.count, attendanceRemoved: attendance.count,
-        canteenReleased: canteen.count, encashmentsReleased: encashments.count, holdsReleased: holds.count, finesReleased: fines, totals: run.totalsJson ?? null } as Prisma.InputJsonObject } });
-    return { payslips: slipIds.length, attendanceRemoved: attendance.count, advanceDuesReleased: dues.count, overtimeReleased: overtime.count,
-      canteenReleased: canteen.count, encashmentsReleased: encashments.count, holdsReleased: holds.count, finesReleased: fines };
+    // The database payroll guard lets only payroll's own writes (session flag) change its outputs.
+    return withTxFlag(tx, "payroll_write", async () => {
+      const slipIds = (await tx.payslip.findMany({ where: { payrollRunId: run.id }, select: { id: true } })).map((slip) => slip.id);
+      if (slipIds.length && await tx.invoiceReconciliation.count({ where: { payslipId: { in: slipIds } } }))
+        throw new ApiError(409, "Payslips in this run are reconciled to supplier invoices; reverse those reconciliations first");
+      if (slipIds.length && await tx.overtimeLog.count({ where: { companyId, payslipId: { in: slipIds }, status: "PAID" } }))
+        throw new ApiError(409, "Overtime in this run is already marked paid");
+      if (await tx.statutoryFiling.count({ where: { companyId, payrollRunId: run.id, status: { not: "SUPERSEDED" } } }))
+        throw new ApiError(409, "Statutory filings were generated from this run; supersede them before discarding it");
+      const canteen = slipIds.length
+        ? await tx.canteenConsumption.updateMany({ where: { companyId, payslipId: { in: slipIds } }, data: { payslipId: null } })
+        : { count: 0 };
+      const encashments = slipIds.length
+        ? await tx.leaveEncashment.updateMany({ where: { companyId, payslipId: { in: slipIds }, status: "APPLIED" }, data: { payslipId: null, status: "APPROVED" } })
+        : { count: 0 };
+      const holds = slipIds.length
+        ? await tx.salaryHold.updateMany({ where: { companyId, payslipId: { in: slipIds } }, data: { payslipId: null } })
+        : { count: 0 };
+      const overtime = slipIds.length
+        ? await tx.overtimeLog.updateMany({ where: { companyId, payslipId: { in: slipIds } }, data: { payslipId: null, payableMinutes: null } })
+        : { count: 0 };
+      const dues = await tx.advanceDue.updateMany({ where: { runId: run.id }, data: { runId: null } });
+      // Fine recoveries go with their payslips (cascade); counted for the record.
+      const fines = slipIds.length ? await tx.fineRecovery.count({ where: { companyId, payslipId: { in: slipIds } } }) : 0;
+      // While a run holds the period, the database guard lets only payroll's own
+      // transaction insert attendance, so unpunched rows created since the run
+      // was claimed are exactly the ones it materialised.
+      const materialised: Prisma.AttendanceRecordWhereInput = {
+        companyId, date: { gte: start, lte: lastDay }, createdAt: { gte: run.createdAt },
+        status: { in: [...MATERIALISED_STATUSES] }, checkInAt: null, checkOutAt: null, workedMinutes: 0,
+      };
+      const expectedAbsent = (run.totalsJson as { absencesMaterialized?: unknown } | null)?.absencesMaterialized;
+      if (typeof expectedAbsent === "number" && await tx.attendanceRecord.count({ where: { ...materialised, status: "ABSENT" } }) !== expectedAbsent)
+        throw new ApiError(409, "Materialised absences no longer match this run; discard refused to protect attendance records");
+      // Delete by primary key only (index hint, in chunks): a DELETE that
+      // scans the month's rows locks every row it reads (InnoDB has no
+      // semi-consistent read for DELETE), so it would wait on a guarded
+      // writer's row lock while that writer waits for the period key held
+      // here. The rows cannot change in between: attendance writes need that key.
+      const materialisedIds = (await tx.attendanceRecord.findMany({ where: materialised, select: { id: true } })).map((row) => row.id);
+      let removed = 0;
+      for (let i = 0; i < materialisedIds.length; i += 500) {
+        const chunk = materialisedIds.slice(i, i + 500);
+        removed += await tx.$executeRaw`DELETE /*+ INDEX(AttendanceRecord PRIMARY) */ FROM AttendanceRecord WHERE id IN (${Prisma.join(chunk)})`;
+      }
+      if (removed !== materialisedIds.length) throw new ApiError(409, "Payroll run changed; reload and try again");
+      const attendance = { count: removed };
+      await tx.payrollRun.delete({ where: { id: run.id } }); // payslips cascade
+      await tx.auditLog.create({ data: { companyId, userId: session.sub, action: "PAYROLL_RUN_DISCARDED", entity: "PayrollRun", entityId: run.id,
+        metaJson: { month: run.month, reason, payslips: slipIds.length, overtimeReleased: overtime.count, advanceDuesReleased: dues.count, attendanceRemoved: attendance.count,
+          canteenReleased: canteen.count, encashmentsReleased: encashments.count, holdsReleased: holds.count, finesReleased: fines, totals: run.totalsJson ?? null } as Prisma.InputJsonObject } });
+      return { payslips: slipIds.length, attendanceRemoved: attendance.count, advanceDuesReleased: dues.count, overtimeReleased: overtime.count,
+        canteenReleased: canteen.count, encashmentsReleased: encashments.count, holdsReleased: holds.count, finesReleased: fines };
+    });
   }, { timeout: 30_000 });
 }
 
@@ -130,7 +169,7 @@ export const DELETE = handle(async (req: Request) => {
   if (!(["DRAFT", "FAILED"].includes(run.status) || staleProcessing)) {
     return jsonError("Only draft, failed, or stale processing runs can be deleted", 409);
   }
-  const deleted = await db.$transaction(async (tx) => {
+  const deleted = await writeRun(session.companyId, run.month, async (tx) => {
     const result = await tx.payrollRun.deleteMany({ where: { id, companyId: session.companyId, status: run.status, updatedAt: run.updatedAt } });
     if (result.count === 1) await tx.auditLog.create({ data: { companyId: session.companyId, userId: session.sub, action: "PAYROLL_RUN_DELETED", entity: "PayrollRun", entityId: id, metaJson: { month: run.month, status: run.status } } });
     return result;
@@ -162,7 +201,7 @@ export const POST = handle(async (req: Request) => {
     const lastActivity = existing.updatedAt ?? existing.createdAt;
     const stale = existing.status === "PROCESSING" && Date.now() - lastActivity.getTime() > 30 * 60 * 1000;
     if (!stale) return jsonError(`Payroll for ${month} already exists (status: ${existing.status})`, 409);
-    const deleted = await db.payrollRun.deleteMany({ where: { id: existing.id, status: "PROCESSING", updatedAt: existing.updatedAt } });
+    const deleted = await writeRun(session.companyId, month, (tx) => tx.payrollRun.deleteMany({ where: { id: existing.id, status: "PROCESSING", updatedAt: existing.updatedAt } }));
     if (deleted.count !== 1) return jsonError("Payroll run changed; reload and try again", 409);
   }
 
@@ -196,14 +235,14 @@ export const POST = handle(async (req: Request) => {
   // (structure/designation onto EmployeeSalary) so the snapshot reads them.
   // Later-dated ones stay pending and cannot change this month's salary.
   await db.$transaction((tx) => applyDueIncrements(tx, session.companyId, monthStart(month), { force: true }), { timeout: 30_000 });
-  const run = await db.payrollRun.create({ data: { companyId: session.companyId, month, status: "PROCESSING" } });
+  const run = await writeRun(session.companyId, month, (tx) => tx.payrollRun.create({ data: { companyId: session.companyId, month, status: "PROCESSING" } }));
   if (sequenceOverride) await db.auditLog.create({ data: { companyId: session.companyId, userId: session.sub, action: "PAYROLL_SEQUENCE_OVERRIDDEN", entity: "PayrollRun", entityId: run.id, metaJson: { month, ...sequenceOverride } } });
   const start = monthStart(month);
   const end = monthEnd(month);
   const lastDay = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate()));
 
   try {
-    // Read settings and every input from one PostgreSQL snapshot. Period
+    // Read settings and every input from one database snapshot (REPEATABLE READ). Period
     // guards prevent edits to attendance/leave/OT once PROCESSING is claimed.
     const { settings, employees, existingAttendance, overtime, leaves, dues, gatePasses, calendarData, book, esiContinuing, benefits, canteen, encashments, tax,
       arrears, suspensions, fineCases, fineRefunds, discipline, quarterOt } = await db.$transaction(async (tx) => {
@@ -780,107 +819,112 @@ export const POST = handle(async (req: Request) => {
 
     // Refresh the PROCESSING heartbeat before the final transaction so the
     // 30-minute staleness window measures inactivity, not total run time.
-    await db.payrollRun.update({ where: { id: run.id }, data: { status: "PROCESSING" } });
+    await writeRun(session.companyId, month, (tx) => tx.payrollRun.update({ where: { id: run.id }, data: { status: "PROCESSING" } }));
 
     const finalRun = await db.$transaction(async (tx) => {
-      // The database payroll guard permits only this transaction to materialize payroll outputs.
-      await tx.$queryRaw`SELECT set_config('hrms.payroll_write', 'on', true)`;
-      if(allocatedDues.length){
-        const allocated=await tx.advanceDue.updateMany({where:{id:{in:allocatedDues.map(d=>d.id)},runId:null,settlementId:null},data:{runId:run.id}});
-        if(allocated.count!==allocatedDues.length)throw new ApiError(409,"Advance schedule changed");
-      }
-      if (generatedAttendance.length) await tx.attendanceRecord.createMany({ data: generatedAttendance, skipDuplicates: true });
-      if (payslipData.length) await tx.payslip.createMany({ data: payslipData });
-      const payslips = await tx.payslip.findMany({ where: { payrollRunId: run.id }, select: { id: true, employeeId: true } });
-      // Bill canteen entries and apply encashments to their employee's payslip,
-      // only rows still unlinked: anything changed since the snapshot refuses the run.
-      const canteenIds = [...canteenLinks.values()].flat();
-      if (canteenIds.length) {
-        const linked = await tx.$executeRaw`UPDATE "CanteenConsumption" c SET "payslipId" = p.id
-          FROM "Payslip" p WHERE p."payrollRunId" = ${run.id} AND p."employeeId" = c."employeeId"
-            AND c.id = ANY(${canteenIds}::text[]) AND c."companyId" = ${session.companyId} AND c."payslipId" IS NULL AND c."exitCaseId" IS NULL`;
-        if (linked !== canteenIds.length) throw new ApiError(409, "Canteen entries changed while payroll was calculating; calculate again");
-      }
-      // Fine instalments: re-check each case under a row lock against what
-      // other calculated or approved runs recovered meanwhile, then record them.
-      const fineRows = payslips.flatMap((payslip) => (fineLinks.get(payslip.employeeId) ?? []).map((fine) => ({
-        companyId: session.companyId, caseId: fine.caseId, employeeId: payslip.employeeId, payslipId: payslip.id, amount: fine.amount,
-      })));
-      if (fineRows.length) {
-        const caseIds = [...new Set(fineRows.map((row) => row.caseId))];
-        const cases = await tx.$queryRaw<{ id: string; fineAmount: Prisma.Decimal | null; action: string | null; status: string; pendingAppeals: number }[]>`
-          SELECT c.id, c."fineAmount", c.action::text AS action, c.status::text AS status,
-            (SELECT count(*)::int FROM "DisciplinaryAppeal" a WHERE a."caseId" = c.id AND a.status = 'PENDING') AS "pendingAppeals"
-          FROM "DisciplinaryCase" c WHERE c.id = ANY(${caseIds}::text[]) AND c."companyId" = ${session.companyId} FOR UPDATE OF c`;
-        // Earlier = other calculated or approved runs, plus full and final settlements not rejected.
-        const before = await tx.fineRecovery.groupBy({ by: ["caseId"], _sum: { amount: true },
-          where: { caseId: { in: caseIds }, ...settledFineRecoveries(run.id) } });
-        for (const kase of caseIds.map((id) => cases.find((row) => row.id === id))) {
-          const now = fineRows.filter((row) => row.caseId === kase?.id).reduce((sum, row) => sum + Math.round(row.amount * 100), 0);
-          const earlier = Math.round(Number(before.find((row) => row.caseId === kase?.id)?._sum.amount ?? 0) * 100);
-          const isFine = !!kase && kase.action === "FINE" && (FINE_STATUSES as readonly string[]).includes(kase.status);
-          const owed = isFine ? Math.round(Number(kase!.fineAmount ?? 0) * 100) : 0;
-          // A recovery needs a final fine with room left; a refund must bring
-          // the net recovered exactly back to what is owed.
-          const ok = !!kase && kase.pendingAppeals === 0 && (now > 0 ? isFine && earlier + now <= owed : earlier + now === owed);
-          if (!ok) throw new ApiError(409, "Disciplinary fines changed while payroll was calculating; calculate again");
+      // Period first (claimPeriod), before any guarded write: the closing run
+      // update's trigger claims the same key, so it is a re-lock, never an
+      // S -> X upgrade or a wait while holding the run row.
+      await claimPeriod(tx, session.companyId, month);
+      return withTxFlag(tx, "payroll_write", async () => {
+        // The database payroll guard permits only this transaction to materialize payroll outputs.
+        if(allocatedDues.length){
+          const allocated=await tx.advanceDue.updateMany({where:{id:{in:allocatedDues.map(d=>d.id)},runId:null,settlementId:null},data:{runId:run.id}});
+          if(allocated.count!==allocatedDues.length)throw new ApiError(409,"Advance schedule changed");
         }
-        await tx.fineRecovery.createMany({ data: fineRows });
-      }
-      const encashmentIds = [...encashmentLinks.values()].flat();
-      if (encashmentIds.length) {
-        const applied = await tx.$executeRaw`UPDATE "LeaveEncashment" e SET "payslipId" = p.id, status = 'APPLIED', "updatedAt" = now()
-          FROM "Payslip" p WHERE p."payrollRunId" = ${run.id} AND p."employeeId" = e."employeeId"
-            AND e.id = ANY(${encashmentIds}::text[]) AND e."companyId" = ${session.companyId}
-            AND e.context = 'IN_SERVICE' AND e.status = 'APPROVED' AND e."payslipId" IS NULL AND e."exitCaseId" IS NULL`;
-        if (applied !== encashmentIds.length) throw new ApiError(409, "Leave encashments changed while payroll was calculating; calculate again");
-      }
-      const holdsAttached = await attachHoldsToRun(tx, session.companyId, month, payslips);
-      // Allocate OT without marking it paid grouped by (payslip, capped minutes) so a month
-      // with hundreds of logs needs a handful of UPDATEs, not one per log.
-      const otGroups = new Map<string, { payslipId: string; minutes: number; ids: string[] }>();
-      for (const payslip of payslips) {
-        for (const log of paidOtByEmployee.get(payslip.employeeId) ?? []) {
-          const key = `${payslip.id}|${log.minutes}`;
-          const group = otGroups.get(key) ?? { payslipId: payslip.id, minutes: log.minutes, ids: [] as string[] };
-          group.ids.push(log.id);
-          otGroups.set(key, group);
+        if (generatedAttendance.length) await tx.attendanceRecord.createMany({ data: generatedAttendance, skipDuplicates: true });
+        if (payslipData.length) await tx.payslip.createMany({ data: payslipData });
+        const payslips = await tx.payslip.findMany({ where: { payrollRunId: run.id }, select: { id: true, employeeId: true } });
+        // Bill canteen entries and apply encashments to their employee's payslip,
+        // only rows still unlinked: anything changed since the snapshot refuses the run.
+        const canteenIds = [...canteenLinks.values()].flat();
+        if (canteenIds.length) {
+          const linked = await tx.$executeRaw`UPDATE CanteenConsumption c JOIN Payslip p ON p.employeeId = c.employeeId SET c.payslipId = p.id
+            WHERE p.payrollRunId = ${run.id} AND c.id IN (${Prisma.join(canteenIds)})
+              AND c.companyId = ${session.companyId} AND c.payslipId IS NULL AND c.exitCaseId IS NULL`;
+          if (linked !== canteenIds.length) throw new ApiError(409, "Canteen entries changed while payroll was calculating; calculate again");
         }
-      }
-      for (const group of otGroups.values()) {
-        await tx.overtimeLog.updateMany({
-          where: { id: { in: group.ids } },
-          data: { payableMinutes: group.minutes, payslipId: group.payslipId },
-        });
-      }
-      await tx.auditLog.create({ data: { companyId: session.companyId, userId: session.sub, action: "PAYROLL_COMPLETED", entity: "PayrollRun", entityId: run.id, metaJson: { month, employees: payslipData.length, totalNet: Number(totalNet.toFixed(2)) } } });
-      return tx.payrollRun.update({
-        where: { id: run.id },
-        data: {
-          status: "COMPLETED", processedById: session.sub, processedAt: new Date(),
-          totalsJson: {
-            employees: payslipData.length, totalGross: Number(totalGross.toFixed(2)),
-            totalNet: Number(totalNet.toFixed(2)), totalOtPay: Number(totalOt.toFixed(2)),
-            absencesMaterialized: generatedAttendance.filter((row) => row.status === "ABSENT").length,
-            advanceDuesDeferred: deferredDues,
-            calculationVersion: 3,
-            settingsSnapshot: settings as unknown as Prisma.InputJsonObject,
-            statutoryOn,
-            canteenEntriesBilled: canteenIds.length, leaveEncashmentsApplied: encashmentIds.length, holdsAttached,
-            fineRecoveries: fineRows.filter((row) => row.amount > 0).length, fineRefunds: fineRows.filter((row) => row.amount < 0).length, belowMinimumWage: belowMinimum.length,
-            ...(warnings.length ? { warnings: warnings.slice(0, 500), warningCount: warnings.length } : {}),
+        // Fine instalments: re-check each case under a row lock against what
+        // other calculated or approved runs recovered meanwhile, then record them.
+        const fineRows = payslips.flatMap((payslip) => (fineLinks.get(payslip.employeeId) ?? []).map((fine) => ({
+          companyId: session.companyId, caseId: fine.caseId, employeeId: payslip.employeeId, payslipId: payslip.id, amount: fine.amount,
+        })));
+        if (fineRows.length) {
+          const caseIds = [...new Set(fineRows.map((row) => row.caseId))];
+          const cases = await tx.$queryRaw<{ id: string; fineAmount: Prisma.Decimal | null; action: string | null; status: string; pendingAppeals: bigint | number }[]>`
+            SELECT c.id, c.fineAmount, c.action AS action, c.status AS status,
+              (SELECT COUNT(*) FROM DisciplinaryAppeal a WHERE a.caseId = c.id AND a.status = 'PENDING') AS pendingAppeals
+            FROM DisciplinaryCase c WHERE c.id IN (${Prisma.join(caseIds)}) AND c.companyId = ${session.companyId} FOR UPDATE OF c`;
+          // Earlier = other calculated or approved runs, plus full and final settlements not rejected.
+          const before = await tx.fineRecovery.groupBy({ by: ["caseId"], _sum: { amount: true },
+            where: { caseId: { in: caseIds }, ...settledFineRecoveries(run.id) } });
+          for (const kase of caseIds.map((id) => cases.find((row) => row.id === id))) {
+            const now = fineRows.filter((row) => row.caseId === kase?.id).reduce((sum, row) => sum + Math.round(row.amount * 100), 0);
+            const earlier = Math.round(Number(before.find((row) => row.caseId === kase?.id)?._sum.amount ?? 0) * 100);
+            const isFine = !!kase && kase.action === "FINE" && (FINE_STATUSES as readonly string[]).includes(kase.status);
+            const owed = isFine ? Math.round(Number(kase!.fineAmount ?? 0) * 100) : 0;
+            // A recovery needs a final fine with room left; a refund must bring
+            // the net recovered exactly back to what is owed.
+            const ok = !!kase && Number(kase.pendingAppeals) === 0 && (now > 0 ? isFine && earlier + now <= owed : earlier + now === owed);
+            if (!ok) throw new ApiError(409, "Disciplinary fines changed while payroll was calculating; calculate again");
+          }
+          await tx.fineRecovery.createMany({ data: fineRows });
+        }
+        const encashmentIds = [...encashmentLinks.values()].flat();
+        if (encashmentIds.length) {
+          const applied = await tx.$executeRaw`UPDATE LeaveEncashment e JOIN Payslip p ON p.employeeId = e.employeeId
+            SET e.payslipId = p.id, e.status = 'APPLIED', e.updatedAt = UTC_TIMESTAMP(3)
+            WHERE p.payrollRunId = ${run.id} AND e.id IN (${Prisma.join(encashmentIds)}) AND e.companyId = ${session.companyId}
+              AND e.context = 'IN_SERVICE' AND e.status = 'APPROVED' AND e.payslipId IS NULL AND e.exitCaseId IS NULL`;
+          if (applied !== encashmentIds.length) throw new ApiError(409, "Leave encashments changed while payroll was calculating; calculate again");
+        }
+        const holdsAttached = await attachHoldsToRun(tx, session.companyId, month, payslips);
+        // Allocate OT without marking it paid grouped by (payslip, capped minutes) so a month
+        // with hundreds of logs needs a handful of UPDATEs, not one per log.
+        const otGroups = new Map<string, { payslipId: string; minutes: number; ids: string[] }>();
+        for (const payslip of payslips) {
+          for (const log of paidOtByEmployee.get(payslip.employeeId) ?? []) {
+            const key = `${payslip.id}|${log.minutes}`;
+            const group = otGroups.get(key) ?? { payslipId: payslip.id, minutes: log.minutes, ids: [] as string[] };
+            group.ids.push(log.id);
+            otGroups.set(key, group);
+          }
+        }
+        for (const group of otGroups.values()) {
+          await tx.overtimeLog.updateMany({
+            where: { id: { in: group.ids } },
+            data: { payableMinutes: group.minutes, payslipId: group.payslipId },
+          });
+        }
+        await tx.auditLog.create({ data: { companyId: session.companyId, userId: session.sub, action: "PAYROLL_COMPLETED", entity: "PayrollRun", entityId: run.id, metaJson: { month, employees: payslipData.length, totalNet: Number(totalNet.toFixed(2)) } } });
+        return tx.payrollRun.update({
+          where: { id: run.id },
+          data: {
+            status: "COMPLETED", processedById: session.sub, processedAt: new Date(),
+            totalsJson: {
+              employees: payslipData.length, totalGross: Number(totalGross.toFixed(2)),
+              totalNet: Number(totalNet.toFixed(2)), totalOtPay: Number(totalOt.toFixed(2)),
+              absencesMaterialized: generatedAttendance.filter((row) => row.status === "ABSENT").length,
+              advanceDuesDeferred: deferredDues,
+              calculationVersion: 3,
+              settingsSnapshot: settings as unknown as Prisma.InputJsonObject,
+              statutoryOn,
+              canteenEntriesBilled: canteenIds.length, leaveEncashmentsApplied: encashmentIds.length, holdsAttached,
+              fineRecoveries: fineRows.filter((row) => row.amount > 0).length, fineRefunds: fineRows.filter((row) => row.amount < 0).length, belowMinimumWage: belowMinimum.length,
+              ...(warnings.length ? { warnings: warnings.slice(0, 500), warningCount: warnings.length } : {}),
+            },
           },
-        },
+        });
       });
     }, { timeout: 60_000 });
 
     return Response.json({ run: finalRun, payslips: payslipData.length, totalNet: Number(totalNet.toFixed(2)) });
   } catch (error) {
     logError("payroll", error, { month, companyId: session.companyId });
-    await db.payrollRun.update({
+    await writeRun(session.companyId, month, (tx) => tx.payrollRun.update({
       where: { id: run.id },
       data: { status: "FAILED", totalsJson: { error: "Payroll processing failed; review server logs and retry after deleting this failed run." } },
-    }).catch(() => undefined);
+    })).catch(() => undefined);
     if (error instanceof ApiError) return jsonError(error.message, error.status);
     return jsonError("Payroll failed safely; no payslips or overtime payments were committed", 500);
   }
@@ -901,13 +945,16 @@ export const PATCH = handle(async (req: Request) => {
   await assertCompanyWide(session, input.action === 'approve' ? 'Payroll approval' : 'Recording salary payment');
   const companyId = session.companyId;
   const held = await db.$transaction(async tx => {
-    if (input.action === 'record-payment') {
+    const target = await tx.payrollRun.findFirst({ where: { id: input.id, companyId }, select: { month: true } });
+    if (input.action === 'record-payment' && target) {
       // Same lock as salary holds (salary-hold.ts) before the payment is
       // recorded and heldPayslipIds read: a hold requested meanwhile either
       // commits first and is held out of the batch, or sees the month paid.
-      const target = await tx.payrollRun.findFirst({ where: { id: input.id, companyId }, select: { month: true } });
-      if (target) await lockMonth(tx, companyId, target.month);
+      // Taken before the period key, the order salary holds use.
+      await lockMonth(tx, companyId, target.month);
     }
+    // Period key before the run row (claimPeriod).
+    if (target) await claimPeriod(tx, companyId, target.month);
     const where = { id: input.id, companyId, paidAt: null };
     const now = new Date();
     if(input.action==="approve"&&process.env.NODE_ENV==="production"){
@@ -922,7 +969,7 @@ export const PATCH = handle(async (req: Request) => {
       // calculated before the policy was turned on.
       const settings = await getCompanySettings(companyId, tx);
       if (minWageBlocks(settings.payrollRules)) {
-        const below = await tx.payslip.findMany({ where: { payrollRunId: input.id, payrollRun: { companyId }, componentsJson: { path: ["minWage", "belowMinimum"], equals: true } }, select: { componentsJson: true } });
+        const below = await tx.payslip.findMany({ where: { payrollRunId: input.id, payrollRun: { companyId }, componentsJson: { path: "$.minWage.belowMinimum", equals: true } }, select: { componentsJson: true } });
         if (below.length) {
           const codes = below.map((slip) => (slip.componentsJson as { inputs?: { employeeCode?: string } } | null)?.inputs?.employeeCode ?? "?");
           throw new ApiError(409, `Minimum wage policy blocks approval: ${below.length} payslip(s) are below the notified minimum wage (${codes.slice(0, 20).join(", ")}). Correct the salaries and recalculate, or change the minimum-wage policy in payroll settings.`);
@@ -949,11 +996,13 @@ export const PATCH = handle(async (req: Request) => {
     let heldIds: string[] = [];
     if (input.action === 'record-payment') {
       heldIds = await heldPayslipIds(tx, input.id);
-      await tx.$queryRaw`SELECT set_config('hrms.payroll_write', 'on', true)`;
-      await tx.overtimeLog.updateMany({ where: { companyId, payslip: { payrollRunId: input.id, ...(heldIds.length ? { id: { notIn: heldIds } } : {}) }, payableMinutes: { gt: 0 } }, data: {status: 'PAID'} });
-      const paid = await tx.payrollRun.findUniqueOrThrow({ where: { id: input.id }, select: { totalsJson: true } });
-      const totals = paid.totalsJson && typeof paid.totalsJson === 'object' && !Array.isArray(paid.totalsJson) ? paid.totalsJson as Prisma.JsonObject : {};
-      await tx.payrollRun.update({ where: { id: input.id }, data: { totalsJson: { ...totals, heldPayslipIds: heldIds } } });
+      const keptOut = heldIds;
+      await withTxFlag(tx, "payroll_write", async () => {
+        await tx.overtimeLog.updateMany({ where: { companyId, payslip: { payrollRunId: input.id, ...(keptOut.length ? { id: { notIn: keptOut } } : {}) }, payableMinutes: { gt: 0 } }, data: {status: 'PAID'} });
+        const paid = await tx.payrollRun.findUniqueOrThrow({ where: { id: input.id }, select: { totalsJson: true } });
+        const totals = paid.totalsJson && typeof paid.totalsJson === 'object' && !Array.isArray(paid.totalsJson) ? paid.totalsJson as Prisma.JsonObject : {};
+        await tx.payrollRun.update({ where: { id: input.id }, data: { totalsJson: { ...totals, heldPayslipIds: keptOut } } });
+      });
     }
     await tx.auditLog.create({ data: {companyId, userId: session.sub, entity: 'PayrollRun', entityId: input.id,
       action: input.action === 'approve' ? 'PAYROLL_APPROVED' : 'PAYROLL_PAYMENT_RECORDED', metaJson: input.action === 'record-payment' ? { ...input, heldPayslipIds: heldIds } : input} });

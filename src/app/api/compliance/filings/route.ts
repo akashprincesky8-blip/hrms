@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { FilingKind, FilingStatus, Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
+import { lockKey } from "@/lib/db-lock";
 import { ApiError, handle, jsonError } from "@/lib/api";
 import { writeAudit } from "@/lib/audit";
 import { getCompanySettings } from "@/lib/attendance";
@@ -257,7 +258,7 @@ export const POST = handle(async (req) => {
   };
   const result = await db.$transaction(async (tx) => {
     // Locked per kind, period and state (not establishment), so overlapping scopes are serialised; unchanged for whole-company returns.
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`filing:${companyId}:${kind}:${month}:${state ?? ""}`}))`;
+    await lockKey(tx, `filing:${companyId}:${kind}:${month}:${state ?? ""}`);
     const current = await tx.statutoryFiling.findMany({ where: { companyId, kind, period: month, status: { not: "SUPERSEDED" } }, select: { id: true, status: true, fileSha256: true, state: true }, orderBy: { generatedAt: "asc" } });
     // Same scope first, then establishment returns inside a combined one (or the combined one an establishment return replaces).
     const previous = current.filter((f) => scopesOverlap(f.state, key)).sort((a, b) => Number(b.state === key) - Number(a.state === key));

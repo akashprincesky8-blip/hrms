@@ -235,7 +235,7 @@ export const POST = handle(async (req) => {
         // pending, approved or paid settlement per tenure. The partial unique
         // index exit_case_once only covers the same last day, so correcting
         // the leaving date must not open a second gratuity/leave/notice payout.
-        await tx.$queryRaw`SELECT id FROM "Employee" WHERE id = ${e.id} FOR UPDATE`;
+        await tx.$queryRaw`SELECT id FROM Employee WHERE id = ${e.id} FOR UPDATE`;
         const settled = await tx.exitCase.findFirst({
           where: {
             employeeId: e.id,

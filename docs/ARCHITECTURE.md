@@ -2,11 +2,11 @@
 
 ## 1. Overview
 
-Nypun HRMS is a single Next.js application (App Router) that serves both the user interface and the REST API, backed by PostgreSQL through Prisma. The product is designed around three principles:
+Nypun HRMS is a single Next.js application (App Router) that serves both the user interface and the REST API, backed by MySQL 8.0.16+ through Prisma. The product is designed around three principles:
 
 1. **Policy is data, not code.** Overtime, late-arrival and payroll behaviour live in per-company JSON rule sets, editable at runtime and validated with Zod.
 2. **Factory-floor first.** Shifts, overnight rotations, geo-fenced punches, OT caps and escalation flows are first-class concepts, not plugins.
-3. **One deployable unit.** The whole system runs as one Node process + one PostgreSQL database, which keeps self-hosting and Vercel-style deployments equally simple.
+3. **One deployable unit.** The whole system runs as one Node process + one MySQL database, which keeps self-hosting and Vercel-style deployments equally simple.
 
 ```
                     ┌──────────────────────────────────────────┐
@@ -21,14 +21,14 @@ Nypun HRMS is a single Next.js application (App Router) that serves both the use
                     │        └── lib/db.ts      Prisma client │
                     └────────────────────┬─────────────────────┘
                                          │
-                                   PostgreSQL
+                                   MySQL 8.0.16+ (utf8mb4)
 ```
 
 ## 2. Authentication & authorization
 
 - **Sessions**: email + password (bcrypt hash) → signed JWT (`jose`, HS256) stored in an `httpOnly`, `sameSite=lax` cookie for 7 days. `secure` is enabled in production.
 - **Edge middleware** (`src/middleware.ts`) verifies the cookie for every page route and redirects to `/login`; API routes verify again server-side (`requireAuth`) — the middleware is UX, the API check is the security boundary.
-  - The middleware runs at the edge and cannot read the company's permission overrides (they live in PostgreSQL), so its page gates are by role. `/attendance/corrections` and `/attendance/devices` are sent to ADMIN and HR only: a manager who was granted the matching permission (`attendance.correct` or `devices.manage`) in Settings > Permissions is still redirected away from those pages, although the APIs behind them would accept the request. Grant such work to an HR login, or use the API, until the page gates read permissions.
+  - The middleware runs at the edge and cannot read the company's permission overrides (they live in the database), so its page gates are by role. `/attendance/corrections` and `/attendance/devices` are sent to ADMIN and HR only: a manager who was granted the matching permission (`attendance.correct` or `devices.manage`) in Settings > Permissions is still redirected away from those pages, although the APIs behind them would accept the request. Grant such work to an HR login, or use the API, until the page gates read permissions.
 - **RBAC**: four roles — `ADMIN`, `HR`, `MANAGER`, `EMPLOYEE`.
   - Admin: everything + Settings (rule engines).
   - HR: employees, payroll runs, approvals, reports.
@@ -135,9 +135,11 @@ client-supplied one — and returns no employee pay figures.
 
 ## 8. Deployment topologies
 
-1. **Zero-setup demo** — `npm run demo` boots an embedded PostgreSQL (port 55432), applies migrations, seeds, and runs the dev server. Ideal for trials and CI-less evaluation.
-2. **Docker Compose** — app container (Next standalone output) + PostgreSQL 16 with healthcheck; a one-shot migration service runs before the app; seed is explicitly optional.
-3. **Vercel / managed Postgres** — set `DATABASE_URL` + `SESSION_SECRET`, run `prisma migrate deploy` on each release; serverless-friendly because all state lives in Postgres.
+1. **Zero-setup demo** — `npm run demo` uses a local MySQL (default `mysql://root:root@127.0.0.1:3306/hrms_demo`), creates that database if missing, applies migrations, seeds, and runs the dev server. Ideal for trials and CI-less evaluation.
+2. **Docker Compose** — app container (Next standalone output) + MySQL 8.4 with healthcheck; a one-shot migration service runs before the app; seed is explicitly optional.
+3. **Vercel / managed MySQL** — set `DATABASE_URL` (`mysql://user:pass@host:3306/db`) + `SESSION_SECRET`, run `prisma migrate deploy` on each release; serverless-friendly because all state lives in the database.
+
+Database requirements: MySQL 8.0.16+ (enforced CHECK constraints, functional indexes for the partial-unique business rules, `SELECT ... FOR SHARE` for the shared payroll-period lock, triggers for the period / attendance-lock / append-only guards), utf8mb4. Raw SQL uses the exact PascalCase table names, so it works with any `lower_case_table_names` (Windows defaults to 1, Linux to 0). Transaction-scoped named locks are rows of `HrmsLock` locked `FOR UPDATE` / `FOR SHARE` (see `src/lib/db-lock.ts`).
 4. **Self-host** — the Docker image runs anywhere; put any reverse proxy in front.
 
 ## 9. Scaling notes

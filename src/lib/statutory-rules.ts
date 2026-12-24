@@ -15,6 +15,7 @@
 import { z } from "zod";
 import type { Prisma, StatutoryRule } from "@prisma/client";
 import { ApiError } from "./errors";
+import { lockKey, periodLockKey } from "./db-lock";
 import { dateOnlySchema } from "./validation";
 import { addCalendarDays, parseDateOnly } from "./utils";
 
@@ -719,7 +720,7 @@ export function planRetire(rule: Pick<StatutoryRule, "effectiveFrom" | "effectiv
 
 // ---------- Payroll period guard ----------
 
-type PayrollDb = Pick<Prisma.TransactionClient, "payrollRun" | "$executeRaw">;
+type PayrollDb = Pick<Prisma.TransactionClient, "payrollRun" | "$executeRaw" | "$executeRawUnsafe" | "$queryRaw">;
 const BLOCKING = ["PROCESSING", "COMPLETED", "LOCKED"] as const;
 
 function monthsBetween(from: string, to: string, limit: number): string[] {
@@ -742,11 +743,11 @@ function monthsBetween(from: string, to: string, limit: number): string[] {
  * transaction commits.
  *
  * Callers write rows (rules, salary revisions, canteen rates, enrolments...),
- * so the lock is taken SHARED (hrms_period_lock_shared, see migration
- * 20261229010000_period_guard_concurrency): writers no longer queue behind
+ * so the period lock (db-lock.ts periodLockKey, the same HrmsLock row the
+ * period-guard triggers take) is taken SHARED: writers no longer queue behind
  * each other, while a payroll run claiming the month (exclusive lock) still
  * waits for them and they wait for it. Lock and unlock operations keep the
- * exclusive hrms_period_lock (attendance-lock.ts).
+ * exclusive period lock (attendance-lock.ts).
  */
 export async function assertPayrollOpen(
   tx: PayrollDb, companyId: string, from: Date, to: Date | null, what: string, now = new Date(),
@@ -758,7 +759,7 @@ export async function assertPayrollOpen(
   const lockUntil = toMonth < nextMonth ? toMonth : nextMonth;
   const recent = monthsBetween(fromMonth, lockUntil, 1200).slice(-24);
   // Ascending month order, like the row triggers, so multi-month writers never deadlock.
-  for (const month of recent) await tx.$executeRaw`SELECT hrms_period_lock_shared(${companyId}, ${month})`;
+  for (const month of recent) await lockKey(tx, periodLockKey(companyId, month), "shared");
   const statuses = options.statuses ?? BLOCKING;
   const runs = await tx.payrollRun.findMany({
     where: { companyId, status: { in: [...statuses] }, month: { gte: fromMonth, lte: toMonth } },

@@ -73,7 +73,7 @@ export const POST=handle(async req=>{
   if(start<today||end<start||end.getTime()-start.getTime()>30*86400000)throw new ApiError(400,'Choose up to 31 days starting today or later');
   const employee=await tx.employee.findFirst({where:{companyId,...plant,employeeCode:d.code.toUpperCase(),status:'ACTIVE',dateOfJoining:{lte:start},OR:[{dateOfLeaving:null},{dateOfLeaving:{gte:end}}]}});
   if(!employee||!await tx.workSite.count({where:{id:d.siteId,client:{companyId,isActive:true},active:true}})||!await tx.shiftType.count({where:{companyId,id:d.shiftId}}))throw new ApiError(404,'Check employee code, site and shift');
-  await tx.$queryRaw`SELECT id FROM "Employee" WHERE id=${employee.id} FOR UPDATE`;
+  await tx.$queryRaw`SELECT id FROM Employee WHERE id=${employee.id} FOR UPDATE`;
   if(await tx.siteAssignment.count({where:{employeeId:employee.id,date:{gte:start,lte:end}}}))throw new ApiError(409,`${employee.employeeCode} is already assigned to a site on some of those dates; remove that assignment first or choose other dates`);
   if(await tx.attendanceRecord.count({where:{employeeId:employee.id,date:{gte:start,lte:end}}}))throw new ApiError(409,'Existing attendance or leave overlaps these dates');
   const rows=[];for(let date=start;date<=end;date=addCalendarDays(date,1))rows.push({employeeId:employee.id,siteId:d.siteId,shiftId:d.shiftId,date,purpose:d.purpose,supervisor:d.supervisor,assignedBy:sub});

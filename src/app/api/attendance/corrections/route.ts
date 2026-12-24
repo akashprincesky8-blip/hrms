@@ -114,7 +114,7 @@ export const POST = handle(async (req: Request) => {
 
   try {
     const result = await db.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM "Employee" WHERE id=${employee.id} AND "companyId"=${session.companyId} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM Employee WHERE id=${employee.id} AND companyId=${session.companyId} FOR UPDATE`;
       const current = await tx.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId: employee.id, date } } });
       if ((current?.updatedAt.getTime() ?? 0) !== (before?.updatedAt.getTime() ?? 0)) throw new ApiError(409, "This day changed while you were editing; reload and try again");
       if (checkInAt) {

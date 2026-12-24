@@ -69,7 +69,7 @@ const newKey = (code: string) => `pdev_${code.toLowerCase().replace(/[^a-z0-9]/g
 async function assertSerialFree(companyId: string, serialNo: string | null | undefined, exceptId?: string) {
   if (!serialNo) return;
   const clash = await db.punchDevice.findFirst({
-    where: { companyId, serialNo: { equals: serialNo, mode: "insensitive" }, ...(exceptId ? { id: { not: exceptId } } : {}) },
+    where: { companyId, serialNo: { equals: serialNo }, ...(exceptId ? { id: { not: exceptId } } : {}) },
     select: { id: true },
   });
   if (clash) throw new ApiError(409, "Another device already has this serial number");

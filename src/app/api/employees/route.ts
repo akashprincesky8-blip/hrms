@@ -68,8 +68,8 @@ export const GET = handle(async (req: Request) => {
     AND: [teamScope(session), await plantEmployeeFilter(session)],
     companyId: session.companyId,
     ...(q ? { OR: [
-      { firstName: { contains: q, mode: "insensitive" } }, { lastName: { contains: q, mode: "insensitive" } },
-      { employeeCode: { contains: q, mode: "insensitive" } }, { email: { contains: q, mode: "insensitive" } },
+      { firstName: { contains: q } }, { lastName: { contains: q } },
+      { employeeCode: { contains: q } }, { email: { contains: q } },
     ] } : {}),
     ...(departmentId ? { departmentId } : {}), ...statusWhere,
   };

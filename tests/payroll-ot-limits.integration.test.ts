@@ -1,12 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
-import { PrismaPg } from "@prisma/adapter-pg";
-import EmbeddedPostgres from "embedded-postgres";
-import { createRequire } from "node:module";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:net";
+import { startTestDb, type TestDb } from "./helpers/test-db";
 
 /**
  * Published OT rule hour limits in the payroll run: the stricter of the
@@ -27,6 +21,7 @@ vi.mock("@/lib/logger", () => ({ logError: vi.fn(), logInfo: vi.fn() }));
 import { POST as runPayroll } from "../src/app/api/payroll/run/route";
 import { DEFAULT_PAYROLL_RULES } from "../src/lib/rules";
 
+import { withTxFlag } from "../src/lib/db-lock";
 const d = (day: string) => new Date(day.length === 10 ? `${day}T00:00:00.000Z` : day);
 const send = (path: string, data: unknown) => new Request(`http://localhost${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(data) });
 
@@ -36,26 +31,13 @@ const amount = (slip: Slip, code: string) => slip.lines.find((l) => l.code === c
 const hourly = 20_000 / DEFAULT_PAYROLL_RULES.workingDaysPerMonth / DEFAULT_PAYROLL_RULES.hoursPerDay;
 
 describe("published OT hour limits in payroll", () => {
-  let pg: EmbeddedPostgres;
-  let dir: string;
-  let client: ReturnType<EmbeddedPostgres["getPgClient"]>;
+  let t: TestDb;
   const slips = new Map<string, Slip>();
   let runWarnings: string[] = [];
 
   beforeAll(async () => {
-    const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as { port: number }).port;
-    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-    dir = await mkdtemp(join(tmpdir(), "hrms-ot-limits-test-"));
-    pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: true, autoRehydrateSymlinks: true, onLog: () => {}, onError: () => {} });
-    await pg.initialise(); await pg.start();
-    client = pg.getPgClient(); await client.connect();
-    const root = join(process.cwd(), "prisma/migrations");
-    for (const name of (await readdir(root)).filter((n) => /^\d/.test(n)).sort()) await client.query(await readFile(join(root, name, "migration.sql"), "utf8"));
-    const require = createRequire(import.meta.url);
-    const generated = require(join(process.cwd(), "node_modules/.prisma/route-test-client")) as { PrismaClient: new (options: unknown) => PrismaClient };
-    const db = new generated.PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:test@localhost:${port}/postgres` }) });
+    t = await startTestDb("payroll-ot-limits");
+    const db = t.db;
     shared.db = db;
 
     await db.company.createMany({ data: [{ id: "c", name: "Company", code: "C" }, { id: "c2", name: "No rule company", code: "C2" }] });
@@ -65,8 +47,7 @@ describe("published OT hour limits in payroll", () => {
 
     // July 2025: calculated and approved; A was paid 120 minutes of overtime
     // (written as payroll writes them, under the payroll period guard).
-    await db.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT set_config('hrms.payroll_write', 'on', true)`;
+    await db.$transaction(async (tx) => withTxFlag(tx, "payroll_write", async () => {
       await tx.attendanceRecord.create({ data: { companyId: "c", employeeId: "a", date: d("2025-07-15"), status: "PRESENT", workedMinutes: 600, checkInAt: d("2025-07-15T03:30:00Z"), checkOutAt: d("2025-07-15T13:30:00Z") } });
       await tx.overtimeLog.create({ data: { id: "ot-a-july", companyId: "c", employeeId: "a", date: d("2025-07-15"), status: "APPROVED", actualMinutes: 120, multiplier: 2, otType: "WEEKDAY" } });
       for (const companyId of ["c", "c2"]) {
@@ -74,7 +55,7 @@ describe("published OT hour limits in payroll", () => {
       }
       await tx.payslip.create({ data: { id: "july-a", payrollRunId: "july-c", employeeId: "a", workedDays: 26, paidDays: 26, lopDays: 0, grossEarnings: 20_000, totalDeductions: 0, netPay: 20_000, componentsJson: { lines: [] } } });
       await tx.overtimeLog.update({ where: { id: "ot-a-july" }, data: { payableMinutes: 120, payslipId: "july-a" } });
-    });
+    }));
 
     // August: present every day; 600 minutes worked on the overtime days.
     const otDays: Record<string, string[]> = { a: ["05", "12", "19"], b: ["05"], n: ["05", "12", "19"] };
@@ -108,8 +89,7 @@ describe("published OT hour limits in payroll", () => {
   }, 240_000);
 
   afterAll(async () => {
-    await shared.db?.$disconnect(); await client?.end(); await pg?.stop();
-    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }).catch(() => {});
+    await t?.stop();
   }, 120_000);
 
   it("pays only what the daily and quarterly limits allow and warns with the rule named", async () => {

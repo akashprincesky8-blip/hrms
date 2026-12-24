@@ -125,7 +125,7 @@ export const POST = handle(async (req) => {
 
   const delegation = await db.$transaction(async (tx) => {
     // Serialise delegations of one user so two overlapping ones cannot both pass the check.
-    await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${fromUserId} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM User WHERE id = ${fromUserId} FOR UPDATE`;
     const overlap = await tx.approvalDelegation.findFirst({
       where: {
         companyId: session.companyId, fromUserId, startsOn: { lte: endsOn }, endsOn: { gte: startsOn },

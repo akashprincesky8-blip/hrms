@@ -93,7 +93,7 @@ export async function createEmployeeTx(tx: Tx, actor: EmployeeActor, input: Empl
   }
 
   const clash = await tx.employee.findFirst({
-    where: { companyId, OR: [{ email: { equals: email, mode: "insensitive" } }, { employeeCode: { equals: employeeCode, mode: "insensitive" } }] },
+    where: { companyId, OR: [{ email: { equals: email } }, { employeeCode: { equals: employeeCode } }] },
     select: { id: true },
   });
   if (clash) throw new ApiError(409, EMPLOYEE_CLASH);

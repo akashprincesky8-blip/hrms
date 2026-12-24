@@ -4,11 +4,11 @@ Status legend: ✅ shipped in MVP · 🚧 next · 🔮 later
 
 ## Phase 0 — Foundation ✅ (shipped)
 
-- Next.js 15 + Prisma 6 + PostgreSQL, TypeScript strict
+- Next.js 15 + Prisma 6 + MySQL 8.0.16+, TypeScript strict
 - Full-vision data model (71 models) covering every planned module
 - Auth & RBAC (Admin / HR / Manager / Employee) with edge middleware
 - PWA: manifest, installable icons, public static-asset caching (authenticated pages are intentionally network-only)
-- Zero-setup demo (`npm run demo` with embedded PostgreSQL), Docker Compose, GitHub Actions CI
+- Zero-setup demo (`npm run demo` on a local MySQL), Docker Compose, GitHub Actions CI
 - Unit tests for the rule engines
 
 ## Phase 1 — Core HR operations ✅ (shipped)

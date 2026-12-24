@@ -25,7 +25,7 @@ export const GET = handle(async (req) => {
         await visibleLettersWhere(session),
         kind ? { kind } : {},
         mine ? { employeeId: session.employeeId } : employeeId ? { employeeId } : {},
-        q ? { OR: [{ refNo: { contains: q, mode: "insensitive" } }, { subject: { contains: q, mode: "insensitive" } }] } : {},
+        q ? { OR: [{ refNo: { contains: q } }, { subject: { contains: q } }] } : {},
       ],
     },
     select: letterSelect, orderBy: [{ issuedOn: "desc" }, { createdAt: "desc" }], take: 500,
