@@ -1,5 +1,6 @@
 import { teamScope } from "@/lib/workforce";
-import { plantEmployeeFilter } from "@/lib/plant-scope";
+import { plantEmployeeFilter, plantIdsFor, scopedEmployeeWhere } from "@/lib/plant-scope";
+import { permissionScope, requirePermission } from "@/lib/permissions";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
@@ -8,8 +9,9 @@ import { monthStart, currentMonth, parseDateOnly } from "@/lib/utils";
 import { getCompanySettings } from "@/lib/attendance";
 import { writeAudit } from "@/lib/audit";
 import type { Prisma } from "@prisma/client";
+import { applyExitCleanup } from "@/lib/handlers/separation";
 import { applyExitEffects, assertExitAllowed, assertNoOpenSeparation, companyDay, exitEmployee, lastWorkingDay, lifecycleMap, noticeShortfallDays, recordStatusChange } from "@/lib/lifecycle";
-import { assertUniqueIdentity, assertValidManager, auditChanges, bankAccountSchema, ifscSchema, panSchema, skillCategorySchema, uanSchema } from "../_lib";
+import { assertUniqueIdentity, assertValidManager, auditChanges, bankAccountSchema, ifscSchema, panSchema, skillCategorySchema, stripForManager, uanSchema } from "../_lib";
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -42,13 +44,8 @@ export const GET = handle<Ctx>(async (_req, ctx) => {
   const separations = employee.separations.map((s) => ({ ...s,
     noticeShortfallDays: noticeShortfallDays({ noticeStart: s.noticeStart, noticeDays: s.noticeDays, waived: s.noticeWaivedDays, actualLastDay: s.actualLastDay }) }));
   if (session.role === "MANAGER") {
-    const { baseSalary: _baseSalary, bankName: _bankName, bankAccount: _bankAccount, bankIfsc: _bankIfsc,
-      panNumber: _panNumber, uanNumber: _uanNumber, pfNumber: _pfNumber, esiNumber: _esiNumber,
-      salary: _salary, ...safeEmployee } = employee;
-    void [_baseSalary, _bankName, _bankAccount, _bankIfsc, _panNumber, _uanNumber, _pfNumber, _esiNumber, _salary];
     // Managers see the stage of a separation, not HR's written reason.
-    return Response.json({ employee: {...safeEmployee, lifecycle, separations: separations.map(({ reason: _reason, ...rest }) => { void _reason; return rest; }),
-      location:employee.location ? {id:employee.location.id,name:employee.location.name}:null} });
+    return Response.json({ employee: { ...stripForManager(employee), lifecycle, separations: separations.map(({ reason: _reason, ...rest }) => { void _reason; return rest; }) } });
   }
   return Response.json({ employee: { ...employee, lifecycle, separations } });
 });
@@ -81,6 +78,11 @@ const updateSchema = z.object({
   confirmedOn: dateOnlySchema.nullable().optional(),
   // Minimum-wage skill category; null clears it.
   skillCategory: skillCategorySchema.nullable().optional(),
+  // Statutory applicability (HR/ADMIN only; audited like every other field).
+  pfApplicable: z.boolean().optional(),
+  epsEligible: z.boolean().optional(),
+  higherPensionOpted: z.boolean().optional(),
+  ptExempt: z.boolean().optional(),
 });
 
 const isoDay = (date: Date) => date.toISOString().slice(0, 10);
@@ -115,9 +117,13 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
       status: existing.status,
       dateOfLeaving: existing.dateOfLeaving ? existing.dateOfLeaving.toISOString().slice(0, 10) : null,
       noticePeriodDays: existing.noticePeriodDays == null ? null : String(existing.noticePeriodDays),
+      pfApplicable: String(existing.pfApplicable), epsEligible: String(existing.epsEligible),
+      higherPensionOpted: String(existing.higherPensionOpted), ptExempt: String(existing.ptExempt),
     };
-    // The notice period decides a notice recovery, so it is as sensitive as pay.
-    const sensitive = ["baseSalary", "bankName", "bankAccount", "bankIfsc", "status", "dateOfLeaving", "noticePeriodDays"] as const;
+    // The notice period decides a notice recovery and the statutory flags
+    // decide deductions, so they are as sensitive as pay.
+    const sensitive = ["baseSalary", "bankName", "bankAccount", "bankIfsc", "status", "dateOfLeaving", "noticePeriodDays",
+      "pfApplicable", "epsEligible", "higherPensionOpted", "ptExempt"] as const;
     const changed = (field: (typeof sensitive)[number]) => {
       const value = d[field];
       if (value === undefined) return false;
@@ -136,8 +142,9 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   const rehiring = statusChange && existing.status === "EXITED";
   const leavingChange = !exiting && !rehiring && d.dateOfLeaving !== undefined
     && (d.dateOfLeaving ?? null) !== (existing.dateOfLeaving ? isoDay(existing.dateOfLeaving) : null);
-  if ((exiting || rehiring || leavingChange) && session.role !== "ADMIN") {
-    return jsonError("Only an administrator can exit or rehire an employee or change their leaving date", 403);
+  // employees.exit (administrators by default).
+  if (exiting || rehiring || leavingChange) {
+    if ((await permissionScope(session, "employees.exit")) === "NONE") return jsonError("Only an administrator can exit or rehire an employee or change their leaving date", 403);
   }
   let exitDay: Date | undefined;
   if (exiting) {
@@ -153,6 +160,13 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   for (const [field, label] of [["probationEndsOn", "Probation end"], ["confirmedOn", "Confirmation date"]] as const) {
     const value = d[field];
     if (value && value < isoDay(existing.dateOfJoining)) return jsonError(`${label} cannot be before the date of joining`);
+  }
+
+  // A plant-limited user keeps the employee at one of their plants.
+  if (d.locationId !== undefined) {
+    const plants = await plantIdsFor(session);
+    if (plants && !d.locationId) return jsonError("Choose the plant");
+    if (plants && d.locationId && !plants.includes(d.locationId)) return jsonError("You do not have access to this plant", 403);
   }
 
   // Referenced org records must belong to this company — otherwise HR could
@@ -242,6 +256,9 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
       meta: { fields: Object.keys(changes), changes } }, tx);
     if (exiting) {
       await applyExitEffects(tx, { companyId: session.companyId, actorUserId: session.sub, employee: existing, lastDay: exitDay!, reason: "Exited by an administrator" });
+      // Same cleanup as a relieved separation: future leave, swaps, pending
+      // requests, rotations/roster and delegations after the last day.
+      await applyExitCleanup(tx, { companyId: session.companyId, employeeId: id, lastDay: exitDay!, actorUserId: session.sub });
     } else if (statusChange) {
       await recordStatusChange(tx, { companyId: session.companyId, employeeId: id, fromStatus: existing.status, toStatus: employee.status,
         effectiveOn: await companyDay(session.companyId, tx), reason: rehiring ? "Rehired" : `Status changed to ${employee.status}`, changedById: session.sub });
@@ -256,18 +273,21 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
 const exitSchema = z.object({ lastWorkingDay: dateOnlySchema.optional() });
 
 export const DELETE = handle<Ctx>(async (req, ctx) => {
-  const session = await requireAuth(["ADMIN"]);
+  const session = await requireAuth(["ADMIN", "HR", "MANAGER", "EMPLOYEE"]);
+  // employees.delete (administrators by default), within its scope and plants.
+  const scope = await requirePermission(session, "employees.delete", "PLANT");
   const { id } = await ctx.params;
   // The body is optional: without one the last working day is today.
   const body = await req.json().catch(() => null);
   const parsed = exitSchema.safeParse(body ?? {});
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Check the last working day"));
 
-  const employee = await db.employee.findUnique({
-    where: { id, companyId: session.companyId },
+  const employee = await db.employee.findFirst({
+    where: { id, companyId: session.companyId, AND: [await scopedEmployeeWhere(session, scope)] },
     include: { user: true },
   });
   if (!employee) return jsonError("Employee not found", 404);
+  if (session.role !== "ADMIN" && employee.user?.role === "ADMIN") return jsonError("Only an administrator can exit an administrator", 403);
   if (employee.status === "EXITED") return jsonError("This employee has already exited");
   // Self-exit and the last-administrator guard (checked again, locked, below).
   await assertExitAllowed(db, session.companyId, employee, session);
@@ -279,7 +299,9 @@ export const DELETE = handle<Ctx>(async (req, ctx) => {
    */
   const updated = await db.$transaction(async (tx) => {
     await assertNoOpenSeparation(tx, id);
-    return exitEmployee(tx, { companyId: session.companyId, actor: session, employeeId: id, lastDay, reason: "Exited by an administrator" });
+    const exited = await exitEmployee(tx, { companyId: session.companyId, actor: session, employeeId: id, lastDay, reason: "Exited by an administrator" });
+    await applyExitCleanup(tx, { companyId: session.companyId, employeeId: id, lastDay, actorUserId: session.sub });
+    return exited;
   });
   return Response.json({ employee: updated });
 });

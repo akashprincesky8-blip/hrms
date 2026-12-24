@@ -4,10 +4,10 @@ import { registerApprovalHandler } from "../approval-handlers";
 import { cancelApproval, startApproval } from "../approvals";
 import { writeAudit } from "../audit";
 import { notifyUsers } from "../notify";
-import { companyDay, recordStatusChange } from "../lifecycle";
-import { assignStructureOnHire, usableStructure } from "../salary";
+import { companyDay } from "../lifecycle";
+import { usableStructure } from "../salary";
 import { issueLetter, missingVars, type LetterVars } from "../letters";
-import { assertValidManager } from "@/app/api/employees/_lib";
+import { createEmployeeTx } from "../employee-create";
 import {
   LIVE_OFFER, OFFER_ENTITY, OFFER_STATUS_LABELS, RECRUITMENT_LINK, assertManage, assertPlant, iso, lockRow, num, offerWhere, applicationWhere,
   remainingHeadcount, round2, validateOrg, type RecruitViewer,
@@ -279,16 +279,31 @@ export interface ConvertInput {
   dateOfJoining?: Date | null;
   managerId?: string | null;
   defaultShiftId?: string | null;
+  /** Minimum-wage skill category; null = not classified yet. */
+  skillCategory?: string | null;
   noticePeriodDays?: number | null;
   probationEndsOn?: Date | null;
+  /** Optional identity and statutory details (also editable on the employee afterwards). */
+  panNumber?: string | null;
+  uanNumber?: string | null;
+  pfNumber?: string | null;
+  esiNumber?: string | null;
+  bankName?: string | null;
+  bankAccount?: string | null;
+  bankIfsc?: string | null;
+  pfApplicable?: boolean;
+  epsEligible?: boolean;
+  higherPensionOpted?: boolean;
+  ptExempt?: boolean;
   createLogin: boolean;
 }
 
 /**
- * Create the employee for an ACCEPTED offer. Mirrors POST /api/employees
- * (clash checks, org references, manager loop check, login with a temporary
- * password, status history "Joined", structure on hire, EMPLOYEE_CREATED
- * audit); the caller hashes the temporary password outside the transaction.
+ * Create the employee for an ACCEPTED offer through createEmployeeTx, the
+ * same code as POST /api/employees (clash checks, org references, manager
+ * loop check, login with a temporary password, status history "Joined",
+ * structure on hire, EMPLOYEE_CREATED audit); the caller hashes the temporary
+ * password outside the transaction.
  */
 export async function convertOffer(tx: Tx, viewer: RecruitViewer, id: string, input: ConvertInput, passwordHash: string | null): Promise<{ employee: Employee; offer: Offer }> {
   assertManage(viewer);
@@ -312,35 +327,22 @@ export async function convertOffer(tx: Tx, viewer: RecruitViewer, id: string, in
   const heldAfter = (await heldByOpenings(tx, requisition.id, opening.id)) + (opening.isOpen ? Math.max(0, opening.openings - 1) : 0);
   if (heldAfter > remaining - 1) throw new ApiError(409, "The remaining positions of this requisition are all held by other open openings; close one of them first");
 
-  const email = input.email.trim().toLowerCase();
-  const employeeCode = input.employeeCode.trim().toUpperCase();
-  const clash = await tx.employee.findFirst({ where: { companyId, OR: [{ email: { equals: email, mode: "insensitive" } }, { employeeCode }] }, select: { id: true } });
-  if (clash) throw new ApiError(409, "An employee with this email or code already exists");
-  if (passwordHash && (await tx.user.findUnique({ where: { email }, select: { id: true } }))) throw new ApiError(409, "A login with this email already exists");
+  // Plant and department consistency of the offer, checked again at joining.
   await validateOrg(tx, companyId, viewer.plants, { departmentId: offer.departmentId, designationId: offer.designationId, locationId: offer.locationId, requirePlant: false });
-  if (input.managerId) await assertValidManager(tx, companyId, null, input.managerId);
-  if (input.defaultShiftId && !(await tx.shiftType.count({ where: { id: input.defaultShiftId, companyId } }))) throw new ApiError(404, "Shift not found");
   const dateOfJoining = input.dateOfJoining ?? offer.joiningDate;
-  if (input.probationEndsOn && input.probationEndsOn < dateOfJoining) throw new ApiError(400, "Probation end cannot be before the date of joining");
   const basic = num(offer.basicMonthly) ?? 0;
-
-  const user = passwordHash ? await tx.user.create({ data: { email, passwordHash, role: "EMPLOYEE", companyId, mustChangePassword: true } }) : null;
-  const employee = await tx.employee.create({
-    data: {
-      companyId, employeeCode, firstName: input.firstName.trim(), lastName: input.lastName.trim(), email, phone: input.phone?.trim() || offer.application.phone || null,
-      dateOfJoining, departmentId: offer.departmentId, designationId: offer.designationId, locationId: offer.locationId,
-      managerId: input.managerId || null, defaultShiftId: input.defaultShiftId || null, employmentType: requisition.employmentType,
-      baseSalary: basic, userId: user?.id, noticePeriodDays: input.noticePeriodDays ?? null, probationEndsOn: input.probationEndsOn ?? null,
-    },
+  const employee = await createEmployeeTx(tx, { companyId, sub, plants: viewer.plants }, {
+    employeeCode: input.employeeCode, firstName: input.firstName, lastName: input.lastName, email: input.email,
+    phone: input.phone?.trim() || offer.application.phone || null, dateOfJoining,
+    departmentId: offer.departmentId, designationId: offer.designationId, locationId: offer.locationId,
+    managerId: input.managerId ?? null, defaultShiftId: input.defaultShiftId ?? null, employmentType: requisition.employmentType,
+    baseSalary: basic, salaryStructureId: offer.structureId, skillCategory: input.skillCategory ?? null,
+    noticePeriodDays: input.noticePeriodDays ?? null, probationEndsOn: input.probationEndsOn ?? null,
+    panNumber: input.panNumber, uanNumber: input.uanNumber, pfNumber: input.pfNumber, esiNumber: input.esiNumber,
+    bankName: input.bankName, bankAccount: input.bankAccount, bankIfsc: input.bankIfsc,
+    pfApplicable: input.pfApplicable, epsEligible: input.epsEligible, higherPensionOpted: input.higherPensionOpted, ptExempt: input.ptExempt,
+    passwordHash, auditMeta: { fromOfferId: offer.id },
   });
-  await recordStatusChange(tx, { companyId, employeeId: employee.id, fromStatus: null, toStatus: employee.status,
-    effectiveOn: employee.dateOfJoining, reason: "Joined", changedById: sub, lifecycle: "Live" });
-  await assignStructureOnHire(tx, { companyId, employeeId: employee.id, structureId: offer.structureId, basic, effectiveFrom: employee.dateOfJoining, actorUserId: sub });
-  await writeAudit({ companyId, userId: sub, action: "EMPLOYEE_CREATED", entity: "Employee", entityId: employee.id, meta: {
-    employeeCode, name: `${employee.firstName} ${employee.lastName}`, email, dateOfJoining: iso(dateOfJoining), employmentType: employee.employmentType,
-    departmentId: employee.departmentId, designationId: employee.designationId, locationId: employee.locationId, managerId: employee.managerId,
-    defaultShiftId: employee.defaultShiftId, login: !!user, sensitiveFieldsSet: basic > 0 ? ["baseSalary"] : [], fromOfferId: offer.id,
-  } }, tx);
 
   const updatedOffer = await tx.offer.update({ where: { id }, data: { status: "CONVERTED", employeeId: employee.id } });
   await tx.jobApplication.update({ where: { id: offer.applicationId }, data: { stage: "HIRED", employeeId: employee.id } });

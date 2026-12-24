@@ -27,7 +27,7 @@ export const optionalId = idSchema.nullable().optional().transform((value) => va
 export const money = z.number().finite().nonnegative().max(1_000_000_000);
 export const dateOnly = dateOnlySchema.transform((value) => parseDateOnly(value)!);
 export const reasonSchema = z.string().trim().min(5, "Reason must be at least 5 characters").max(1000);
-/** Resume link (the documents store is per employee, so candidates keep a URL). */
+/** Resume link; a file can also be uploaded to the documents store (ownerKind CANDIDATE). */
 export const resumeUrlSchema = z.string().trim().max(500).url("Resume link must be a full URL")
   .refine((value) => /^https?:\/\//i.test(value), "Resume link must start with http:// or https://");
 
@@ -121,6 +121,8 @@ export function serializeApplication(viewer: RecruitViewer, row: ApplicationRow)
     id: row.id, candidateName: row.candidateName, email: row.email, phone: row.phone, source: row.source,
     stage, stageLabel: STAGE_LABELS[stage], rating: row.rating, notes: row.notes, appliedAt: row.appliedAt,
     noticeDays: row.noticeDays, resumeUrl: row.resumeUrl, rejectReason: row.rejectReason, employeeId: row.employeeId,
+    // Uploaded resume (an encrypted Document, ownerKind CANDIDATE): download via /api/documents?id=.
+    resumeDocumentId: row.resumeDocumentId ?? null, canUploadResume: viewer.canManage && stage !== "HIRED",
     currentCtc: viewer.showPay ? num(row.currentCtc) : null, expectedCtc: viewer.showPay ? num(row.expectedCtc) : null,
     opening: { id: row.opening.id, title: row.opening.title, isOpen: row.opening.isOpen },
     interviews: row.interviews.map((i) => ({ id: i.id, round: i.round, result: i.result, scheduledAt: i.scheduledAt, rating: i.rating })),

@@ -8,6 +8,7 @@
 
 import { ApiError } from "./errors";
 import { logError } from "./logger";
+import { PLACEHOLDER_RULE, type Pseudonymiser } from "./ai-privacy";
 
 export interface AiChatMessage {
   role: "user" | "assistant";
@@ -57,10 +58,16 @@ export interface AiCompleteOptions {
   messages: AiChatMessage[];
   /** Hard wall-clock cap; the SDK has no built-in timeout. */
   timeoutMs?: number;
+  /**
+   * Replaces personal data in the system prompt and messages before they
+   * leave the server and maps the placeholders in the reply back. Every
+   * caller that sends HR data passes one (see ai-privacy.ts).
+   */
+  pseudonymiser?: Pseudonymiser;
 }
 
 /** Run one chat completion; maps any failure to a friendly 503 ApiError. */
-export async function aiComplete({ system, messages, timeoutMs = 45_000 }: AiCompleteOptions): Promise<string> {
+export async function aiComplete({ system, messages, timeoutMs = 45_000, pseudonymiser }: AiCompleteOptions): Promise<string> {
   const client = await getClient().catch((err: unknown) => {
     // The SDK fails to load its config when no credentials exist at all:
     // that is a setup gap, not an outage, so don't tell people to retry.
@@ -70,8 +77,12 @@ export async function aiComplete({ system, messages, timeoutMs = 45_000 }: AiCom
 
   // The SDK expects the instruction block as the first message; the
   // skill-recommended convention is role "assistant" for system prompts.
+  const scrub = (text: string) => (pseudonymiser ? pseudonymiser.scrub(text) : text);
   const body = {
-    messages: [{ role: "assistant" as const, content: system }, ...messages],
+    messages: [
+      { role: "assistant" as const, content: pseudonymiser ? `${scrub(system)}\n${PLACEHOLDER_RULE}` : system },
+      ...messages.map((message) => ({ role: message.role, content: scrub(message.content) })),
+    ],
     thinking: { type: "disabled" as const },
   };
 
@@ -85,7 +96,7 @@ export async function aiComplete({ system, messages, timeoutMs = 45_000 }: AiCom
     ]);
     const text = completion.choices?.[0]?.message?.content?.trim();
     if (!text) throw new Error("Empty AI response");
-    return text;
+    return pseudonymiser ? pseudonymiser.restore(text) : text;
   } catch (err) {
     logError("ai", err);
     throw new ApiError(503, AI_UNAVAILABLE);
@@ -157,6 +168,45 @@ export function buildAnnouncementPrompt(points: string, tone: AnnouncementTone):
     'Reply with ONLY a JSON object in this exact shape: {"title": "max 100 chars", "body": "max 900 chars, 2-3 short paragraphs or hyphen bullets"}.',
     "No text before or after the JSON. Keep the body scannable — employees read it on their phone dashboard.",
   ].join("\n");
+}
+
+/**
+ * What the assistant's data snapshot covers for a role:
+ *   company   ADMIN / HR: headcount, today's attendance, pending approvals,
+ *             overtime and departments (narrowed to the user's plants)
+ *   team      MANAGER: the personal snapshot plus the team's pending approvals
+ *   personal  EMPLOYEE: own attendance, hours, leave requests and balances
+ */
+export type AssistantScope = "company" | "team" | "personal";
+
+export function assistantScope(role: string): AssistantScope {
+  return role === "ADMIN" || role === "HR" ? "company" : role === "MANAGER" ? "team" : "personal";
+}
+
+/**
+ * Suggested questions, one list per snapshot. Each can be answered from the
+ * facts `buildFacts` gives that scope (tests/ai-privacy.test.ts checks the
+ * pairing), so a chip never offers what the caller cannot ask.
+ */
+const PERSONAL_CHIPS = [
+  "What is my leave balance?",
+  "How many days did I come late this month?",
+  "When is the next holiday?",
+  "How many hours have I worked this month?",
+];
+const ASSISTANT_CHIPS: Record<AssistantScope, string[]> = {
+  company: [
+    "How many employees are absent today?",
+    "What needs my approval?",
+    "How many employees are in each department?",
+    "How much overtime is logged this month?",
+  ],
+  team: ["What needs my approval?", ...PERSONAL_CHIPS.slice(0, 3)],
+  personal: PERSONAL_CHIPS,
+};
+
+export function assistantSuggestions(scope: AssistantScope): string[] {
+  return [...ASSISTANT_CHIPS[scope]];
 }
 
 export interface AssistantContext {

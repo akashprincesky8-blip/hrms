@@ -7,7 +7,7 @@ import {
   ACTIONS, APPEAL_OUTCOMES, MAX_WINDOW_DAYS, addNote, canManageCase, closeCase, decideAppeal, extendReply, fileAppeal, issueShowCause, proposeAction,
   recordReply, withdrawCase,
 } from "@/lib/disciplinary";
-import { caseDetail, loadCase } from "../_lib";
+import { caseDetail, fineWarning, loadCase } from "../_lib";
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -102,6 +102,10 @@ export const POST = handle<Ctx>(async (req, ctx) => {
         break;
     }
   });
+  // A fine above the pay policy's cap (or beyond its recovery period) is still recorded; the decider is told how payroll will recover it.
+  const fineAmount = d.action === "propose" && d.proposed === "FINE" ? d.fineAmount
+    : d.action === "decide_appeal" && d.outcome === "MODIFIED" && d.newAction === "FINE" ? d.fineAmount : undefined;
+  const warning = fineAmount ? await fineWarning(session.companyId, kase.employeeId, fineAmount) : null;
   const detail = await caseDetail(session, kase.id);
-  return Response.json({ ...detail, letterId, approvalRequestId });
+  return Response.json({ ...detail, letterId, approvalRequestId, warning });
 });

@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Badge, Card, Modal, Spinner } from "@/components/ui";
 import { Entry, Input } from "@/components/operations";
 import { api, patch } from "@/lib/client";
-import { policyFromForm, type DisciplinePolicy } from "./pay-policy-form";
+import { FINE_LIMIT_MONTHS, FINE_LIMIT_NONE, fineLimitText, policyFromForm, type DisciplinePolicy } from "./pay-policy-form";
 
 interface SettingsView { disciplinePolicy: { policy: DisciplinePolicy; source: string }; viewer: { role: string } }
 
@@ -80,9 +80,9 @@ function PayPolicyBody({ view, isAdmin, busy, error, message, version, save }: {
         <ul className="space-y-1.5 text-xs text-slate-600">
           <li>
             <b>Fines:</b> all fines recovered in one wage period are at most <b>{p.fineCapPercent}%</b> of that period&apos;s wages; the rest is carried to later months.
-            {p.fineMaxMonths !== undefined
-              ? <> A fine is recovered only in the first <b>{p.fineMaxMonths} payroll month(s)</b> from the month it was imposed; anything left after that is reported, not recovered.</>
-              : <> No time limit on recovering a fine is set.</>}
+            {p.fineMaxMonths != null
+              ? <> A fine is recovered only in the first <b>{fineLimitText(p.fineMaxMonths)}</b> from the month it was imposed; anything left after that is reported, not recovered.</>
+              : <> Recovery period: <b>no limit</b>. A fine is recovered over as many months as it takes.</>}
           </li>
           <li>
             <b>Suspension:</b>{" "}
@@ -95,7 +95,7 @@ function PayPolicyBody({ view, isAdmin, busy, error, message, version, save }: {
 
       <div className="rounded-lg bg-slate-50 px-3 py-2 text-[11px] leading-relaxed text-slate-500">
         <p>The 3% fine cap is the default because it follows the Payment of Wages Act convention (fines in a wage period at most 3% of the wages). The company may change it.</p>
-        <p className="mt-1">The Act also limits recovering a fine to 90 days from the day it was imposed. Payroll counts whole months, so setting the recovery period to 3 months approximates that limit.</p>
+        <p className="mt-1">The Act also limits recovering a fine to 90 days from the day it was imposed. Payroll counts whole months, so the default recovery period of 3 months approximates that limit. Leaving the months blank keeps that default; choose &quot;No limit&quot; to recover a fine over as many months as it takes.</p>
         <p className="mt-1">The subsistence defaults (50% for the first 90 days, 75% after) are the usual standing-orders convention. Setting both percents to 0 pays no subsistence allowance.</p>
         <p className="mt-1">Changes apply to the next payroll calculation; completed runs keep what they recovered and paid.</p>
       </div>
@@ -105,7 +105,8 @@ function PayPolicyBody({ view, isAdmin, busy, error, message, version, save }: {
           <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">Change policy</p>
           <Entry key={version} label="Save pay policy" submit={save}>
             <Input name="fineCapPercent" type="number" label="Fine cap (% of the period's wages)" initial={String(p.fineCapPercent)} />
-            <Input name="fineMaxMonths" type="number" label="Recovery period (months, blank = no limit)" optional initial={p.fineMaxMonths !== undefined ? String(p.fineMaxMonths) : ""} />
+            <Input name="fineLimit" label="Recovery period limit" initial={p.fineMaxMonths === null ? FINE_LIMIT_NONE : FINE_LIMIT_MONTHS} options={[{ value: FINE_LIMIT_MONTHS, label: "Limit to a number of months" }, { value: FINE_LIMIT_NONE, label: "No limit" }]} />
+            <Input name="fineMaxMonths" type="number" label="Recovery period (months, blank = default 3; ignored with no limit)" optional initial={p.fineMaxMonths != null ? String(p.fineMaxMonths) : ""} />
             <Input name="suspensionCountsAsLop" label="Suspended days" initial={p.suspensionCountsAsLop ? "yes" : "no"} options={[{ value: "yes", label: "Loss of pay, subsistence paid" }, { value: "no", label: "Full wages, no subsistence" }]} />
             <Input name="firstDays" type="number" label="First period (calendar days)" initial={String(s.firstDays)} />
             <Input name="firstPercent" type="number" label="Subsistence in the first period (%)" initial={String(s.firstPercent)} />

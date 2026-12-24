@@ -128,7 +128,7 @@ describe("shared attendance terminal", () => {
     await shared.db.user.create({ data: { id: "admin-user", companyId: "c", email: "admin@example.test", passwordHash: "x", role: "ADMIN" } });
     await shared.db.employee.create({ data: { id: "admin-emp", companyId: "c", employeeCode: "ADM1", firstName: "Admin", lastName: "User", email: "admin@example.test", dateOfJoining: new Date("2019-01-01"), userId: "admin-user" } });
     await shared.db.shiftAssignment.create({ data: { employeeId: "worker", shiftTypeId: shift.id, startDate: new Date("2020-01-01") } });
-    pin = "4821";
+    pin = "482190";
   }, 60_000);
 
   afterAll(async () => {
@@ -165,7 +165,7 @@ describe("shared attendance terminal", () => {
     const issued = await call(pinSet, req("POST", "/api/users/pins", { employeeCode: "NYP0042" }));
     expect(issued.status).toBe(200);
     const body = await issued.json();
-    expect(body.pin).toMatch(/^\d{4}$/);
+    expect(body.pin).toMatch(/^\d{6}$/);
     const stored = await shared.db.user.findUniqueOrThrow({ where: { id: "worker-user" } });
     expect(stored.pinHash).toBeTruthy();
     expect(stored.pinHash).not.toBe(body.pin);
@@ -274,7 +274,7 @@ describe("shared attendance terminal", () => {
     expect(slip.token).toMatch(/^[A-Z2-9]{8}$/);
 
     // The slip alone cannot change the PIN.
-    const premature = await call(sheet, req("POST", "/api/attendance/sheet", { action: "reset", token: slip.token, pin: "7788" }));
+    const premature = await call(sheet, req("POST", "/api/attendance/sheet", { action: "reset", token: slip.token, pin: "778899", code: "NYP0042" }));
     expect(premature.status).toBe(409);
 
     // HR confirms it, then the worker sets a new PIN.
@@ -283,12 +283,12 @@ describe("shared attendance terminal", () => {
     const again = await call(sheet, req("POST", "/api/attendance/sheet", { action: "confirm", token: slip.token }));
     expect(again.status).toBe(409);
 
-    const reset = await call(sheet, req("POST", "/api/attendance/sheet", { action: "reset", token: slip.token, pin: "7788" }));
+    const reset = await call(sheet, req("POST", "/api/attendance/sheet", { action: "reset", token: slip.token, pin: "778899", code: "NYP0042" }));
     expect(reset.status).toBe(200);
 
     const stale = await call(terminal, req("POST", "/api/attendance/terminal", { action: "identify", code: "NYP0042", pin }));
     expect(stale.status).toBe(401);
-    const fresh = await call(terminal, req("POST", "/api/attendance/terminal", { action: "identify", code: "NYP0042", pin: "7788" }));
+    const fresh = await call(terminal, req("POST", "/api/attendance/terminal", { action: "identify", code: "NYP0042", pin: "778899" }));
     expect(fresh.status).toBe(200);
   });
 

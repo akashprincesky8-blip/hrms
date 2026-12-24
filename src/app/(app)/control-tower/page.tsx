@@ -5,7 +5,7 @@ import Link from "next/link";
 import { ArrowRight, ChevronDown, ChevronUp, Info, RefreshCw } from "lucide-react";
 import { api } from "@/lib/client";
 import { Card, EmptyState, Spinner } from "@/components/ui";
-import { cn, fmtDate, fmtTime } from "@/lib/utils";
+import { cn, fmtDate, fmtMoney, fmtTime } from "@/lib/utils";
 
 type Tone = "ok" | "watch" | "action" | "info";
 interface Breakdown { label: string; value: number | string; tone?: Tone; href?: string }
@@ -35,7 +35,7 @@ function formatValue(tile: Tile): string {
   if (tile.value === null) return "—";
   if (typeof tile.value === "number") {
     return tile.unit && /^[A-Z]{3}$/.test(tile.unit)
-      ? new Intl.NumberFormat("en-IN", { style: "currency", currency: tile.unit, maximumFractionDigits: 0 }).format(tile.value)
+      ? fmtMoney(Math.round(tile.value), tile.unit)
       : tile.value.toLocaleString("en-IN");
   }
   return tile.value;

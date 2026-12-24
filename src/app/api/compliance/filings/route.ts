@@ -169,7 +169,7 @@ export const POST = handle(async (req) => {
       employee: {
         select: {
           employeeCode: true, firstName: true, lastName: true, uanNumber: true, esiNumber: true, gender: true,
-          dateOfBirth: true, dateOfJoining: true, dateOfLeaving: true, location: { select: PLANT_SELECT },
+          dateOfBirth: true, dateOfJoining: true, dateOfLeaving: true, pfApplicable: true, epsEligible: true, location: { select: PLANT_SELECT },
           separations: { where: { stage: { in: ["RELIEVED", "CLOSED"] } }, orderBy: { createdAt: "desc" }, take: 1, select: { type: true } },
         },
       },
@@ -184,6 +184,8 @@ export const POST = handle(async (req) => {
       uanNumber: r.employee.uanNumber, esiNumber: r.employee.esiNumber, gender: r.employee.gender,
       dateOfBirth: r.employee.dateOfBirth, dateOfJoining: r.employee.dateOfJoining, dateOfLeaving: r.employee.dateOfLeaving,
       separationType: r.employee.separations[0]?.type ?? null,
+      // PF membership flags (statutory-files.ts reports a PF deduction for a non-member with a warning and zeroes EPS when not eligible).
+      pfApplicable: r.employee.pfApplicable, epsEligible: r.employee.epsEligible,
       state: plant?.state ? normalizeStateCode(plant.state) : null,
       plant,
     });

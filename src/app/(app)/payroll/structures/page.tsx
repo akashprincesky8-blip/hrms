@@ -227,11 +227,11 @@ export default function SalaryStructuresPage() {
           <Field label="Search">
             <div className="relative">
               <Search size={14} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
-              <input className="input pl-8" value={q} placeholder="Name or code" onChange={(e) => setQ(e.target.value)} />
+              <input className="input pl-8" aria-label="Search employees by name or code" value={q} placeholder="Name or code" onChange={(e) => setQ(e.target.value)} />
             </div>
           </Field>
           <Field label="Structure">
-            <select className="input" value={filterStructure} onChange={(e) => setFilterStructure(e.target.value)}>
+            <select className="input" aria-label="Filter by salary structure" value={filterStructure} onChange={(e) => setFilterStructure(e.target.value)}>
               <option value="">All</option>
               <option value="__none">No structure</option>
               {view?.structures.map((s) => <option key={s.id} value={s.id}>{s.name}{s.isActive ? "" : " (inactive)"}</option>)}

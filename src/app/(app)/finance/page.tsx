@@ -5,7 +5,7 @@ import {useRegister,Entry,Input} from '@/components/operations';
 import {currentMonth,fmtMoney,fmtDate,todayISO} from '@/lib/utils';
 import {downloadCsv} from '@/lib/client';
 
-type Item={id:string;type:string;date:string;category?:string;amount:string;status:string;canReview:boolean;reason:string;note:string|null;voucher?:string;employee?:{employeeCode:string;firstName:string;lastName:string};paidAt?:string;outstanding?:number;dues?:{date:string;amount:string;settlement?:{paidAt:string};run?:{paidAt:string}}[]};
+type Item={id:string;type:string;date:string;category?:string;amount:string;status:string;canReview:boolean;canPay?:boolean;reason:string;note:string|null;voucher?:string;employee?:{employeeCode:string;firstName:string;lastName:string};paidAt?:string;outstanding?:number;dues?:{date:string;amount:string;settlement?:{paidAt:string};run?:{paidAt:string}}[]};
 type Register={admin:boolean;payments:boolean;expenses:Item[];advances:Item[];cash:Item[];balance:number};
 export default function Finance(){
  const {data,busy,save,feedback}=useRegister<Register>('/api/finance');
@@ -27,7 +27,7 @@ export default function Finance(){
  <p className="mb-2 text-sm">{r.category} {r.reason}</p>{r.note&&<p className="text-xs text-slate-500">Review: {r.note}</p>}
  {r.dues?.length?<details className="text-sm"><summary>Outstanding {fmtMoney(r.outstanding??0)} · {r.dues.length} instalments</summary>{r.dues.map(d=><p key={d.date}>{d.date.slice(0,7)} · {fmtMoney(d.amount)} · {d.run?.paidAt||d.settlement?.paidAt?'Recovered':d.run?'In payroll':'Scheduled'}</p>)}</details>:null}
  {r.canReview&&r.status==='PENDING'&&<Entry compact label="Record decision" submit={v=>save({action:'review',id:r.id,type:r.type,note:v.note,approve:v.decision==='Approve'})}><Input label="Decision" name="decision" options={['Approve','Reject']}/><Input label="Reason for decision" name="note"/></Entry>}
- {data.payments&&r.canReview&&r.type!=='cash'&&r.status==='APPROVED'&&!r.paidAt&&<Entry compact label="Record completed payment" submit={v=>save({action:'pay',id:r.id,type:r.type,reference:v.reference,month:v.month,count:v.count?Number(v.count):undefined})}><Input name="reference" label="Payment mode & reference"/>{r.type==='advance'&&<><Input name="month" type="month" label="First deduction" initial={currentMonth()}/><Input name="count" type="number" label="Instalments"/></>}</Entry>}
+ {data.payments&&r.canPay&&r.type!=='cash'&&r.status==='APPROVED'&&!r.paidAt&&<Entry compact label="Record completed payment" submit={v=>save({action:'pay',id:r.id,type:r.type,reference:v.reference,month:v.month,count:v.count?Number(v.count):undefined})}><Input name="reference" label="Payment mode & reference"/>{r.type==='advance'&&<><Input name="month" type="month" label="First deduction" initial={currentMonth()}/><Input name="count" type="number" label="Instalments"/></>}</Entry>}
  </Card>)}
  </fieldset>}</div>
 }

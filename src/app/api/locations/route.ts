@@ -7,6 +7,8 @@ import { dateOnlySchema } from "@/lib/validation";
 import { parseDateOnly } from "@/lib/utils";
 import { INDIAN_STATES, lockPlants, normalizeStateCode } from "@/lib/plant-scope";
 import { minWagePayload } from "@/lib/statutory-rules";
+import { requirePermission } from "@/lib/permissions";
+import { publicLocation } from "./_lib";
 
 /**
  * Work locations = the plant master (plants, offices, warehouses, sites).
@@ -126,10 +128,18 @@ async function minWageOptions(companyId: string) {
   return { industries: sorted(industries), zones: sorted(zones) };
 }
 
-const STATUTORY = ["pfEstablishmentCode", "esiEmployerCode", "factoryLicenceNo", "factoryLicenceValidTo", "ptRegistrationNo", "lwfRegistrationNo"] as const;
+/** Staff roles only: labour-provider logins have their own portal and no use for the plant master. */
+const STAFF = ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] as const;
+
+/** plants.manage (ADMIN/HR by default). */
+async function plantsSession() {
+  const session = await requireAuth([...STAFF]);
+  await requirePermission(session, "plants.manage", "COMPANY");
+  return session;
+}
 
 export const GET = handle(async () => {
-  const session = await requireAuth();
+  const session = await requireAuth([...STAFF]);
   const canSeeCoords = ["ADMIN", "HR"].includes(session.role);
   const locations = await db.location.findMany({
     where: { companyId: session.companyId },
@@ -145,10 +155,8 @@ export const GET = handle(async () => {
   return Response.json({
     locations: locations.map(({ _count, geoLat, geoLng, ...rest }) => {
       const head = rest.headEmployeeId ? headById.get(rest.headEmployeeId) : undefined;
-      const visible: Record<string, unknown> = { ...rest };
-      if (!canSeeCoords) for (const key of STATUTORY) delete visible[key];
       return {
-        ...visible,
+        ...(canSeeCoords ? rest : publicLocation(rest)),
         headEmployee: head ? { id: head.id, employeeCode: head.employeeCode, name: `${head.firstName} ${head.lastName}`, status: head.status } : null,
         employeeCount: _count.employees,
         hasGeoFence: geoLat != null && geoLng != null,
@@ -161,7 +169,7 @@ export const GET = handle(async () => {
 });
 
 export const POST = handle(async (req: Request) => {
-  const session = await requireAuth(["ADMIN", "HR"]);
+  const session = await plantsSession();
   const parsed = bodySchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid location"));
   const d = parsed.data;
@@ -189,7 +197,7 @@ async function findOwn(companyId: string, id: string | null) {
 }
 
 export const PATCH = handle(async (req: Request) => {
-  const session = await requireAuth(["ADMIN", "HR"]);
+  const session = await plantsSession();
   const existing = await findOwn(session.companyId, new URL(req.url).searchParams.get("id"));
   if (!existing) return jsonError("Location not found", 404);
   const parsed = patchSchema.safeParse(await req.json().catch(() => null));
@@ -221,8 +229,14 @@ export const PATCH = handle(async (req: Request) => {
   return Response.json({ location });
 });
 
+/** Records that keep a plant's history; a plant they point at is deactivated, not deleted. */
+const IN_USE: [keyof Prisma.LocationCountOutputType, string][] = [
+  ["payslips", "payslip(s)"], ["safetyIncidents", "safety incident(s)"], ["devices", "punch device(s)"], ["canteenMeals", "canteen meal(s)"],
+  ["departments", "department(s)"], ["shiftTypes", "shift type(s)"], ["plantHolidays", "plant holiday(s)"],
+];
+
 export const DELETE = handle(async (req: Request) => {
-  const session = await requireAuth(["ADMIN", "HR"]);
+  const session = await plantsSession();
   const existing = await findOwn(session.companyId, new URL(req.url).searchParams.get("id"));
   if (!existing) return jsonError("Location not found", 404);
   if (existing._count.employees > 0) {
@@ -234,7 +248,16 @@ export const DELETE = handle(async (req: Request) => {
     // to only this plant would then see every plant. Make the admin decide.
     const access = await tx.userPlantAccess.count({ where: { locationId: existing.id } });
     if (access) throw new ApiError(409, `${access} user(s) are limited to ${existing.name}; change their plant access first`);
-    await tx.location.delete({ where: { id: existing.id } });
+    // Payslips, incidents, devices, meals, departments, shifts and plant
+    // holidays would lose (or block on) their plant: keep it, deactivated.
+    const counts = await tx.location.findUniqueOrThrow({ where: { id: existing.id }, select: { _count: { select: Object.fromEntries(IN_USE.map(([key]) => [key, true])) as Record<string, true> } } });
+    const used = IN_USE.filter(([key]) => ((counts._count as Record<string, number>)[key] ?? 0) > 0)
+      .map(([key, label]) => `${(counts._count as Record<string, number>)[key]} ${label}`);
+    if (used.length) throw new ApiError(409, `${existing.name} is still used by ${used.join(", ")}; deactivate it instead of deleting it`);
+    await tx.location.delete({ where: { id: existing.id } }).catch((error: unknown) => {
+      if ((error as { code?: string }).code === "P2003") throw new ApiError(409, `${existing.name} is still in use; deactivate it instead of deleting it`);
+      throw error;
+    });
     await writeAudit({ companyId: session.companyId, userId: session.sub, action: "LOCATION_DELETED", entity: "Location", entityId: existing.id, meta: { name: existing.name } }, tx);
   });
   return Response.json({ ok: true });

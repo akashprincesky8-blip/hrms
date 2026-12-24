@@ -27,6 +27,10 @@ services:
     environment:
       DATABASE_URL: postgresql://nupurhrms:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env to a long random value}@db:5432/nupurhrms?schema=public
       TZ: UTC
+      # The demo seed (known passwords) refuses any non-localhost database,
+      # and "db" is not localhost. For a throwaway evaluation stack only:
+      #   ALLOW_DEMO_SEED=true docker compose run --rm migrate npx prisma db seed
+      ALLOW_DEMO_SEED: ${ALLOW_DEMO_SEED:-false}
     command: ["npx", "prisma", "migrate", "deploy"]
     restart: "no"
 
@@ -47,6 +51,8 @@ services:
       COMPLIANCE_REVIEWERS: ${COMPLIANCE_REVIEWERS:-}
       GRATUITY_ALLOW_240_DAYS: ${GRATUITY_ALLOW_240_DAYS:-false}
       CRON_SECRET: ${CRON_SECRET:-}
+      # Required for passkeys in production (the registrable domain users
+      # open, e.g. hr.example.com); without it passkey ceremonies are refused.
       WEBAUTHN_RP_ID: ${WEBAUTHN_RP_ID:-}
       WEBAUTHN_ORIGIN: ${WEBAUTHN_ORIGIN:-}
       ZAI_BASE_URL: ${ZAI_BASE_URL:-}

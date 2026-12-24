@@ -11,9 +11,24 @@ import {
 } from "@/lib/api";
 import { writeAudit } from "@/lib/audit";
 import { parsePagination, paginationMeta } from "@/lib/validation";
+import { requirePermission } from "@/lib/permissions";
+import { assertCompanyWide } from "@/lib/plant-scope";
+
+/**
+ * Users of the company (users.manage: administrators by default). A
+ * non-administrator granted users.manage cannot hand out or change
+ * administrator access, cannot change their own account, and must not be
+ * limited to some plants (logins span the whole company).
+ */
+async function usersSession() {
+  const session = await requireAuth();
+  await requirePermission(session, "users.manage", "COMPANY");
+  if (session.role !== "ADMIN") await assertCompanyWide(session, "Managing users");
+  return session;
+}
 
 export const GET = handle(async (req: Request) => {
-  const session = await requireAuth(["ADMIN"]);
+  const session = await usersSession();
   const url = new URL(req.url);
   const pagination = parsePagination(url, {
     defaultPageSize: 200,
@@ -66,7 +81,7 @@ const patchSchema = z
   );
 
 export const PATCH = handle(async (req: Request) => {
-  const session = await requireAuth(["ADMIN"]);
+  const session = await usersSession();
   const parsed = patchSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success)
     return jsonError(issueMessage(parsed.error, "Invalid user update"));
@@ -90,6 +105,10 @@ export const PATCH = handle(async (req: Request) => {
     // A provider login is tied to its contractor record; turning it into a
     // staff role would hand that outside party HRMS access.
     if (target.role === "CONTRACTOR" && input.role) throw new ApiError(400, "Labour provider logins keep their role; manage them under Contractors");
+    if (session.role !== "ADMIN") {
+      if (target.id === session.sub) throw new ApiError(403, "Ask an administrator to change your own login");
+      if (target.role === "ADMIN" || input.role === "ADMIN") throw new ApiError(403, "Only an administrator can grant or change administrator access");
+    }
     if (
       target.id === session.sub &&
       (input.isActive === false || (input.role && input.role !== "ADMIN"))

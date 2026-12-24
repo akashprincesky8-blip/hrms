@@ -104,7 +104,15 @@ describe("database-backed route workflows", () => {
       const empty = await first.json();
       expect(empty.todayRecord).toBeNull();
       expect(empty.openRecord).toBeNull();
-      await shared.db.attendanceRecord.create({ data: { id: "overnight", employeeId: "e", companyId: "c", date: addCalendarDays(day, -1), checkInAt: new Date(), status: "PRESENT" } });
+      // Yesterday's open check-in with no overnight shift is a forgotten
+      // checkout: the server refuses to close it, so it is not offered.
+      await shared.db.attendanceRecord.create({ data: { id: "forgotten", employeeId: "e", companyId: "c", date: addCalendarDays(day, -1), checkInAt: new Date(), status: "PRESENT" } });
+      const forgotten = await call(getAttendance, new Request("http://localhost/api/attendance?month=2020-01"));
+      expect((await forgotten.json()).openRecord).toBeNull();
+      await shared.db.attendanceRecord.delete({ where: { id: "forgotten" } });
+      // An overnight shift (23:59 -> 23:58 next day) can still be closed at any time of day.
+      const night = await shared.db.shiftType.create({ data: { companyId: "c", name: "Long night", code: "LN", startTime: "23:59", endTime: "23:58", breakMinutes: 0, isNightShift: true, workingDays: 7 } });
+      await shared.db.attendanceRecord.create({ data: { id: "overnight", employeeId: "e", companyId: "c", date: addCalendarDays(day, -1), checkInAt: new Date(), status: "PRESENT", shiftTypeId: night.id } });
       const overnight = await call(getAttendance, new Request("http://localhost/api/attendance?month=2020-01"));
       expect((await overnight.json()).openRecord.id).toBe("overnight");
       await shared.db.attendanceRecord.create({ data: { id: "own-punch", employeeId: "e", companyId: "c", date: day, checkInAt: new Date(), status: "PRESENT" } });
@@ -113,7 +121,8 @@ describe("database-backed route workflows", () => {
       expect(own.todayRecord.id).toBe("own-punch");
       expect(own.openRecord.id).toBe("own-punch");
     } finally {
-      await shared.db.attendanceRecord.deleteMany({ where: { id: { in: ["other-punch", "own-punch", "overnight"] } } });
+      await shared.db.attendanceRecord.deleteMany({ where: { id: { in: ["other-punch", "own-punch", "overnight", "forgotten"] } } });
+      await shared.db.shiftType.deleteMany({ where: { companyId: "c", code: "LN" } });
       await shared.db.employee.delete({ where: { id: "other" } });
     }
   });
@@ -634,11 +643,13 @@ describe("database-backed route workflows", () => {
     await shared.db.advanceDue.createMany({data:['2035-03-01','2035-04-01'].map(day=>({employeeId:employee.id,advanceId:advance.id,date:new Date(day),amount:100}))});
     vi.setSystemTime(new Date('2035-04-10T06:00:00Z'));
     await shared.db.employee.update({where:{id:employee.id},data:{status:'EXITED',dateOfLeaving:new Date('2035-03-31')}});
-    const run=await call(runPayroll,post('/api/payroll/run',{month:'2035-03'}));
-    expect(run.status).toBe(200);
+    // Earlier months of this company were run in 2024-25: 2035-03 runs out of sequence by an administrator override (audit L2).
+    shared.role='ADMIN';
+    const run=await call(runPayroll,post('/api/payroll/run',{month:'2035-03',force:true,reason:'Synthetic far-future fixture month'}));
+    expect(run.status,await run.clone().text()).toBe(200);
     const id=(await run.json()).run.id;
     const slip=await shared.db.payslip.findFirstOrThrow({where:{employeeId:employee.id,payrollRunId:id}});
-    expect(slip.componentsJson).toMatchObject({cost:{monthly:28590,annual:343080},policyId:proposal.id,lines:expect.arrayContaining([expect.objectContaining({code:'GATE',amount:125}),expect.objectContaining({code:'ADVANCE',amount:100})])});
+    expect(slip.componentsJson).toMatchObject({cost:{monthly:28580,annual:342960},policyId:proposal.id,lines:expect.arrayContaining([expect.objectContaining({code:'GATE',amount:125}),expect.objectContaining({code:'ADVANCE',amount:100})])});
     shared.sub='independent';
     for(const action of ['approve','record-payment'])expect((await call(decidePayroll,send('PATCH','/api/payroll/run',{action,id,reference:'bank-final'}))).status).toBe(200);
     const exit=(input:object)=>call(settle,post('/api/settlements',input));

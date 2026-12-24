@@ -6,6 +6,7 @@ import { FileText, Plus, UserCheck } from "lucide-react";
 import { api, post } from "@/lib/client";
 import { Badge, Card, EmptyState, Field, Modal, Spinner, toast } from "@/components/ui";
 import { fmtDate, fmtMoney, todayISO } from "@/lib/utils";
+import { SKILL_CATEGORIES, SKILL_LABELS } from "@/lib/statutory-rules";
 import { ErrorNote, OFFER_TONE, Pills, useLoad, type Option } from "./shared";
 
 interface Offer {
@@ -254,7 +255,17 @@ function ConvertDialog({ offer, onClose, onDone }: { offer: Offer; onClose: () =
   const [form, setForm] = useState({
     employeeCode: "", firstName: first ?? "", lastName: rest.join(" "), email: offer.candidate.email, phone: offer.candidate.phone ?? "",
     dateOfJoining: offer.joiningDate.slice(0, 10), noticePeriodDays: "", probationEndsOn: "", createLogin: true,
+    skillCategory: "", managerId: "", defaultShiftId: "",
   });
+  // Pickers: managers the new employee may report to, and the shift types.
+  const [managers, setManagers] = useState<{ id: string; employeeCode: string; firstName: string; lastName: string }[]>([]);
+  const [shifts, setShifts] = useState<{ id: string; name: string }[]>([]);
+  useEffect(() => {
+    let live = true;
+    api<{ employees: typeof managers }>("/api/employees?view=options&for=employees.edit").then((r) => { if (live) setManagers(r.employees); }).catch(() => undefined);
+    api<{ shiftTypes: typeof shifts }>("/api/shifts").then((r) => { if (live) setShifts(r.shiftTypes ?? []); }).catch(() => undefined);
+    return () => { live = false; };
+  }, []);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [created, setCreated] = useState<{ employee: { id: string; employeeCode: string }; temporaryPassword?: string } | null>(null);
@@ -267,6 +278,7 @@ function ConvertDialog({ offer, onClose, onDone }: { offer: Offer; onClose: () =
         employeeCode: form.employeeCode.trim(), firstName: form.firstName.trim(), lastName: form.lastName.trim(), email: form.email.trim(), phone: form.phone.trim() || null,
         dateOfJoining: form.dateOfJoining || null, noticePeriodDays: form.noticePeriodDays ? Number(form.noticePeriodDays) : null,
         probationEndsOn: form.probationEndsOn || null, createLogin: form.createLogin,
+        skillCategory: form.skillCategory || null, managerId: form.managerId || null, defaultShiftId: form.defaultShiftId || null,
       });
       setCreated(result);
       toast.success(`Employee ${result.employee.employeeCode} created`);
@@ -300,6 +312,24 @@ function ConvertDialog({ offer, onClose, onDone }: { offer: Offer; onClose: () =
             <Field label="Phone"><input className="input" value={form.phone} maxLength={30} onChange={(e) => setForm({ ...form, phone: e.target.value })} /></Field>
             <Field label="Notice period days (optional)"><input className="input" type="number" min={0} max={365} value={form.noticePeriodDays} onChange={(e) => setForm({ ...form, noticePeriodDays: e.target.value })} /></Field>
             <Field label="Probation ends on (optional)"><input className="input" type="date" value={form.probationEndsOn} onChange={(e) => setForm({ ...form, probationEndsOn: e.target.value })} /></Field>
+            <Field label="Reports to (optional)">
+              <select className="input" value={form.managerId} onChange={(e) => setForm({ ...form, managerId: e.target.value })}>
+                <option value="">—</option>
+                {managers.map((m) => <option key={m.id} value={m.id}>{m.firstName} {m.lastName} · {m.employeeCode}</option>)}
+              </select>
+            </Field>
+            <Field label="Default shift (optional)">
+              <select className="input" value={form.defaultShiftId} onChange={(e) => setForm({ ...form, defaultShiftId: e.target.value })}>
+                <option value="">—</option>
+                {shifts.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+              </select>
+            </Field>
+            <Field label="Skill category (minimum wage)" hint="Matched with the plant's industry and zone in the published minimum-wage rule">
+              <select className="input" value={form.skillCategory} onChange={(e) => setForm({ ...form, skillCategory: e.target.value })}>
+                <option value="">Not set</option>
+                {SKILL_CATEGORIES.map((c) => <option key={c} value={c}>{SKILL_LABELS[c]}</option>)}
+              </select>
+            </Field>
           </div>
           <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={form.createLogin} onChange={(e) => setForm({ ...form, createLogin: e.target.checked })} /> Create a login with a temporary password</label>
           <p className="text-xs text-slate-500">Plant, department, designation, structure and basic come from the offer. Add bank and statutory details on the employee record afterwards.</p>

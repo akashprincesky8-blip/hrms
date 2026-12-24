@@ -95,7 +95,8 @@ describe("ESI", () => {
     // 20,500 gross + 4h OT at 2x ≈ 21,288 total; coverage is judged without OT.
     const r = pay(20_500, { otMinutes: 240, otBuckets: [{ minutes: 240, multiplier: 2 }] });
     expect(r.grossEarnings).toBeGreaterThan(21_000);
-    expect(line(r, "ESI")).toBe(Math.round(r.grossEarnings * 0.75) / 100);
+    // ESI shares are rounded up to the rupee, as ESIC (and the ESI return) do.
+    expect(line(r, "ESI")).toBe(Math.ceil(Math.round(r.grossEarnings * 0.75) / 100));
   });
 
   it("drops ESI when wages without OT exceed the ceiling", () => {
@@ -120,30 +121,32 @@ describe("compensation terms", () => {
     insurance: 100, mediclaim: 0, food: 0, transport: 0, gratuityProvision: 0, welfareEmployee: 12, welfareEmployer: 36,
   };
 
-  it("applies the reviewed rates and adds labour welfare fund", () => {
-    const components: PayrollInput["components"] = [];
-    const { rules } = resolveTerms(terms, DEFAULT_PAYROLL_RULES, 10000, components);
+  it("applies the reviewed rates; schedule LWF becomes a warning, not a monthly deduction", () => {
+    const { rules, lwfWarning } = resolveTerms(terms, DEFAULT_PAYROLL_RULES, 10000);
     expect(rules.ptAnnualSlabs).toEqual(terms.ptAnnualSlabs);
     expect(rules.esiEmployeeRate).toBe(0.75);
-    expect(components).toEqual([expect.objectContaining({ code: "LWF", value: 12 })]);
+    expect(lwfWarning).toMatch(/LWF not applied/);
+    expect(resolveTerms({ ...terms, welfareEmployee: 0, welfareEmployer: 0 }, DEFAULT_PAYROLL_RULES, 10000).lwfWarning).toBeNull();
   });
 
   it("refuses basic below the reviewed minimum and malformed terms", () => {
-    expect(() => resolveTerms(terms, DEFAULT_PAYROLL_RULES, 7000, [])).toThrow(/minimum/);
-    expect(() => resolveTerms({ ...terms, pfEmployeeRate: 0 }, DEFAULT_PAYROLL_RULES, 10000, [])).toThrow(/Invalid/);
+    expect(() => resolveTerms(terms, DEFAULT_PAYROLL_RULES, 7000)).toThrow(/minimum/);
+    expect(() => resolveTerms({ ...terms, pfEmployeeRate: 0 }, DEFAULT_PAYROLL_RULES, 10000)).toThrow(/Invalid/);
   });
 
-  it("computes employer PF on basic + DA and ESI cover without OT", () => {
-    const { t } = resolveTerms(terms, DEFAULT_PAYROLL_RULES, 10000, []);
-    const cost = employerCosts(t, 13000, 20500, 13000, 21300, 800);
+  it("computes employer PF on basic + DA and ESI cover on the contracted gross", () => {
+    const { t } = resolveTerms(terms, DEFAULT_PAYROLL_RULES, 10000);
+    const cost = employerCosts(t, 13000, 20500, 13000, 21300);
     expect(cost.pf).toBe(1560);
-    expect(cost.esi).toBe(692.25); // 3.25% of 21,300 — still covered
+    expect(cost.esi).toBe(693); // 3.25% of 21,300 = 692.25, rounded up; covered (contracted 20,500)
     expect(cost.fixed).toBe(136);
-    expect(employerCosts(t, 13000, 20500, 13000, 21300, 0).esi).toBe(0);
+    // Coverage is decided on the contracted monthly gross, not on earned wages.
+    expect(employerCosts(t, 13000, 20500, 13000, 21300).esi).toBe(693);
+    expect(employerCosts(t, 13000, 21500, 13000, 20000).esi).toBe(0);
   });
 
   it("refuses a wage the PT schedule does not cover", () => {
-    const { t } = resolveTerms({ ...terms, ptAnnualSlabs: [{ from: 0, to: 20000, monthly: 200 }] }, DEFAULT_PAYROLL_RULES, 10000, []);
+    const { t } = resolveTerms({ ...terms, ptAnnualSlabs: [{ from: 0, to: 20000, monthly: 200 }] }, DEFAULT_PAYROLL_RULES, 10000);
     expect(() => employerCosts(t, 10000, 25000, 10000, 25000)).toThrow(/PT schedule/);
   });
 });

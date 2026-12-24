@@ -2,7 +2,11 @@
 
 export interface DisciplinePolicy {
   fineCapPercent: number;
-  fineMaxMonths?: number;
+  /**
+   * Recovery period in payroll months. Omitted (blank in the form) = the
+   * server default of 3 months (DEFAULT_FINE_MAX_MONTHS); null = no limit.
+   */
+  fineMaxMonths?: number | null;
   suspensionSubsistence: { firstDays: number; firstPercent: number; laterPercent: number };
   suspensionCountsAsLop: boolean;
 }
@@ -21,9 +25,24 @@ function parseNumber(raw: string | undefined, label: string, min: number, max: n
   return value;
 }
 
-/** Validated policy from the editor's form values (throws with a readable message). */
+/** Recovery-period choice in the editor: a number of months (blank = default 3) or no limit at all. */
+export const FINE_LIMIT_MONTHS = "months";
+export const FINE_LIMIT_NONE = "none";
+
+/** How a stored fineMaxMonths reads in the editor and the summary. */
+export function fineLimitText(months: number | null | undefined): string {
+  return months == null ? "no limit" : `${months} payroll month${months === 1 ? "" : "s"}`;
+}
+
+/**
+ * Validated policy from the editor's form values (throws with a readable
+ * message). `fineLimit` "none" sends fineMaxMonths: null (no recovery
+ * limit); otherwise a filled `fineMaxMonths` is sent and a blank one is left
+ * out, which the server reads as the default of 3 months.
+ */
 export function policyFromForm(v: Record<string, string>): DisciplinePolicy {
-  const fineMaxMonths = parseNumber(v.fineMaxMonths, "Recovery period (months)", 1, 120, { integer: true, optional: true });
+  const noLimit = v.fineLimit === FINE_LIMIT_NONE;
+  const fineMaxMonths = noLimit ? null : parseNumber(v.fineMaxMonths, "Recovery period (months)", 1, 120, { integer: true, optional: true });
   return {
     fineCapPercent: parseNumber(v.fineCapPercent, "Fine cap", 0, 100)!,
     ...(fineMaxMonths !== undefined ? { fineMaxMonths } : {}),

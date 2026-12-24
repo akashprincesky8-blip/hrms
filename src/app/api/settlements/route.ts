@@ -13,10 +13,12 @@ import {
 import { dateOnlySchema } from "@/lib/validation";
 import { closeSeparationForSettlement, settlementPrefill } from "@/lib/handlers/separation";
 import {
-  OVERRIDABLE_FIELDS, computeFnf, fnfPreview, lockBalanceRow, missingOverrideReasons, settleReservedDays, type OverridableField,
+  OVERRIDABLE_FIELDS, computeFnf, fnfPreview, missingOverrideReasons, reserveEncashmentDays, settleReservedDays, type OverridableField,
 } from "@/lib/encashment";
+import { computeFnfTax, type StoredFnfTax } from "@/lib/settlement-tax";
 import { permissionScope, requirePermission } from "@/lib/permissions";
 import { allOf, scopedEmployeeWhere } from "@/lib/plant-scope";
+import { withTxRetry } from "@/lib/tx-retry";
 
 const text = z.string().trim().min(1).max(500);
 const money = z.number().nonnegative().max(99999999).multipleOf(0.01);
@@ -26,8 +28,12 @@ const computeSchema = z.object({ action: z.literal("compute"), code: text });
 // A figure that differs from the computed one needs its reason (stored in the breakdown).
 const reason = z.string().trim().min(3).max(500);
 const reasons = z.object(Object.fromEntries(OVERRIDABLE_FIELDS.map((f) => [f, reason.optional()])) as Record<OverridableField, z.ZodOptional<typeof reason>>)
-  // Reason when the asset recovery deducted differs from the approved recoveries.
-  .extend({ assetRecovery: reason.optional() });
+  // Reason when the asset recovery deducted differs from the approved recoveries,
+  // and when the TDS deducted differs from the computed TDS.
+  .extend({ assetRecovery: reason.optional(), tds: reason.optional() });
+// Exempt parts of gratuity (s.10(10)) and leave encashment (s.10(10AA)): needs
+// confirmation, so taxable unless HR enters the exempt amount with its basis.
+const exemptions = z.object({ gratuity: money.default(0), leave: money.default(0), basis: z.string().trim().max(500).optional() });
 const FIELD_LABELS: Record<OverridableField, string> = { salary: "unpaid salary", leave: "leave encashment", notice: "notice recovery", noticePay: "notice pay", gratuity: "gratuity" };
 const action = z.discriminatedUnion("action", [
   z.object({
@@ -52,6 +58,9 @@ const action = z.discriminatedUnion("action", [
     noticePay: money.default(0),
     // Approved asset recoveries deducted; omitted = the approved total (computed.assets.amount).
     assetRecovery: money.optional(),
+    // TDS to deduct; omitted = the computed TDS (0 when it cannot be computed).
+    tds: money.optional(),
+    exemptions: exemptions.optional(),
     reasons: reasons.optional(),
   }),
   z.object({
@@ -203,7 +212,7 @@ export const POST = handle(async (req) => {
     new Date(),
     (await getCompanySettings(companyId)).timezone,
   );
-  await db.$transaction(
+  await withTxRetry(() => db.$transaction(
     async (tx) => {
       let id: string;
       let meta: Record<string, unknown> | undefined;
@@ -312,22 +321,51 @@ export const POST = handle(async (req) => {
             throw new ApiError(409, `Give a reason for changing the approved asset recovery (computed INR ${assetDue.toFixed(2)})`);
           overrides.assetRecovery = d.reasons.assetRecovery.trim();
         }
+        // Income tax on the entered taxable figures (see src/lib/settlement-tax.ts).
+        const ex = d.exemptions ?? { gratuity: 0, leave: 0 };
+        const inService = computed.inServicePayable.amount;
+        if (Math.round(ex.gratuity * 100) > Math.round(d.gratuity * 100))
+          throw new ApiError(400, "The exempt gratuity cannot exceed the gratuity paid");
+        if (Math.round(ex.leave * 100) > Math.round((d.leave + inService) * 100))
+          throw new ApiError(400, "The exempt leave encashment cannot exceed the leave encashment paid");
+        if ((ex.gratuity > 0 || ex.leave > 0) && !(ex.basis && ex.basis.length >= 3))
+          throw new ApiError(409, "Give the basis for the exempt gratuity / leave encashment (section and how the exempt limit was worked out)");
+        const tax = await computeFnfTax(tx, {
+          companyId, employeeId: e.id, lastDay,
+          amounts: { salary: d.salary, noticePay: d.noticePay, arrears: d.arrears, leave: d.leave, inServiceEncashment: inService, overtime: d.overtime, bonus: d.bonus, gratuity: d.gratuity, other: d.other },
+          exempt: ex,
+        });
+        const tds = d.tds ?? tax.tds ?? 0;
+        if (tax.tds != null && Math.round(tds * 100) !== Math.round(tax.tds * 100)) {
+          if (!d.reasons?.tds?.trim())
+            throw new ApiError(409, `Give a reason for changing the computed TDS (computed INR ${tax.tds.toFixed(2)})`);
+          overrides.tds = d.reasons.tds.trim();
+        }
+        if (tax.tds == null && tds > 0 && d.reasons?.tds?.trim()) overrides.tds = d.reasons.tds.trim();
+        const r = computed.recoveries;
         const net =
           ([
             d.salary,
             d.noticePay,
             d.arrears,
             d.leave,
+            inService,
             d.overtime,
             d.bonus,
             d.gratuity,
             d.other,
+            computed.fineRefunds.amount,
             -d.notice,
             -d.deductions,
             -assetRecovery,
+            -r.canteen.amount,
+            -r.fines.amount,
+            -r.benefits.amount,
+            -tds,
           ].reduce((s, v) => s + Math.round(v * 100), 0) -
             advance) /
           100;
+        const storedTax: StoredFnfTax = { ...tax, deducted: tds };
         const handover = {
           receiver: `${receiver.employeeCode} ${receiver.firstName} ${receiver.lastName}`,
           pendingWork: d.pendingWork,
@@ -373,6 +411,16 @@ export const POST = handle(async (req) => {
           ...(computed.heldSalaries.rows.length
             ? { heldSalaryToRelease: computed.heldSalaries.total, heldSalaryMonths: computed.heldSalaries.rows.map((h) => h.month).join(", ") }
             : {}),
+          // Paid / recovered automatically with the settlement (computed, linked rows).
+          ...(inService ? { inServiceEncashment: inService } : {}),
+          ...(r.canteen.amount ? { canteenRecovery: r.canteen.amount, canteenMonths: r.canteen.months.join(", ") } : {}),
+          ...(r.fines.amount ? { fineRecovery: r.fines.amount, fineCases: r.fines.lines.map((l) => l.caseNo).join(", ") } : {}),
+          ...(r.fines.warnings.length ? { fineWarnings: r.fines.warnings.join("; ") } : {}),
+          ...(r.benefits.amount ? { benefitRecovery: r.benefits.amount, benefitPlans: r.benefits.lines.map((l) => l.name).join(", ") } : {}),
+          ...(computed.fineRefunds.amount ? { fineRefund: computed.fineRefunds.amount, fineRefundCases: computed.fineRefunds.lines.map((l) => l.caseNo).join(", ") } : {}),
+          ...(computed.bonus.minimum != null ? { bonusStatutoryMinimum: computed.bonus.minimum, bonusStatutoryMaximum: computed.bonus.maximum, bonusStatutoryBasis: computed.bonus.working } : {}),
+          tds,
+          tax: storedTax as unknown as Prisma.InputJsonObject,
         };
         id = (
           await tx.exitCase.create({
@@ -386,7 +434,30 @@ export const POST = handle(async (req) => {
             },
           })
         ).id;
-        meta = { net, recoverableFromEmployee: net < 0, overrides, ...(assetRecovery ? { assetRecovery } : {}) };
+        meta = { net, recoverableFromEmployee: net < 0, overrides, tds, ...(assetRecovery ? { assetRecovery } : {}) };
+        // In-service encashments approved before the exit are paid here (APPLIED on payment).
+        if (computed.inServicePayable.rows.length) {
+          const linked = await tx.leaveEncashment.updateMany({
+            where: { id: { in: computed.inServicePayable.rows.map((row) => row.id) }, companyId, employeeId: e.id, context: "IN_SERVICE", status: "APPROVED", payslipId: null, exitCaseId: null },
+            data: { exitCaseId: id },
+          });
+          if (linked.count !== computed.inServicePayable.rows.length) throw new ApiError(409, "An in-service encashment changed while you were working; compute again");
+        }
+        // Canteen entries recovered here are no longer billable by payroll.
+        if (r.canteen.entryIds.length) {
+          const linked = await tx.canteenConsumption.updateMany({
+            where: { id: { in: r.canteen.entryIds }, companyId, employeeId: e.id, payslipId: null, exitCaseId: null },
+            data: { exitCaseId: id },
+          });
+          if (linked.count !== r.canteen.entryIds.length) throw new ApiError(409, "Canteen entries changed while you were working; compute again");
+        }
+        // Fine instalments (positive) and appeal refunds (negative), as on a payslip.
+        const fineRows = [
+          ...r.fines.lines.map((l) => ({ caseId: l.caseId, amount: l.amount })),
+          ...computed.fineRefunds.lines.map((l) => ({ caseId: l.caseId, amount: -l.amount })),
+        ];
+        if (fineRows.length)
+          await tx.fineRecovery.createMany({ data: fineRows.map((row) => ({ companyId, caseId: row.caseId, employeeId: e.id, exitCaseId: id, amount: row.amount })) });
         // Approved recoveries deducted here belong to this settlement until it
         // is rejected (released) or paid / recovered (RECOVERED).
         if (assetRecovery > 0)
@@ -399,7 +470,6 @@ export const POST = handle(async (req) => {
         if (d.leave > 0)
           for (const line of computed.fields.leave.lines) {
             const year = Number(line.basisJson.leaveYear);
-            const balance = await lockBalanceRow(tx, e.id, line.leaveTypeId, year);
             await tx.leaveEncashment.create({
               data: {
                 companyId, employeeId: e.id, leaveTypeId: line.leaveTypeId, context: "FNF", days: line.days,
@@ -407,7 +477,7 @@ export const POST = handle(async (req) => {
                 exitCaseId: id, requestedById: sub, status: "PENDING",
               },
             });
-            await tx.leaveBalance.update({ where: { id: balance.id }, data: { pending: { increment: line.days } } });
+            await reserveEncashmentDays(tx, e.id, line.leaveTypeId, year, line.days);
           }
         if (dues.length)
           await tx.advanceDue.updateMany({
@@ -454,6 +524,10 @@ export const POST = handle(async (req) => {
               where: { exitCaseId: id, status: "APPROVED" },
               data: { exitCaseId: null },
             });
+            // So do in-service encashments, canteen entries and fine instalments / refunds.
+            await tx.leaveEncashment.updateMany({ where: { exitCaseId: id, context: "IN_SERVICE", status: "APPROVED" }, data: { exitCaseId: null } });
+            await tx.canteenConsumption.updateMany({ where: { exitCaseId: id, payslipId: null }, data: { exitCaseId: null } });
+            await tx.fineRecovery.deleteMany({ where: { exitCaseId: id } });
           }
           // F&F leave encashment: approval debits the reserved days, rejection releases them.
           for (const enc of await tx.leaveEncashment.findMany({ where: { exitCaseId: id, context: "FNF", status: "PENDING" } })) {
@@ -497,8 +571,9 @@ export const POST = handle(async (req) => {
               paymentRef: d.reference,
             },
           });
+          // FNF encashments and the in-service ones paid with the settlement.
           await tx.leaveEncashment.updateMany({
-            where: { exitCaseId: id, context: "FNF", status: "APPROVED" },
+            where: { exitCaseId: id, context: { in: ["FNF", "IN_SERVICE"] }, status: "APPROVED" },
             data: { status: "APPLIED" },
           });
           // Asset recoveries deducted in this settlement are now recovered.
@@ -529,8 +604,8 @@ export const POST = handle(async (req) => {
         tx,
       );
     },
-    { isolationLevel: "Serializable" },
-  );
+    { isolationLevel: "Serializable", maxWait: 10_000, timeout: 30_000 },
+  ));
   return Response.json({ ok: true });
 });
 

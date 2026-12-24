@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
+import { plantIdsFor } from "@/lib/plant-scope";
 import { handle, issueMessage, jsonError, requireAuth } from "@/lib/api";
 import { permissionScope } from "@/lib/permissions";
 import { readSteps } from "@/lib/approvals";
@@ -18,7 +19,8 @@ export const GET = handle<Ctx>(async (_req, ctx) => {
   const row = await db.visitorPass.findFirst({ where: { id, companyId: session.companyId }, include: { visitor: true } });
   if (!row) return jsonError("Visitor pass not found", 404);
   const desk = await deskAccess(session);
-  let visible = seesContact(session, desk, row);
+  // Plant-limited HR sees passes (and contacts) of its own plants only.
+  let visible = seesContact(session, desk, row, await plantIdsFor(session));
   if (!visible && row.approvalRequestId) {
     const request = await db.approvalRequest.findFirst({ where: { id: row.approvalRequestId, companyId: session.companyId }, select: { stepsJson: true } });
     visible = !!request && readSteps(request.stepsJson).some((step) => step.userIds.includes(session.sub));

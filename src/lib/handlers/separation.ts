@@ -1,9 +1,16 @@
 import type { ApprovalRequest, Employee, Prisma, Separation, SeparationType } from "@prisma/client";
 import { ApiError } from "../errors";
 import { registerApprovalHandler, type ApprovalHandler } from "../approval-handlers";
-import { startApproval } from "../approvals";
+import { remainingApprovers, readSteps, stepAt, systemCancelApproval, startApproval } from "../approvals";
 import { writeAudit } from "../audit";
-import { notifyEmployee, personName } from "../notify";
+import { notifyEmployee, notifyUsers, personName } from "../notify";
+import { recomputeCarryForward, releaseCompOffCredits } from "../leave";
+// Modules whose pending requests an exit cancels: their handlers must be registered here.
+import "./shift-swap";
+import "./training-nomination";
+import "./benefit-enrolment";
+import "./visitor-pass";
+import "./vehicle-pass";
 import {
   OPEN_STAGES, companyDay, exitEmployee, expectedLastDay, lastWorkingDay, lifecycleStatus, noticeShortfallDays, pickSeparation, recordStatusChange,
   type Lifecycle,
@@ -283,11 +290,16 @@ async function cancelPendingApproval(tx: Tx, separation: Separation, actorUserId
     meta: { module: request.module, entityType: request.entityType, entityId: request.entityId, reason } }, tx);
 }
 
-export async function withdrawSeparation(tx: Tx, actor: Actor, id: string, reason: string) {
+/**
+ * Withdraw an open case: the employee their own resignation, or HR. `opts.hr`
+ * says the caller already checked the HR right (separations.initiate /
+ * separations.absconding over the employee); default: the ADMIN/HR role.
+ */
+export async function withdrawSeparation(tx: Tx, actor: Actor, id: string, reason: string, opts: { hr?: boolean } = {}) {
   const separation = await lockSeparation(tx, id, actor.companyId);
   if (!OPEN_STAGES.includes(separation.stage)) throw new ApiError(409, "Only an open separation can be withdrawn");
   const own = !!actor.employeeId && actor.employeeId === separation.employeeId;
-  const hr = actor.role === "ADMIN" || actor.role === "HR";
+  const hr = opts.hr ?? (actor.role === "ADMIN" || actor.role === "HR");
   if (!(hr || (own && separation.type === "RESIGNATION"))) throw new ApiError(403, "Only HR can withdraw this separation");
   if (hr && !own && actor.role !== "ADMIN" && separation.employee.user?.role === "ADMIN") throw new ApiError(403, "Only an administrator can change an administrator's separation");
   const before = await currentLifecycle(tx, separation.employee);
@@ -336,9 +348,167 @@ export async function relieveSeparation(tx: Tx, actor: Actor, id: string, input:
     companyId: actor.companyId, actor, employeeId: separation.employeeId, lastDay,
     reason: `${TYPE_LABELS[separation.type]}: relieved`, auditMeta: { separationId: id, separationType: separation.type, noticeShortfallDays: shortfall, noticeWaivedDays: waived },
   });
+  const cleanup = await applyExitCleanup(tx, { companyId: actor.companyId, employeeId: separation.employeeId, lastDay, actorUserId: actor.sub });
   await writeAudit({ companyId: actor.companyId, userId: actor.sub, action: "SEPARATION_RELIEVED", entity: SEPARATION_ENTITY, entityId: id,
     meta: { actualLastDay: iso(lastDay), expectedLastDay: separation.expectedLastDay ? iso(separation.expectedLastDay) : null, noticeShortfallDays: shortfall, noticeWaivedDays: waived } }, tx);
-  return { separation: updated, noticeShortfallDays: shortfall };
+  return { separation: updated, noticeShortfallDays: shortfall, cleanup };
+}
+
+// ---------- Exit cleanup ----------
+
+/**
+ * Pending requests in these modules are about working here, so they end with
+ * the employment when the employee raised them or is their subject. Requests
+ * that outlive the exit (salary hold / release, leave encashment, Form 16,
+ * asset recovery, settlement, increments...) are left alone.
+ */
+export const EXIT_CANCELLED_MODULES = ["SHIFT_SWAP", "TRAINING_NOMINATION", "BENEFIT_ENROLMENT", "VISITOR_PASS", "VEHICLE_PASS"] as const;
+
+export interface ExitCleanup {
+  /** Pending or approved leave starting after the last day: cancelled, balance (and comp-off credits) restored. */
+  leaveCancelled: number;
+  /** Leave that runs across the last day: left for HR to shorten. */
+  leaveStraddling: number;
+  swapsCancelled: number;
+  /** Other pending requests raised by or about the employee (EXIT_CANCELLED_MODULES). */
+  approvalsCancelled: number;
+  /** Pending requests whose current level now has no approver: administrators were told (they may decide them). */
+  approvalsStuck: number;
+  rotationsEnded: number;
+  rosterEnded: number;
+  delegationsEnded: number;
+  /** Issued assets not returned yet (recovered through the settlement). */
+  assetsOutstanding: number;
+}
+
+const leaveNote = (lastDay: Date) => `Cancelled: the employee exited (last working day ${iso(lastDay)})`;
+
+/**
+ * Everything that must stop when an employee leaves, run in the exit's
+ * transaction after the employee was set EXITED and their login disabled
+ * (exitEmployee). Idempotent: a second run finds nothing left to change.
+ *
+ *  - leave starting after the last day (pending or approved) is cancelled and
+ *    its days go back to the balance (approved comp-off goes back to its
+ *    credits); attendance rows the approval wrote for those days, untouched
+ *    by punches or regularization, are removed. Leave across the last day is
+ *    only counted for HR;
+ *  - pending shift swaps with or by the employee are cancelled, through their
+ *    approval when one is open;
+ *  - other pending requests raised by or about them in EXIT_CANCELLED_MODULES
+ *    are cancelled through the approval engine (handlers close the records);
+ *  - shift rotations and roster rows end on the last day (later ones are
+ *    removed);
+ *  - approval delegations from or to them end on the last day (later ones are
+ *    removed);
+ *  - pending requests where they were the only approver left at the current
+ *    level are reported to the company's administrators, who may decide them
+ *    (approverCapacity: stuck level);
+ *  - assets still issued to them are counted (recovered in the settlement).
+ */
+export async function applyExitCleanup(tx: Tx, input: { companyId: string; employeeId: string; lastDay: Date; actorUserId: string }): Promise<ExitCleanup> {
+  const { companyId, employeeId, lastDay, actorUserId } = input;
+  const employee = await tx.employee.findFirst({ where: { id: employeeId, companyId }, select: { id: true, userId: true, firstName: true, lastName: true, employeeCode: true } });
+  if (!employee) throw new ApiError(404, "Employee not found");
+  const userId = employee.userId;
+  const out: ExitCleanup = { leaveCancelled: 0, leaveStraddling: 0, swapsCancelled: 0, approvalsCancelled: 0, approvalsStuck: 0, rotationsEnded: 0, rosterEnded: 0, delegationsEnded: 0, assetsOutstanding: 0 };
+  const reason = `${personName(employee)} (${employee.employeeCode}) exited; last working day ${iso(lastDay)}`;
+
+  // Leave.
+  const leave = await tx.leaveRequest.findMany({
+    where: { employeeId, status: { in: ["PENDING", "APPROVED"] }, endDate: { gt: lastDay } },
+    include: { leaveType: { select: { isCarryForward: true } } },
+  });
+  for (const request of leave) {
+    if (request.startDate.getTime() <= lastDay.getTime()) { out.leaveStraddling++; continue; }
+    const claimed = await tx.leaveRequest.updateMany({ where: { id: request.id, status: request.status }, data: { status: "CANCELLED", reviewedAt: new Date(), reviewNote: leaveNote(lastDay) } });
+    if (claimed.count !== 1) continue;
+    const year = request.startDate.getUTCFullYear();
+    const balance = await tx.leaveBalance.findUnique({ where: { employeeId_leaveTypeId_year: { employeeId, leaveTypeId: request.leaveTypeId, year } } });
+    if (balance) {
+      await tx.leaveBalance.update({ where: { id: balance.id }, data: request.status === "APPROVED" ? { used: { decrement: request.days } } : { pending: { decrement: request.days } } });
+    }
+    if (request.status === "APPROVED") {
+      await releaseCompOffCredits(tx, employeeId, request.leaveTypeId, Number(request.days), year, request.leaveType.isCarryForward);
+      await tx.attendanceRecord.deleteMany({ where: {
+        companyId, employeeId, date: { gte: request.startDate, lte: request.endDate },
+        status: { in: ["ON_LEAVE", "HALF_DAY"] }, checkInAt: null, checkOutAt: null, workedMinutes: 0, isRegularized: false,
+      } });
+    }
+    if (balance) await recomputeCarryForward(tx, employeeId, request.leaveTypeId, year);
+    await writeAudit({ companyId, userId: actorUserId, action: "LEAVE_CANCELLED_ON_EXIT", entity: "LeaveRequest", entityId: request.id,
+      meta: { employeeId, previousStatus: request.status, days: Number(request.days), startDate: iso(request.startDate), lastDay: iso(lastDay) } }, tx);
+    out.leaveCancelled++;
+  }
+
+  // Shift swaps.
+  const swaps = await tx.shiftSwapRequest.findMany({ where: { companyId, status: "PENDING", OR: [{ requesterId: employeeId }, { targetId: employeeId }] }, select: { id: true, requesterId: true, targetId: true, approvalRequestId: true, date: true } });
+  for (const swap of swaps) {
+    let viaApproval = false;
+    if (swap.approvalRequestId) viaApproval = !!(await systemCancelApproval(tx, { requestId: swap.approvalRequestId, companyId, actorUserId, reason }));
+    const claimed = await tx.shiftSwapRequest.updateMany({ where: { id: swap.id, status: "PENDING" }, data: { status: "CANCELLED", decidedAt: new Date() } });
+    if (!viaApproval && claimed.count !== 1) continue;
+    if (!viaApproval) {
+      const other = swap.requesterId === employeeId ? swap.targetId : swap.requesterId;
+      await notifyEmployee(tx, companyId, other, { type: "ATTENDANCE", title: "Shift swap cancelled", body: `${personName(employee)} has left; the swap for ${swap.date ? iso(swap.date) : "that date"} is cancelled`, link: "/shifts?tab=swaps" });
+    }
+    await writeAudit({ companyId, userId: actorUserId, action: "SHIFT_SWAP_CANCELLED_ON_EXIT", entity: "ShiftSwapRequest", entityId: swap.id, meta: { employeeId } }, tx);
+    out.swapsCancelled++;
+  }
+
+  // Other employment-bound requests raised by or about the employee.
+  const pending = await tx.approvalRequest.findMany({
+    where: { companyId, status: "PENDING", module: { in: [...EXIT_CANCELLED_MODULES] }, OR: [{ subjectEmployeeId: employeeId }, ...(userId ? [{ requesterUserId: userId }] : [])] },
+    select: { id: true }, orderBy: { createdAt: "asc" },
+  });
+  for (const request of pending) {
+    if (await systemCancelApproval(tx, { requestId: request.id, companyId, actorUserId, reason })) out.approvalsCancelled++;
+  }
+
+  // Requests now left without an approver at their current level.
+  if (userId) {
+    const waiting = await tx.$queryRaw<{ id: string }[]>`
+      SELECT r.id FROM "ApprovalRequest" r
+      WHERE r."companyId" = ${companyId} AND r.status = 'PENDING'
+        AND EXISTS (
+          SELECT 1 FROM jsonb_array_elements(r."stepsJson") s
+          WHERE (s->>'level')::int = r."currentLevel" AND (s->'userIds') ? ${userId}
+        )
+      LIMIT 500`;
+    const rows = waiting.length ? await tx.approvalRequest.findMany({ where: { id: { in: waiting.map((w) => w.id) } }, include: { actions: { where: { decision: "APPROVED" }, select: { level: true, actorUserId: true, onBehalfOf: true } } } }) : [];
+    for (const request of rows) {
+      const step = stepAt(readSteps(request.stepsJson), request.currentLevel);
+      if (!step) continue;
+      const prior = new Set(request.actions.filter((a) => a.level < request.currentLevel).flatMap((a) => [a.actorUserId, a.onBehalfOf].filter((id): id is string => !!id)));
+      if (!(await remainingApprovers(tx, companyId, step, prior)).length) out.approvalsStuck++;
+    }
+    if (out.approvalsStuck) {
+      const admins = await tx.user.findMany({ where: { companyId, isActive: true, role: "ADMIN", id: { not: actorUserId } }, select: { id: true } });
+      await notifyUsers(tx, admins.map((a) => a.id), {
+        type: "APPROVAL",
+        title: `${out.approvalsStuck} pending approval${out.approvalsStuck === 1 ? "" : "s"} lost their approver`,
+        body: `${personName(employee)} has left. As an administrator you can decide them from Approvals.`,
+        link: "/approvals",
+      });
+    }
+  }
+
+  // Rotations and roster.
+  out.rotationsEnded += (await tx.rotationAssignment.deleteMany({ where: { employeeId, startDate: { gt: lastDay } } })).count;
+  out.rotationsEnded += (await tx.rotationAssignment.updateMany({ where: { employeeId, startDate: { lte: lastDay }, OR: [{ endDate: null }, { endDate: { gt: lastDay } }] }, data: { endDate: lastDay } })).count;
+  out.rosterEnded += (await tx.shiftAssignment.deleteMany({ where: { employeeId, startDate: { gt: lastDay } } })).count;
+  out.rosterEnded += (await tx.shiftAssignment.updateMany({ where: { employeeId, startDate: { lte: lastDay }, OR: [{ endDate: null }, { endDate: { gt: lastDay } }] }, data: { endDate: lastDay } })).count;
+
+  // Delegations.
+  if (userId) {
+    const involved = { companyId, OR: [{ fromUserId: userId }, { toUserId: userId }] };
+    out.delegationsEnded += (await tx.approvalDelegation.deleteMany({ where: { ...involved, startsOn: { gt: lastDay } } })).count;
+    out.delegationsEnded += (await tx.approvalDelegation.updateMany({ where: { ...involved, endsOn: { gt: lastDay } }, data: { endsOn: lastDay } })).count;
+  }
+
+  out.assetsOutstanding = await tx.assetAssignment.count({ where: { employeeId, returnedAt: null, asset: { companyId } } });
+  await writeAudit({ companyId, userId: actorUserId, action: "EMPLOYEE_EXIT_CLEANUP", entity: "Employee", entityId: employeeId, meta: { lastDay: iso(lastDay), ...out } }, tx);
+  return out;
 }
 
 // ---------- Settlement close ----------

@@ -1,6 +1,7 @@
 import type { SalaryComponent } from "./rules";
 import { minimumWageFor, ruleFor, type MinWagePayload } from "./statutory-rules";
 import { ruleSource } from "./payroll/statutory";
+import { DA_LIKE_CODES, isDaLike } from "./payroll/codes";
 
 /**
  * Minimum-wage check for a payslip.
@@ -31,8 +32,8 @@ import { ruleSource } from "./payroll/statutory";
  * (default false) makes such a payslip block completing and approving the run.
  */
 
-/** Salary component codes treated as dearness allowance for the comparison. */
-export const DA_LIKE_CODES = ["DA", "VDA"] as const;
+/** Salary component codes treated as dearness allowance (shared with PF wages: payroll/codes.ts). */
+export { DA_LIKE_CODES };
 
 /**
  * Both variants carry the same keys (the payslip view reads
@@ -72,7 +73,7 @@ const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 /** Basic plus DA-like earnings (FIXED or percent of basic), per month. */
 export function rateOfWages(basic: number, components: readonly SalaryComponent[]): number {
   const da = components
-    .filter((c) => c.type === "EARNING" && (DA_LIKE_CODES as readonly string[]).includes(c.code.trim().toUpperCase()))
+    .filter((c) => c.type === "EARNING" && isDaLike(c.code.trim()))
     .reduce((sum, c) => sum + (c.calcType === "FIXED" ? c.value : (basic * c.value) / 100), 0);
   return round2(basic + da);
 }

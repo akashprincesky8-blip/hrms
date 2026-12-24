@@ -1,6 +1,7 @@
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
-import { addCalendarDays, currentMonth, dateOnlyInTimeZone, monthEnd, monthStart } from "@/lib/utils";
+import { addCalendarDays, currentMonth, dateOnlyInTimeZone, minutesInTimeZone, monthEnd, monthStart } from "@/lib/utils";
+import { canCloseOpenCheckIn } from "@/lib/punch-window";
 import { remainingLate } from "@/lib/payroll-inputs";
 import { parsePagination, paginationMeta, validMonth } from "@/lib/validation";
 import { getCompanySettings } from "@/lib/attendance";
@@ -51,7 +52,7 @@ export const GET = handle(async (req: Request) => {
     include: { shiftType: true },
   }) : null;
   const now = new Date();
-  const openRecord = session.employeeId ? await db.attendanceRecord.findFirst({
+  const openCandidate = session.employeeId ? await db.attendanceRecord.findFirst({
     where: {
       companyId: session.companyId, employeeId: session.employeeId,
       date: { in: [today, addCalendarDays(today, -1)] },
@@ -60,6 +61,12 @@ export const GET = handle(async (req: Request) => {
     orderBy: { date: "desc" },
     include: { shiftType: true },
   }) : null;
+  // Offer OUT only for a check-in the server would still close: yesterday's
+  // record only for a night shift inside its grace window (punch-window.ts).
+  const openRecord = openCandidate && canCloseOpenCheckIn(
+    { date: openCandidate.date, checkInAt: openCandidate.checkInAt, checkOutAt: openCandidate.checkOutAt, shift: openCandidate.shiftType },
+    today, now, minutesInTimeZone(now, settings.timezone),
+  ) ? openCandidate : null;
   // Disciplinary suspension days in the month, in the same scope as the list:
   // the viewer's own (or the one filtered employee), or company-wide for ADMIN/HR.
   const suspension = await attendanceSuspensions(db, {

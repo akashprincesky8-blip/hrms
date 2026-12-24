@@ -1,29 +1,70 @@
 import {resolveTerms,employerCosts} from "@/lib/compensation";
 import { compensation, assertStatutoryEnabled, remainingLate } from "@/lib/payroll-inputs";
-import { Prisma, type OvertimeStatus } from "@prisma/client";
+import { Prisma, type OvertimeStatus, type StatutoryRule } from "@prisma/client";
 import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
 import { getCompanySettings } from "@/lib/attendance";
 import { payrollLockBlock } from "@/lib/attendance-lock";
-import { aggregateLateMonth, computePayroll, paidHalfDayFraction, pfWages, shiftWindow } from "@/lib/rules";
+import { aggregateLateMonth, computePayroll, maxDeductionPercent, paidHalfDayFraction, pfWages, shiftWindow, type TdsContext } from "@/lib/rules";
+import { NON_TAXABLE_LINES } from "@/lib/income-tax";
+import { parsePayload, scopeLabel, selectRule, type OtPayload } from "@/lib/statutory-rules";
 import { benefitDeductions } from "@/lib/benefits";
 import { canteenArrears, canteenDeductions } from "@/lib/canteen";
-import { allocateFines, FINE_STATUSES, loadDisciplinePolicy, loadFineCases, loadFineRefunds, loadSuspensions, subsistenceFor, type SuspensionDay } from "@/lib/discipline-pay";
+import { allocateFines, FINE_STATUSES, loadDisciplinePolicy, loadFineCases, loadFineRefunds, loadSuspensions, settledFineRecoveries, subsistenceFor, type SuspensionDay } from "@/lib/discipline-pay";
 import { checkMinimumWage, minWageBlocks, minWageWarning, type MinWageResult } from "@/lib/min-wage";
-import { attachHoldsToRun, heldPayslipIds } from "@/lib/salary-hold";
+import { attachHoldsToRun, heldPayslipIds, lockMonth } from "@/lib/salary-hold";
+import { requirePermission } from "@/lib/permissions";
+import { assertCompanyWide } from "@/lib/plant-scope";
 import { applyDueIncrements } from "@/lib/handlers/increment";
 import { loadPayrollCalendar, payrollDay } from "@/lib/payroll/calendar";
-import { earlierPeriodMonths, employeeStatutory, esiCoveredEarlier, loadStatutoryBook } from "@/lib/payroll/statutory";
+import { DEFAULT_ESI_CONTRIBUTION_PERIODS, earlierPeriodMonths, employeeStatutory, esiCoveredEarlier, loadStatutoryBook, ruleSource } from "@/lib/payroll/statutory";
 import { loadRunTax, tdsHook, type EmployeeTax } from "@/lib/payroll/tax";
 import { todayISO, addCalendarDays, currentMonth, monthEnd, monthStart, weekStart } from "@/lib/utils";
 import { dateOnlySchema, monthSchema } from "@/lib/validation";
 import { logError } from "@/lib/logger";
 import { z } from "zod";
 
-const runSchema = z.object({ month: monthSchema });
+/**
+ * `force` (ADMIN only, with `reason`) runs a month although the previous
+ * month has no calculated or approved run; the override is audited.
+ */
+const runSchema = z.object({ month: monthSchema, force: z.boolean().optional(), reason: z.string().trim().max(500).optional() });
+
+function previousMonthOf(month: string): string {
+  const [y, m] = month.split("-").map(Number);
+  return m === 1 ? `${y - 1}-12` : `${y}-${String(m - 1).padStart(2, "0")}`;
+}
+
+/** Roles that may hold payroll permissions; the permission check decides. */
+const PAYROLL_ROLES = ["ADMIN", "HR", "MANAGER", "EMPLOYEE"] as const;
 
 type AttendanceRow = { adjustedMinutes: number; appliedGraceMinutes: number | null; shiftType: { graceMinutes: number; workingDays: number; startTime?: string; endTime?: string; breakMinutes?: number } | null; employeeId: string; date: Date; status: string; lateMinutes: number; workedMinutes: number; otMinutes: number };
 type OtRow = { id: string; employeeId: string; date: Date; actualMinutes: number; payableMinutes: number | null; multiplier: unknown; status: string };
+
+/**
+ * Published overtime (OT) rules in force on the payroll month's last day, per
+ * plant state (a state rule beats a central one). The rule's rateMultiplier is
+ * the statutory overtime rate: payroll pays at least that multiple of the
+ * ordinary rate, and a higher company multiplier (holiday, week-off, night
+ * shift) still applies. Without a published rule the company OT multipliers
+ * apply exactly as before.
+ */
+function overtimeRules(rows: StatutoryRule[], on: Date) {
+  const cache = new Map<string, { rateMultiplier: number; source: string } | null>();
+  return (state: string | null) => {
+    const key = state ?? "";
+    if (cache.has(key)) return cache.get(key)!;
+    const row = selectRule(rows, { kind: "OT", state, on });
+    let resolved: { rateMultiplier: number; source: string } | null = null;
+    if (row) {
+      const payload = parsePayload("OT", row.payloadJson);
+      if (!payload.success) throw new ApiError(409, `Published ${scopeLabel(row.kind, row.state)} rule version ${row.version} has invalid values (${payload.message}); publish a corrected version`);
+      resolved = { rateMultiplier: (payload.data as OtPayload).rateMultiplier, source: ruleSource(row) };
+    }
+    cache.set(key, resolved);
+    return resolved;
+  };
+}
 
 const discardSchema = z.object({ reason: z.string().trim().min(10).max(500) });
 const MATERIALISED_STATUSES = ["ABSENT", "ON_LEAVE", "HALF_DAY"] as const;
@@ -92,7 +133,9 @@ async function discardCompleted(session: { companyId: string; sub: string }, run
 }
 
 export const DELETE = handle(async (req: Request) => {
-  const session = await requireAuth(["ADMIN", "HR"]);
+  const session = await requireAuth([...PAYROLL_ROLES]);
+  await requirePermission(session, "payroll.run", "COMPANY");
+  await assertCompanyWide(session, "Discarding a payroll run");
   const url = new URL(req.url);
   const id = url.searchParams.get("id");
   if (!id) return jsonError("Run id is required");
@@ -123,7 +166,9 @@ export const DELETE = handle(async (req: Request) => {
 });
 
 export const POST = handle(async (req: Request) => {
-  const session = await requireAuth(["ADMIN", "HR"]);
+  const session = await requireAuth([...PAYROLL_ROLES]);
+  await requirePermission(session, "payroll.run", "COMPANY");
+  await assertCompanyWide(session, "Payroll calculation");
   const parsed = runSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError("Month must be a valid YYYY-MM value");
   const month = parsed.data.month;
@@ -147,11 +192,38 @@ export const POST = handle(async (req: Request) => {
     if (deleted.count !== 1) return jsonError("Payroll run changed; reload and try again", 409);
   }
 
+  // Months are calculated in order: when the company has an earlier
+  // calculated or approved run and the previous calendar month had employees
+  // on the rolls, that previous month must be calculated (COMPLETED) or
+  // approved (LOCKED) too. The first run is free (failed or abandoned
+  // attempts do not count), and so is a month after one nobody was employed
+  // in. An administrator may override with a recorded reason (`force` +
+  // `reason`, audited).
+  const previous = previousMonthOf(month);
+  let sequenceOverride: { previous: string; previousStatus: string | null; reason: string } | null = null;
+  const earlierRun = await db.payrollRun.findFirst({ where: { companyId: session.companyId, month: { lt: month }, status: { in: ["COMPLETED", "LOCKED"] } }, select: { id: true } });
+  const activeInPrevious = earlierRun ? await db.employee.count({ where: {
+    companyId: session.companyId, dateOfJoining: { lte: monthEnd(previous) },
+    OR: [{ dateOfLeaving: null }, { dateOfLeaving: { gte: monthStart(previous) } }],
+  } }) : 0;
+  if (earlierRun && activeInPrevious > 0) {
+    const prior = await db.payrollRun.findUnique({ where: { companyId_month: { companyId: session.companyId, month: previous } }, select: { status: true } });
+    if (!prior || !["COMPLETED", "LOCKED"].includes(prior.status)) {
+      const state = prior ? `is ${prior.status}` : "has not been run";
+      if (!parsed.data.force) return jsonError(`Payroll for ${previous} ${state}; calculate the months in order (an administrator may override with a reason)`, 409);
+      if (session.role !== "ADMIN") return jsonError("Only an administrator can run payroll out of sequence", 403);
+      const reason = parsed.data.reason ?? "";
+      if (reason.length < 10) return jsonError("Give a reason of at least 10 characters for running payroll out of sequence");
+      sequenceOverride = { previous, previousStatus: prior?.status ?? null, reason };
+    }
+  }
+
   // Finish approved increments effective on or before the 1st of the month
   // (structure/designation onto EmployeeSalary) so the snapshot reads them.
   // Later-dated ones stay pending and cannot change this month's salary.
   await db.$transaction((tx) => applyDueIncrements(tx, session.companyId, monthStart(month), { force: true }), { timeout: 30_000 });
   const run = await db.payrollRun.create({ data: { companyId: session.companyId, month, status: "PROCESSING" } });
+  if (sequenceOverride) await db.auditLog.create({ data: { companyId: session.companyId, userId: session.sub, action: "PAYROLL_SEQUENCE_OVERRIDDEN", entity: "PayrollRun", entityId: run.id, metaJson: { month, ...sequenceOverride } } });
   const start = monthStart(month);
   const end = monthEnd(month);
   const lastDay = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate()));
@@ -160,7 +232,7 @@ export const POST = handle(async (req: Request) => {
     // Read settings and every input from one PostgreSQL snapshot. Period
     // guards prevent edits to attendance/leave/OT once PROCESSING is claimed.
     const { settings, employees, existingAttendance, overtime, leaves, dues, gatePasses, calendarData, book, esiContinuing, benefits, canteen, encashments, tax,
-      arrears, suspensions, fineCases, fineRefunds, discipline } = await db.$transaction(async (tx) => {
+      arrears, suspensions, fineCases, fineRefunds, discipline, otRuleRows } = await db.$transaction(async (tx) => {
       const settings = await getCompanySettings(session.companyId, tx);
       const company = await tx.company.findUniqueOrThrow({ where: { id: session.companyId }, select: { country: true } });
       if (company.country === "IN") {
@@ -222,19 +294,26 @@ export const POST = handle(async (req: Request) => {
       // Stage 3 inputs from the same snapshot: rotation/plant calendar,
       // published statutory rules (in force on the month's last day), benefit
       // premiums, canteen, approved in-service leave encashments and TDS.
-      const [calendarData, book, benefits, canteen, encashments, tax] = await Promise.all([
+      const [calendarData, book, benefits, canteen, encashments, tax, otRuleRows] = await Promise.all([
         loadPayrollCalendar(tx, session.companyId, employeeIds, start, lastDay),
         india ? loadStatutoryBook(tx, session.companyId, lastDay) : Promise.resolve(null),
         benefitDeductions(tx, session.companyId, start, lastDay),
         canteenDeductions(tx, session.companyId, start, lastDay),
+        // Not those linked to a full and final settlement: it pays them.
         tx.leaveEncashment.findMany({
-          where: { companyId: session.companyId, context: "IN_SERVICE", status: "APPROVED", payslipId: null },
+          where: { companyId: session.companyId, context: "IN_SERVICE", status: "APPROVED", payslipId: null, exitCaseId: null },
           select: { id: true, employeeId: true, amount: true, basisJson: true, updatedAt: true }, orderBy: { createdAt: "asc" },
         }),
         india && employeeIds.length ? loadRunTax(tx, session.companyId, month, employeeIds) : Promise.resolve(new Map<string, EmployeeTax>()),
+        india ? tx.statutoryRule.findMany({ where: { companyId: session.companyId, kind: "OT", status: "PUBLISHED", effectiveFrom: { lte: lastDay }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: lastDay } }] } }) : Promise.resolve([]),
       ]);
+      // ESI continuation: covered earlier in the contribution period. The
+      // published rule's periods, else the default ESI periods (settings or
+      // compensation-schedule rates).
       const esiRule = book?.rule("ESI", null);
-      const esiContinuing = esiRule ? await esiCoveredEarlier(tx, session.companyId, earlierPeriodMonths(esiRule.payload.contributionPeriods, month)) : new Set<string>();
+      const esiContinuing = india
+        ? await esiCoveredEarlier(tx, session.companyId, earlierPeriodMonths(esiRule?.payload.contributionPeriods ?? DEFAULT_ESI_CONTRIBUTION_PERIODS, month))
+        : new Set<string>();
       // Stage 6: canteen arrears of settled earlier months, disciplinary
       // suspensions and fines, and the company's discipline policy.
       const [arrears, suspensions, fineCases, fineRefunds, discipline] = await Promise.all([
@@ -245,7 +324,7 @@ export const POST = handle(async (req: Request) => {
         loadDisciplinePolicy(tx, session.companyId),
       ]);
       return { settings, employees, existingAttendance, overtime, leaves, dues, gatePasses, calendarData, book, esiContinuing, benefits, canteen, encashments, tax,
-        arrears, suspensions, fineCases, fineRefunds, discipline };
+        arrears, suspensions, fineCases, fineRefunds, discipline, otRuleRows };
     }, { isolationLevel: "RepeatableRead", timeout: 30_000 });
 
     // Never apply a salary to dates before its declared effective date. The
@@ -265,6 +344,16 @@ export const POST = handle(async (req: Request) => {
     if(dues.some(d=>d.date>=start&&!inRun.has(d.employeeId)))throw new ApiError(409,"Review outstanding advances for employees outside payroll");
     const allocatedDues: typeof dues = [];
     let deferredDues = 0;
+    // Per-employee inputs grouped once (not filtered per employee).
+    const groupBy = <T extends { employeeId: string }>(rows: T[]) => {
+      const out = new Map<string, T[]>();
+      for (const row of rows) { const list = out.get(row.employeeId); if (list) list.push(row); else out.set(row.employeeId, [row]); }
+      return out;
+    };
+    const duesByEmployee = groupBy(dues);
+    const passesByEmployee = groupBy(gatePasses);
+    const refundsByEmployee = groupBy(fineRefunds);
+    const deductionLimit = maxDeductionPercent(settings.payrollRules);
     const incomplete = existingAttendance.filter(r => !!r.checkInAt !== !!r.checkOutAt ||
       (["PRESENT", "LATE"].includes(r.status) && r.workedMinutes <= 0));
     if (incomplete.length) throw new ApiError(409, `Resolve ${incomplete.length} missing or incomplete punch(es) before payroll`);
@@ -343,6 +432,7 @@ export const POST = handle(async (req: Request) => {
     const encashmentLinks = new Map<string, string[]>();
     const warnings: string[] = [];
     const monthNumber = Number(month.slice(5, 7));
+    const otRuleFor = overtimeRules(otRuleRows, lastDay);
     const statutoryOn = lastDay.toISOString().slice(0, 10);
 
     // Approved in-service encashments due by this month (basisJson.payMonth,
@@ -380,7 +470,7 @@ export const POST = handle(async (req: Request) => {
       const structureComponents = components.map((c) => ({ ...c }));
       const version=employee.policies[0];
       if(version && version.expires<start)throw new ApiError(409,`Renew the expired compliance policy for ${employee.employeeCode}`);
-      const policy=version?resolveTerms(version.terms,settings.payrollRules,basic,components):null;
+      const policy=version?resolveTerms(version.terms,settings.payrollRules,basic):null;
       const records = attendanceByEmployee.get(employee.id) ?? [];
       const workDates = calendar.get(employee.id)!;
       const holidayDates = holidaysOf.get(employee.id) ?? new Set<string>();
@@ -436,10 +526,16 @@ export const POST = handle(async (req: Request) => {
       const lopDays = fullExpected > 0
         ? Math.round((unpaidActualDays * settings.payrollRules.workingDaysPerMonth / fullExpected) * 100) / 100
         : 0;
+      // Loss of pay is costed from the unpaid share directly; lopDays (rounded
+      // to 2 places) is what the payslip shows.
+      const lopFraction = fullExpected > 0 ? Math.min(1, unpaidActualDays / fullExpected) : 0;
 
       const effectiveLate = payableRecords.map((row) => remainingLate(row, settings.lateRules.graceMinutes));
       const late = aggregateLateMonth(effectiveLate, settings.lateRules, gross / settings.payrollRules.workingDaysPerMonth);
 
+      const state = employee.location?.state?.trim().toUpperCase() || null;
+      const otRule = otRuleFor(state);
+      const otRate = (multiplier: number) => otRule ? Math.max(multiplier, otRule.rateMultiplier) : multiplier;
       const logs = otByEmployee.get(employee.id) ?? [];
       let monthUsed = 0;
       const weekUsed = new Map<string, number>();
@@ -479,13 +575,14 @@ export const POST = handle(async (req: Request) => {
         workedOt.set(dayKey, (workedOt.get(dayKey) ?? 0) - minutes);
         monthUsed += minutes;
         weekUsed.set(weekKey, usedWeek + minutes);
-        buckets.push({ minutes, multiplier: Number(log.multiplier) });
+        buckets.push({ minutes, multiplier: otRate(Number(log.multiplier)) });
         paidLogs.push({ id: log.id, minutes });
       }
       paidOtByEmployee.set(employee.id, paidLogs);
 
-      const unpaidMinutes = gatePasses.filter(p=>p.employeeId===employee.id&&!p.paid&&workDates.has(p.date.toISOString().slice(0,10))).reduce((s,p)=>{
-        const row=payableRecords.find(r=>r.date.getTime()===p.date.getTime());
+      const recordOn = new Map(payableRecords.map((r) => [r.date.getTime(), r]));
+      const unpaidMinutes = (passesByEmployee.get(employee.id) ?? []).filter(p=>!p.paid&&workDates.has(p.date.toISOString().slice(0,10))).reduce((s,p)=>{
+        const row=recordOn.get(p.date.getTime());
         if(!row || !["PRESENT","LATE"].includes(row.status)) throw new ApiError(409,`Reconcile overlapping absence and unpaid pass for ${employee.employeeCode}`);
         return s+p.minutes;
       },0);
@@ -495,8 +592,14 @@ export const POST = handle(async (req: Request) => {
       // Statutory terms: a published rule (central PF/ESI; PT/LWF/minimum wage
       // of the plant's state) wins over the compensation schedule and the
       // company settings; the source of each is recorded on the payslip.
-      const state = employee.location?.state?.trim().toUpperCase() || null;
-      const stat = book ? employeeStatutory(book, { state, gender: employee.gender, month: monthNumber, baseSource: version ? `policy:${version.id}` : "company settings", esiContinuing: esiContinuing.has(employee.id) }) : null;
+      const stat = book ? employeeStatutory(book, {
+        state, gender: employee.gender, month: monthNumber, baseSource: version ? `policy:${version.id}` : "company settings", esiContinuing: esiContinuing.has(employee.id),
+        employee: { pfApplicable: employee.pfApplicable, epsEligible: employee.epsEligible, higherPensionOpted: employee.higherPensionOpted, ptExempt: employee.ptExempt, dateOfBirth: employee.dateOfBirth },
+        monthStart: start, monthEnd: lastDay,
+      }) : null;
+      if (stat) slipWarnings.push(...stat.warnings);
+      // Labour welfare fund only under a published LWF rule of the plant's state.
+      if (policy?.lwfWarning && !stat?.employer.lwfRule) slipWarnings.push(policy.lwfWarning);
       // Minimum wage (India, published rules only): basic + DA of the salary
       // structure for the paid days against the notified rate; see min-wage.ts.
       const minWage: MinWageResult | null = stat ? checkMinimumWage({
@@ -520,53 +623,75 @@ export const POST = handle(async (req: Request) => {
       const encashed = encashByEmployee.get(employee.id) ?? [];
       const encashTotal = Math.round(encashed.reduce((sum, row) => sum + row.amount, 0) * 100) / 100;
       const nonWageEarnings = encashTotal > 0 ? [{ code: "LEAVE_ENC", name: "Leave encashment", amount: encashTotal }] : [];
-      const tds = tax.size ? tdsHook(employeeTax, month, gross) : undefined;
+      // Taxable salary leaves out NON_TAXABLE_LINES, as payslipTaxableGross does
+      // for the year to date: loss of pay is already out of ctx.taxableGross and
+      // fine refunds are added after the calculation, so the late-arrival and
+      // gate-pass deductions are what is left to take off.
+      const linesInContext: Partial<Record<(typeof NON_TAXABLE_LINES)[number], number>> = { LATE: late.deductionAmount, GATE: passCharge };
+      const nonTaxable = NON_TAXABLE_LINES.reduce((sum, code) => sum + (linesInContext[code] ?? 0), 0);
+      const engineTds = tax.size ? tdsHook(employeeTax, month, gross) : undefined;
+      const tds = engineTds && ((ctx: TdsContext) => engineTds({ ...ctx, taxableGross: Math.max(0, Math.round((ctx.taxableGross - nonTaxable) * 100) / 100) }));
       const calculate = (lines: typeof components) => computePayroll({
-        basic, gross, components: lines, presentDays, paidLeaveDays, lopDays,
-        otMinutes: monthUsed, otMultiplier: settings.otRules.weekdayMultiplier, otBuckets: buckets,
+        basic, gross, components: lines, presentDays, paidLeaveDays, lopDays, lopFraction,
+        otMinutes: monthUsed, otMultiplier: otRate(settings.otRules.weekdayMultiplier), otBuckets: buckets,
         lateDeduction: late.deductionAmount, rules: policy?.rules??settings.payrollRules,
         ...(stat ? { statutory: stat.input } : {}), ...(nonWageEarnings.length ? { nonWageEarnings } : {}), ...(tds ? { tds } : {}),
       });
       // Optional deductions are taken whole, in order, while they fit in this
-      // month's pay: benefit premiums, canteen, then advance dues oldest first.
-      // A due that does not fit waits for the next run or the F&F settlement;
-      // a premium or canteen bill that does not fit is not deducted, is
-      // recorded as a warning, and its canteen entries stay unbilled.
-      const employeeDues = dues.filter(d=>d.employeeId===employee.id);
+      // month's pay and within the company's deduction limit
+      // (payrollRules.maxDeductionPercent, default 50% of the month's wages
+      // after LOP; statutory, late and gate-pass deductions count towards it
+      // but are never deferred): benefit premiums, canteen, canteen arrears,
+      // fines, then advance dues oldest first. A due that does not fit waits
+      // for the next run or the F&F settlement; a premium or canteen bill that
+      // does not fit is not deducted, is recorded as a warning, and its
+      // canteen entries stay unbilled.
+      const employeeDues = duesByEmployee.get(employee.id) ?? [];
       const benefitLines = benefits.get(employee.id) ?? [];
       const canteenEntry = canteen.get(employee.id);
       const canteenOld = arrears.get(employee.id);
       const employeeFines = fineCases.get(employee.id) ?? [];
       const optional = employeeDues.length || benefitLines.some((line) => line.amount > 0) || (canteenEntry?.amount ?? 0) > 0 || (canteenOld?.amount ?? 0) > 0 || employeeFines.length;
       const trial = optional ? calculate([...components, ...gateLine]) : null;
-      let headroom = trial ? Math.round((trial.grossEarnings - trial.totalDeductions) * 100) : 0;
+      // netRoom: pay left (net >= 0); headroom: also within the deduction limit.
+      let netRoom = trial ? Math.round((trial.grossEarnings - trial.totalDeductions) * 100) : 0;
+      let headroom = netRoom;
+      if (trial) {
+        const trialLop = trial.lines.find((l) => l.code === "LOP")?.amount ?? 0;
+        const limitPaise = Math.floor(Math.round((trial.grossEarnings - trialLop) * 100) * deductionLimit / 100);
+        headroom = Math.max(0, Math.min(netRoom, limitPaise - Math.round((trial.totalDeductions - trialLop) * 100)));
+      }
+      const take = (paise: number) => { headroom -= paise; netRoom -= paise; };
+      const noRoom = (paise: number) => paise <= netRoom
+        ? `it would take this month's deductions above the ${deductionLimit}% limit of wages`
+        : "it does not fit in this month's pay";
       const employerBenefits: { code: string; name: string; enrolmentId: string; employee: number; employer: number; deducted: boolean }[] = [];
       for (const line of benefitLines) {
         const paise = Math.round(line.amount * 100);
         const fits = paise > 0 && paise <= headroom;
         if (fits) {
-          headroom -= paise;
+          take(paise);
           components.push({ code: line.code, name: line.name, value: paise / 100, type: "DEDUCTION", calcType: "FIXED" });
-        } else if (paise > 0) slipWarnings.push(`${line.name} premium of ${line.amount} not deducted: it does not fit in this month's pay`);
+        } else if (paise > 0) slipWarnings.push(`${line.name} premium of ${line.amount} not deducted: ${noRoom(paise)}`);
         employerBenefits.push({ code: line.code, name: line.name, enrolmentId: line.enrolmentId, employee: fits ? line.amount : 0, employer: line.employerAmount, deducted: fits });
       }
       if (canteenEntry && canteenEntry.amount > 0) {
         const paise = Math.round(canteenEntry.amount * 100);
         if (paise <= headroom) {
-          headroom -= paise;
+          take(paise);
           components.push({ code: "CANTEEN", name: "Canteen", value: paise / 100, type: "DEDUCTION", calcType: "FIXED" });
           canteenLinks.set(employee.id, canteenEntry.entryIds);
-        } else slipWarnings.push(`Canteen of ${canteenEntry.amount} not deducted: it does not fit in this month's pay; the entries stay unbilled`);
+        } else slipWarnings.push(`Canteen of ${canteenEntry.amount} not deducted: ${noRoom(paise)}; the entries stay unbilled`);
       }
       // Unbilled canteen rows of earlier, settled months (canteenArrears).
       if (canteenOld && canteenOld.amount > 0) {
         const paise = Math.round(canteenOld.amount * 100);
         const months = canteenOld.months.join(", ");
         if (paise <= headroom) {
-          headroom -= paise;
+          take(paise);
           components.push({ code: "CANTEEN_ARREARS", name: `Canteen arrears (${months})`, value: paise / 100, type: "DEDUCTION", calcType: "FIXED" });
           canteenLinks.set(employee.id, [...(canteenLinks.get(employee.id) ?? []), ...canteenOld.entryIds]);
-        } else slipWarnings.push(`Canteen arrears of ${canteenOld.amount} (${months}) not deducted: they do not fit in this month's pay; the entries stay unbilled`);
+        } else slipWarnings.push(`Canteen arrears of ${canteenOld.amount} (${months}) not deducted: ${paise <= netRoom ? `they would take this month's deductions above the ${deductionLimit}% limit of wages` : "they do not fit in this month's pay"}; the entries stay unbilled`);
       }
       // Disciplinary fines: instalments up to the policy cap of this wage
       // period's wages (after LOP, without leave encashment) and what pay is left.
@@ -577,7 +702,7 @@ export const POST = handle(async (req: Request) => {
         slipWarnings.push(...allocation.warnings);
         for (const fine of allocation.recoveries) {
           const paise = Math.round(fine.amount * 100);
-          headroom -= paise;
+          take(paise);
           components.push({ code: "FINE", name: `Fine recovery: case ${fine.caseNo}`, value: fine.amount, type: "DEDUCTION", calcType: "FIXED" });
           fineRecoveries.push(fine);
         }
@@ -586,13 +711,18 @@ export const POST = handle(async (req: Request) => {
       if (encashed.length) encashmentLinks.set(employee.id, encashed.map((row) => row.id));
       let recoveryPaise = 0;
       const recovered: typeof dues = [];
+      let deferReason = "";
       for (const due of employeeDues) {
         const paise = Math.round(Number(due.amount) * 100);
-        if (paise > headroom) break;
-        headroom -= paise; recoveryPaise += paise; recovered.push(due);
+        if (paise > headroom) { deferReason = noRoom(paise); break; }
+        take(paise); recoveryPaise += paise; recovered.push(due);
       }
       allocatedDues.push(...recovered);
       deferredDues += employeeDues.length - recovered.length;
+      if (recovered.length < employeeDues.length) {
+        const left = employeeDues.slice(recovered.length).reduce((sum, due) => sum + Math.round(Number(due.amount) * 100), 0) / 100;
+        slipWarnings.push(`Salary advance recovery of ${left.toFixed(2)} (${employeeDues.length - recovered.length} instalment(s)) deferred to a later month: ${deferReason}`);
+      }
       if(recoveryPaise)components.push({code:"ADVANCE",name:"Salary advance recovery",value:recoveryPaise/100,type:"DEDUCTION",calcType:"FIXED"});
       components.push(...gateLine);
       const result = calculate(components);
@@ -601,7 +731,7 @@ export const POST = handle(async (req: Request) => {
       // calculation: not wages for PF/ESI/PT/LWF, not taxable income (the fine
       // never reduced taxable pay), and not limited by the fine cap.
       let refundTotal = 0;
-      for (const refund of fineRefunds.filter((row) => row.employeeId === employee.id)) {
+      for (const refund of refundsByEmployee.get(employee.id) ?? []) {
         result.lines.push({ code: "FINE_REFUND", name: `Fine refund: case ${refund.caseNo} (appeal)`, type: "EARNING", amount: refund.amount });
         refundTotal = Math.round((refundTotal + refund.amount) * 100) / 100;
         // Stored as a negative recovery (amount < 0), on the slip and in FineRecovery.
@@ -615,11 +745,13 @@ export const POST = handle(async (req: Request) => {
       // Wages after LOP, without one-off non-wage earnings (leave encashment, fine refunds).
       const earnedGross=Math.max(0,result.grossEarnings-encashTotal-refundTotal-(result.lines.find(l=>l.code==="LOP")?.amount??0));
       const pfBase=pfWages(basic,components);
+      // Employer LWF follows the published rule only (none without one).
       const overrides = {
         nonWage: encashTotal,
-        ...(stat ? { pf: stat.employer.pf, esi: stat.employer.esi, ptFromRule: stat.employer.ptFromRule, ...(stat.employer.lwfRule ? { welfareEmployer: result.statutory?.lwfEmployer ?? 0 } : {}) } : {}),
+        ...(stat ? { pf: stat.employer.pf, esi: stat.employer.esi, esiContinuing: stat.employer.esiContinuing, pfMember: stat.employer.pfMember, ptFromRule: stat.employer.ptFromRule,
+          welfareEmployer: stat.employer.lwfRule ? result.statutory?.lwfEmployer ?? 0 : 0 } : {}),
       };
-      const cost=policy?employerCosts(policy.t,pfBase,gross,pfBase*Math.max(0,1-lopDays/settings.payrollRules.workingDaysPerMonth),earnedGross,result.otPay,overrides):null;
+      const cost=policy?employerCosts(policy.t,pfBase,gross,pfBase*Math.max(0,1-lopFraction),earnedGross,overrides):null;
       const statutory = result.statutory ? {
         ...result.statutory, on: statutoryOn, state,
         rateSource: { ...result.statutory.rateSource, minWage: minWage?.checked ? minWage.source : minWage?.source ? `not checked (${minWage.source})` : "no published rule" },
@@ -638,7 +770,8 @@ export const POST = handle(async (req: Request) => {
         componentsJson: { ...result, ...(statutory ? { statutory } : {}), cost, policyId:version?.id??null,
           ...(employerBenefits.length ? { employerBenefits } : {}), ...(slipWarnings.length ? { warnings: slipWarnings } : {}),
           ...(minWage ? { minWage } : {}), ...(suspension ? { suspension } : {}), ...(fineRecoveries.length ? { fineRecoveries } : {}),
-          inputs: { contractorId:employee.contractorMonths[0]?.contractorId ?? null, employeeCode: employee.employeeCode, basic, components, workDates: [...workDates], effectiveLate, buckets, advanceDueIds: recovered.map(d=>d.id), advanceDuesDeferred: employeeDues.length - recovered.length,
+          inputs: { contractorId:employee.contractorMonths[0]?.contractorId ?? null, employeeCode: employee.employeeCode, basic, components, workDates: [...workDates], effectiveLate, buckets,
+            ...(otRule && buckets.length ? { otRule } : {}), advanceDueIds: recovered.map(d=>d.id), advanceDuesDeferred: employeeDues.length - recovered.length,
             ...(canteenLinks.has(employee.id) ? { canteenEntryIds: canteenLinks.get(employee.id) } : {}),
             ...(canteenOld && canteenLinks.get(employee.id)?.includes(canteenOld.entryIds[0]) ? { canteenArrearsEntryIds: canteenOld.entryIds } : {}),
             ...(encashed.length ? { leaveEncashmentIds: encashed.map((row) => row.id) } : {}) } } as unknown as Prisma.InputJsonObject,
@@ -674,7 +807,7 @@ export const POST = handle(async (req: Request) => {
       if (canteenIds.length) {
         const linked = await tx.$executeRaw`UPDATE "CanteenConsumption" c SET "payslipId" = p.id
           FROM "Payslip" p WHERE p."payrollRunId" = ${run.id} AND p."employeeId" = c."employeeId"
-            AND c.id = ANY(${canteenIds}::text[]) AND c."companyId" = ${session.companyId} AND c."payslipId" IS NULL`;
+            AND c.id = ANY(${canteenIds}::text[]) AND c."companyId" = ${session.companyId} AND c."payslipId" IS NULL AND c."exitCaseId" IS NULL`;
         if (linked !== canteenIds.length) throw new ApiError(409, "Canteen entries changed while payroll was calculating; calculate again");
       }
       // Fine instalments: re-check each case under a row lock against what
@@ -688,8 +821,9 @@ export const POST = handle(async (req: Request) => {
           SELECT c.id, c."fineAmount", c.action::text AS action, c.status::text AS status,
             (SELECT count(*)::int FROM "DisciplinaryAppeal" a WHERE a."caseId" = c.id AND a.status = 'PENDING') AS "pendingAppeals"
           FROM "DisciplinaryCase" c WHERE c.id = ANY(${caseIds}::text[]) AND c."companyId" = ${session.companyId} FOR UPDATE OF c`;
+        // Earlier = other calculated or approved runs, plus full and final settlements not rejected.
         const before = await tx.fineRecovery.groupBy({ by: ["caseId"], _sum: { amount: true },
-          where: { caseId: { in: caseIds }, payslip: { payrollRun: { status: { in: ["COMPLETED", "LOCKED"] }, id: { not: run.id } } } } });
+          where: { caseId: { in: caseIds }, ...settledFineRecoveries(run.id) } });
         for (const kase of caseIds.map((id) => cases.find((row) => row.id === id))) {
           const now = fineRows.filter((row) => row.caseId === kase?.id).reduce((sum, row) => sum + Math.round(row.amount * 100), 0);
           const earlier = Math.round(Number(before.find((row) => row.caseId === kase?.id)?._sum.amount ?? 0) * 100);
@@ -707,7 +841,7 @@ export const POST = handle(async (req: Request) => {
         const applied = await tx.$executeRaw`UPDATE "LeaveEncashment" e SET "payslipId" = p.id, status = 'APPLIED', "updatedAt" = now()
           FROM "Payslip" p WHERE p."payrollRunId" = ${run.id} AND p."employeeId" = e."employeeId"
             AND e.id = ANY(${encashmentIds}::text[]) AND e."companyId" = ${session.companyId}
-            AND e.context = 'IN_SERVICE' AND e.status = 'APPROVED' AND e."payslipId" IS NULL`;
+            AND e.context = 'IN_SERVICE' AND e.status = 'APPROVED' AND e."payslipId" IS NULL AND e."exitCaseId" IS NULL`;
         if (applied !== encashmentIds.length) throw new ApiError(409, "Leave encashments changed while payroll was calculating; calculate again");
       }
       const holdsAttached = await attachHoldsToRun(tx, session.companyId, month, payslips);
@@ -768,12 +902,21 @@ const transition = z.discriminatedUnion('action', [
 
 /** COMPLETED means calculation complete, not approved or paid. */
 export const PATCH = handle(async (req: Request) => {
-  const session = await requireAuth(['ADMIN']);
+  const session = await requireAuth([...PAYROLL_ROLES]);
   const parsed = transition.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError('Provide a valid run and decision or payment reference');
   const input = parsed.data;
+  await requirePermission(session, input.action === 'approve' ? 'payroll.approve' : 'payroll.pay', 'COMPANY');
+  await assertCompanyWide(session, input.action === 'approve' ? 'Payroll approval' : 'Recording salary payment');
   const companyId = session.companyId;
   const held = await db.$transaction(async tx => {
+    if (input.action === 'record-payment') {
+      // Same lock as salary holds (salary-hold.ts) before the payment is
+      // recorded and heldPayslipIds read: a hold requested meanwhile either
+      // commits first and is held out of the batch, or sees the month paid.
+      const target = await tx.payrollRun.findFirst({ where: { id: input.id, companyId }, select: { month: true } });
+      if (target) await lockMonth(tx, companyId, target.month);
+    }
     const where = { id: input.id, companyId, paidAt: null };
     const now = new Date();
     if(input.action==="approve"&&process.env.NODE_ENV==="production"){

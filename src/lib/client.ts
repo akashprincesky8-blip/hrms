@@ -1,3 +1,55 @@
+/**
+ * Where to go after sign-in: only a same-origin path, never back to /login.
+ * Parsing against the current origin (rather than string checks) also
+ * rejects `//evil.com`, `/\\evil.com`, `/%5Cevil.com` once decoded by the
+ * browser, `javascript:` and absolute URLs to another host. Returns null
+ * when the value is not safe.
+ */
+export function safeNextPath(next: string | null | undefined, origin: string): string | null {
+  if (!next || !next.startsWith("/") || next.startsWith("//") || next.includes("\\")) return null;
+  let decoded = next;
+  try {
+    decoded = decodeURIComponent(next);
+  } catch {
+    return null;
+  }
+  if (decoded.startsWith("//") || decoded.includes("\\")) return null;
+  let url: URL;
+  try {
+    url = new URL(next, origin);
+  } catch {
+    return null;
+  }
+  if (url.origin !== new URL(origin).origin) return null;
+  if (url.pathname === "/login" || url.pathname.startsWith("/login/")) return null;
+  return `${url.pathname}${url.search}${url.hash}`;
+}
+
+/** Pages and APIs that handle their own sign-in, so a 401 there is an answer, not an expired session. */
+const SELF_AUTH_PAGES = ["/login", "/platform", "/clock", "/attendance-app", "/change-password"];
+const SELF_AUTH_APIS = ["/api/auth/", "/api/platform/", "/api/attendance/terminal", "/api/attendance/sheet"];
+
+const under = (path: string, prefix: string) => prefix.endsWith("/") ? path.startsWith(prefix) : path === prefix || path.startsWith(`${prefix}/`);
+
+/**
+ * The /login URL to send a signed-out user to after an API call answered
+ * 401, or null when that page/API manages sign-in itself.
+ */
+export function expiredSessionRedirect(apiUrl: string, location: { pathname: string; search: string; origin: string }): string | null {
+  let apiPath: string;
+  try {
+    apiPath = new URL(apiUrl, location.origin).pathname;
+  } catch {
+    return null;
+  }
+  if (SELF_AUTH_APIS.some((prefix) => under(apiPath, prefix))) return null;
+  if (SELF_AUTH_PAGES.some((prefix) => under(location.pathname, prefix))) return null;
+  const next = safeNextPath(`${location.pathname}${location.search}`, location.origin) ?? "/dashboard";
+  return `/login?expired=1&next=${encodeURIComponent(next)}`;
+}
+
+let redirecting = false;
+
 export async function api<T = unknown>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -10,6 +62,14 @@ export async function api<T = unknown>(url: string, init?: RequestInit): Promise
       message = data.error || message;
     } catch {
       /* ignore */
+    }
+    if (res.status === 401 && typeof window !== "undefined") {
+      // The session expired or was revoked: go to sign-in once, then come back.
+      const target = expiredSessionRedirect(url, window.location);
+      if (target && !redirecting) {
+        redirecting = true;
+        window.location.assign(target);
+      }
     }
     throw new Error(message);
   }

@@ -29,7 +29,7 @@ export const GET = handle(async () => {
   ]);
   return Response.json({
     viewer: { userId: session.sub, role: session.role },
-    waiting: waiting.map((request) => ({ ...summary(request), onBehalfOf: request.onBehalfOf })),
+    waiting: waiting.map((request) => ({ ...summary(request), onBehalfOf: request.onBehalfOf, fallback: request.fallback ?? null })),
     mine: mine.map(summary),
     people,
     modules: APPROVAL_MODULE_LIST,

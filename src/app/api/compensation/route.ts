@@ -5,6 +5,8 @@ import { ApiError, handle, jsonError, requireAuth } from "@/lib/api";
 import { monthSchema } from "@/lib/validation";
 import { monthStart } from "@/lib/utils";
 import { policyTerms } from "@/lib/compensation";
+import { requirePermission } from "@/lib/permissions";
+import { allOf, approverEmployeeWhere } from "@/lib/plant-scope";
 const change = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("propose"),
@@ -26,10 +28,17 @@ function authorized(sub: string) {
     .map((s) => s.trim())
     .includes(sub);
 }
+/**
+ * Compensation schedules hold pay terms: listing needs employees.pay.view and
+ * proposing compensation.manage (defaults ADMIN and HR). A user limited to
+ * some plants sees and acts on employees of those plants only.
+ */
 export const GET = handle(async () => {
-  const { sub, role, companyId } = await requireAuth(["HR", "ADMIN"]);
+  const session = await requireAuth(["HR", "ADMIN"]);
+  const { sub, role, companyId } = session;
+  await requirePermission(session, "employees.pay.view");
   const rows = await db.compensationPolicy.findMany({
-    where: { employee: { companyId } },
+    where: { employee: allOf({ companyId }, await approverEmployeeWhere(session)) },
     orderBy: { createdAt: "desc" },
     include: {
       employee: {
@@ -44,16 +53,16 @@ export const GET = handle(async () => {
   });
 });
 export const POST = handle(async (req) => {
-  const { sub, role, employeeId, companyId } = await requireAuth([
-    "HR",
-    "ADMIN",
-  ]);
+  const session = await requireAuth(["HR", "ADMIN"]);
+  const { sub, role, employeeId, companyId } = session;
+  const plantWhere = await approverEmployeeWhere(session);
   const parsed = change.safeParse(await req.json().catch(() => null));
   if (!parsed.success)
     return jsonError(
       `Invalid policy: ${parsed.error.issues[0].path.join(".")} — ${parsed.error.issues[0].message}`,
     );
   const d = parsed.data;
+  if (d.action === "propose") await requirePermission(session, "compensation.manage");
   if (d.action === "review" && (role !== "ADMIN" || !authorized(sub))) {
     await writeAudit({
       companyId,
@@ -76,11 +85,11 @@ export const POST = handle(async (req) => {
         )
           throw new ApiError(400, "Select a valid period up to one year");
         const employee = await tx.employee.findFirst({
-          where: {
+          where: allOf({
             companyId,
             employeeCode: d.code,
             company: { country: "IN" },
-          },
+          }, plantWhere),
         });
         if (!employee)
           throw new ApiError(404, "Select an employee of an Indian entity");
@@ -98,7 +107,7 @@ export const POST = handle(async (req) => {
       } else {
         id = d.id;
         const row = await tx.compensationPolicy.findFirst({
-          where: { id, status: "PENDING", employee: { companyId } },
+          where: { id, status: "PENDING", employee: allOf({ companyId }, plantWhere) },
         });
         if (!row || row.proposedBy === sub || row.employeeId === employeeId)
           throw new ApiError(

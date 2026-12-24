@@ -13,7 +13,7 @@ beforeEach(() => {
   findEmployee = vi.fn().mockResolvedValue(employee);
   findSalary = vi.fn().mockResolvedValue(salary());
   findRevision = vi.fn().mockResolvedValue(null);
-  tx = { employee:{findFirst:findEmployee},employeeSalary:{findUnique:findSalary},salaryRevision:{findFirst:findRevision} } as unknown as Prisma.TransactionClient;
+  tx = { employee:{findFirst:findEmployee},employeeSalary:{findUnique:findSalary},salaryRevision:{findFirst:findRevision},statutoryRule:{findMany:vi.fn().mockResolvedValue([])} } as unknown as Prisma.TransactionClient;
 });
 afterEach(() => vi.unstubAllEnvs());
 

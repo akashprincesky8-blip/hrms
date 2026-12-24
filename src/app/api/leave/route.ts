@@ -1,85 +1,112 @@
-import { teamScope, leaveCalendar } from "@/lib/workforce";
+import { leaveCalendar } from "@/lib/workforce";
 import { z } from "zod";
+import type { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { getCompanySettings, isRangeInLockedPayroll, PAYROLL_LOCKED_MESSAGE } from "@/lib/attendance";
 import { dateOnlySchema } from "@/lib/validation";
-import { parseDateOnly, todayISO } from "@/lib/utils";
-import { resolveOpeningBalance, type PriorBalanceLike } from "@/lib/leave";
+import { dateOnlyInTimeZone, parseDateOnly } from "@/lib/utils";
+import {
+  availableOf, balanceRowsByYear, chargeableLeaveDays, ensureLeaveBalance, firstAccrualYear,
+  leaveTypeTerms, recomputeCarryForward, resolveOpeningBalance, syncedEntitled,
+} from "@/lib/leave";
 import { notifyRequestApprovers } from "@/lib/notify";
+import { permissionScope, requirePermission } from "@/lib/permissions";
+import { allOf, approverEmployeeWhere, scopedEmployeeWhere } from "@/lib/plant-scope";
+import { withTxRetry } from "@/lib/tx-retry";
 
-export const GET = handle(async () => {
+/** Pending approvals are listed in full up to this many (the count is always exact). */
+const PENDING_LIMIT = 1000;
+const DEFAULT_PAGE_SIZE = 50;
+
+const requestInclude = {
+  employee: { select: { firstName: true, lastName: true, employeeCode: true } },
+  leaveType: true,
+} as const;
+
+/**
+ * GET /api/leave — the viewer's balances, their leave history (paginated
+ * with ?page=&pageSize=) and, for approvers, every pending request they may
+ * decide. Approvers see requests of the employees their leave.approve scope
+ * covers (managers: their team), narrowed to their plants; their own
+ * requests are always listed.
+ */
+export const GET = handle(async (req: Request) => {
   const session = await requireAuth();
-  const isApprover = ["ADMIN", "HR", "MANAGER"].includes(session.role);
+  const approveScope = await permissionScope(session, "leave.approve");
+  const isApprover = approveScope !== "NONE";
   const settings = await getCompanySettings(session.companyId);
-  const year = Number(todayISO(new Date(), settings.timezone).slice(0, 4));
+  const today = dateOnlyInTimeZone(new Date(), settings.timezone);
+  const year = today.getUTCFullYear();
+  const url = new URL(req.url);
+  const page = Math.max(1, Math.floor(Number(url.searchParams.get("page")) || 1));
+  const pageSize = Math.min(200, Math.max(1, Math.floor(Number(url.searchParams.get("pageSize")) || DEFAULT_PAGE_SIZE)));
+  const me = session.employeeId ?? "";
 
-  const [leaveTypes, balances, requests] = await Promise.all([
+  const scopedEmployees: Prisma.EmployeeWhereInput | null = isApprover
+    ? { companyId: session.companyId, ...allOf(await approverEmployeeWhere(session), await scopedEmployeeWhere(session, approveScope)) }
+    : null;
+  const historyWhere: Prisma.LeaveRequestWhereInput = scopedEmployees
+    ? { OR: [{ employeeId: me, employee: { companyId: session.companyId } }, { employee: scopedEmployees }] }
+    : { employeeId: me, employee: { companyId: session.companyId } };
+  const pendingWhere: Prisma.LeaveRequestWhereInput = scopedEmployees
+    ? { status: "PENDING", employee: scopedEmployees, ...(me ? { employeeId: { not: me } } : {}) }
+    : { id: { in: [] } };
+
+  const [leaveTypes, balances, requests, total, pending, pendingCount, credits] = await Promise.all([
     db.leaveType.findMany({ where: { companyId: session.companyId }, orderBy: { code: "asc" } }),
     session.employeeId ? db.leaveBalance.findMany({
       where: { employeeId: session.employeeId, year }, include: { leaveType: true },
     }) : Promise.resolve([]),
-    db.leaveRequest.findMany({
-      where: isApprover ? { employee: { companyId: session.companyId, AND: teamScope(session) } } : { employeeId: session.employeeId ?? "" },
-      include: {
-        employee: { select: { firstName: true, lastName: true, employeeCode: true } },
-        leaveType: true,
-      },
-      orderBy: { createdAt: "desc" }, take: 200,
-    }),
+    db.leaveRequest.findMany({ where: historyWhere, include: requestInclude, orderBy: [{ createdAt: "desc" }, { id: "desc" }], skip: (page - 1) * pageSize, take: pageSize }),
+    db.leaveRequest.count({ where: historyWhere }),
+    isApprover ? db.leaveRequest.findMany({ where: pendingWhere, include: requestInclude, orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: PENDING_LIMIT }) : Promise.resolve([]),
+    isApprover ? db.leaveRequest.count({ where: pendingWhere }) : Promise.resolve(0),
+    session.employeeId ? db.compOffCredit.findMany({
+      where: { companyId: session.companyId, employeeId: session.employeeId, expiresOn: { gte: today } },
+      orderBy: [{ expiresOn: "asc" }, { earnedOn: "asc" }], take: 50,
+    }) : Promise.resolve([]),
   ]);
 
-  // A balance row is only written on the first application of the year, so
-  // show every other leave type with the opening balance it would get.
-  let allBalances: unknown[] = balances;
+  const employee = session.employeeId
+    ? await db.employee.findUnique({ where: { id: session.employeeId }, select: { dateOfJoining: true, createdAt: true } })
+    : null;
+  const doj = employee?.dateOfJoining ?? new Date(Date.UTC(year, 0, 1));
+  // MONTHLY types show what has accrued so far, even before the stored row catches up.
+  const stored = balances.map((b) => ({ ...b, entitled: String(syncedEntitled(leaveTypeTerms(b.leaveType), year, doj, Number(b.entitled), today)) }));
+
+  // A balance row is only written on the first application of the year (or
+  // by the leave-year-end job), so show every other leave type with the
+  // opening balance it would get.
+  let allBalances: unknown[] = stored;
   const missing = leaveTypes.filter((type) => !balances.some((b) => b.leaveTypeId === type.id));
   if (session.employeeId && missing.length) {
-    const [employee, prior] = await Promise.all([
-      db.employee.findUnique({ where: { id: session.employeeId }, select: { dateOfJoining: true, createdAt: true } }),
-      db.leaveBalance.findMany({ where: { employeeId: session.employeeId, year: { lt: year }, leaveTypeId: { in: missing.map((t) => t.id) } } }),
-    ]);
+    const prior = await db.leaveBalance.findMany({ where: { employeeId: session.employeeId, year: { lt: year }, leaveTypeId: { in: missing.map((t) => t.id) } } });
     const projected = missing.map((type) => {
       const opening = resolveOpeningBalance(
         leaveTypeTerms(type),
         year,
-        employee?.dateOfJoining ?? new Date(Date.UTC(year, 0, 1)),
-        rowsByYear(prior.filter((b) => b.leaveTypeId === type.id)),
+        doj,
+        balanceRowsByYear(prior.filter((b) => b.leaveTypeId === type.id)),
         firstAccrualYear(employee, year),
+        today,
       );
       return { id: `projected-${type.id}`, year, leaveTypeId: type.id, entitled: String(opening.entitled), carriedForward: String(opening.carriedForward), used: "0", pending: "0", leaveType: type, projected: true };
     });
-    allBalances = [...balances, ...projected].sort((a, b) => a.leaveType.code.localeCompare(b.leaveType.code));
+    allBalances = [...stored, ...projected].sort((a, b) => a.leaveType.code.localeCompare(b.leaveType.code));
   }
 
-  return Response.json({ leaveTypes, balances: allBalances, requests, pending: isApprover ? requests.filter((r) => r.status === "PENDING" && r.employeeId !== session.employeeId) : [], isApprover, canReverseApproved: ["ADMIN", "HR"].includes(session.role), viewerEmployeeId: session.employeeId, year });
+  const compOffExpiring = credits
+    .map((c) => ({ leaveTypeId: c.leaveTypeId, earnedOn: c.earnedOn, expiresOn: c.expiresOn, days: Math.round((Number(c.days) - Number(c.usedDays) - Number(c.expiredDays)) * 100) / 100 }))
+    .filter((c) => c.days > 0);
+
+  return Response.json({
+    leaveTypes, balances: allBalances, requests, total, page, pageSize,
+    pending, pendingCount, isApprover,
+    canReverseApproved: ["ADMIN", "HR"].includes(session.role) && isApprover,
+    viewerEmployeeId: session.employeeId, year, compOffExpiring,
+  });
 });
-
-type LeaveTypeRow = { annualQuota: unknown; accrualPerMonth: unknown; isCarryForward: boolean; maxCarryForward: unknown };
-type BalanceRow = { year: number; entitled: unknown; carriedForward: unknown; used: unknown; pending: unknown };
-
-function leaveTypeTerms(type: LeaveTypeRow) {
-  return {
-    annualQuota: Number(type.annualQuota),
-    accrualPerMonth: Number(type.accrualPerMonth),
-    isCarryForward: type.isCarryForward,
-    maxCarryForward: Number(type.maxCarryForward),
-  };
-}
-
-function rowsByYear(rows: BalanceRow[]) {
-  return new Map<number, PriorBalanceLike>(
-    rows.map((b) => [b.year, { entitled: Number(b.entitled), carriedForward: Number(b.carriedForward), used: Number(b.used), pending: Number(b.pending) }]),
-  );
-}
-
-/**
- * Earliest year a balance can accrue: the joining year, but never before the
- * employee was added to Nypun HRMS (earlier years were tracked elsewhere).
- */
-function firstAccrualYear(employee: { dateOfJoining: Date; createdAt: Date } | null, year: number) {
-  if (!employee) return year;
-  return Math.max(employee.dateOfJoining.getUTCFullYear(), employee.createdAt.getUTCFullYear());
-}
 
 const applySchema = z.object({
   leaveTypeId: z.string().min(1), startDate: dateOnlySchema, endDate: dateOnlySchema,
@@ -88,7 +115,9 @@ const applySchema = z.object({
 
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth();
+  await requirePermission(session, "leave.apply");
   if (!session.employeeId) return jsonError("No employee profile linked to this account", 400);
+  const employeeId = session.employeeId;
   const parsed = applySchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid leave application"));
   const input = parsed.data;
@@ -104,69 +133,45 @@ export const POST = handle(async (req: Request) => {
     getCompanySettings(session.companyId),
   ]);
   if (!leaveType) return jsonError("Leave type not found", 404);
-  const workingDays = (await leaveCalendar(session.companyId,session.employeeId,start,end,settings.weekOffDay)).length;
-  const days = input.isHalfDay ? (workingDays ? 0.5 : 0) : workingDays;
+  const workingDays = await leaveCalendar(session.companyId, employeeId, start, end, settings.weekOffDay);
+  const days = chargeableLeaveDays(workingDays, { sandwichRule: leaveType.sandwichRule, isHalfDay: input.isHalfDay });
   if (days <= 0) return jsonError("The selected range contains no working days");
   const year = start.getUTCFullYear();
+  const today = dateOnlyInTimeZone(new Date(), settings.timezone);
 
-  const request = await db.$transaction(async (tx) => {
+  const request = await withTxRetry(() => db.$transaction(async (tx) => {
     const overlap = await tx.leaveRequest.findFirst({
-      where: { employeeId: session.employeeId!, status: { in: ["PENDING", "APPROVED"] }, startDate: { lte: end }, endDate: { gte: start } },
+      where: { employeeId, status: { in: ["PENDING", "APPROVED"] }, startDate: { lte: end }, endDate: { gte: start } },
       select: { id: true },
     });
     if (overlap) throw new ApiError(409, "This request overlaps an existing pending or approved leave");
-    let balance = await tx.leaveBalance.findUnique({
-      where: { employeeId_leaveTypeId_year: { employeeId: session.employeeId!, leaveTypeId: leaveType.id, year } },
-    });
-    if (!balance) {
-      // First balance of the year: apply monthly-accrual proration for
-      // mid-year joiners and carry forward last year's unused days.
-      const [employee, prior] = await Promise.all([
-        tx.employee.findUnique({ where: { id: session.employeeId! }, select: { dateOfJoining: true, createdAt: true } }),
-        tx.leaveBalance.findMany({
-          where: { employeeId: session.employeeId!, leaveTypeId: leaveType.id, year: { lt: year } },
-        }),
-      ]);
-      const opening = resolveOpeningBalance(
-        leaveTypeTerms(leaveType),
-        year,
-        employee?.dateOfJoining ?? new Date(Date.UTC(year, 0, 1)),
-        rowsByYear(prior),
-        firstAccrualYear(employee, year),
-      );
-      balance = await tx.leaveBalance.create({
-        data: {
-          employeeId: session.employeeId!, leaveTypeId: leaveType.id, year,
-          entitled: opening.entitled, carriedForward: opening.carriedForward,
-        },
-      });
-    }
-    const available = Number(balance.entitled) + Number(balance.carriedForward) - Number(balance.used) - Number(balance.pending);
-    if (days > available) throw new Error(`INSUFFICIENT_LEAVE:${available}`);
+    // First balance of the year: accrual proration for mid-year joiners and
+    // last year's unused days carried forward (MONTHLY: accrued so far).
+    const balance = await ensureLeaveBalance(tx, employeeId, leaveType, year, today);
+    const available = availableOf(balance);
+    if (days > available) throw new ApiError(400, `Insufficient balance: available ${available} days`);
     const created = await tx.leaveRequest.create({
       data: {
-        employeeId: session.employeeId!, leaveTypeId: leaveType.id, startDate: start, endDate: end,
+        employeeId, leaveTypeId: leaveType.id, startDate: start, endDate: end,
         days, isHalfDay: input.isHalfDay, reason: input.reason, status: "PENDING",
       },
       include: { leaveType: true },
     });
     await tx.leaveBalance.update({ where: { id: balance.id }, data: { pending: { increment: days } } });
-    await tx.auditLog.create({ data: { companyId: session.companyId, userId: session.sub, action: "LEAVE_REQUESTED", entity: "LeaveRequest", entityId: created.id, metaJson: { days: Number(created.days), leaveTypeId: leaveType.id } } });
+    // Days already carried into a later year (and taken there) cannot be spent twice.
+    const overdrawn = await recomputeCarryForward(tx, employeeId, leaveType.id, year, today);
+    if (overdrawn.length) {
+      throw new ApiError(400, `Insufficient balance: these days were already carried forward to ${overdrawn[0].year} and taken there`);
+    }
+    await tx.auditLog.create({ data: { companyId: session.companyId, userId: session.sub, action: "LEAVE_REQUESTED", entity: "LeaveRequest", entityId: created.id, metaJson: { days: Number(created.days), leaveTypeId: leaveType.id, sandwichRule: leaveType.sandwichRule } } });
     // The reason stays out of the alert: it can be medical or personal.
-    await notifyRequestApprovers(tx, session.companyId, session.employeeId!, {
+    await notifyRequestApprovers(tx, session.companyId, employeeId, {
       title: `${session.name} applied for ${leaveType.name}`,
       body: `${input.startDate === input.endDate ? input.startDate : `${input.startDate} to ${input.endDate}`} · ${days} ${days === 1 ? "day" : "days"}${input.isHalfDay ? " (half day)" : ""}`,
       link: "/leave", type: "APPROVAL",
     });
     return created;
-  }, { isolationLevel: "Serializable" }).catch((error: unknown) => {
-    const message = error instanceof Error ? error.message : "";
-    if (message.startsWith("INSUFFICIENT_LEAVE:")) {
-      const available = message.split(":")[1];
-      throw new ApiError(400, `Insufficient balance: available ${available} days`);
-    }
-    throw error;
-  });
+  }, { isolationLevel: "Serializable" }));
 
   return Response.json({ request }, { status: 201 });
 });

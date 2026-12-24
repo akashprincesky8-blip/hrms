@@ -44,6 +44,7 @@ export default function DisciplinaryCasePage() {
   const [data, setData] = useState<Detail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const [warning, setWarning] = useState<string | null>(null);
   const [dialog, setDialog] = useState<DialogKind | null>(null);
 
   const load = useCallback(async () => {
@@ -61,7 +62,7 @@ export default function DisciplinaryCasePage() {
   const c = data.case;
   const v = data.viewer;
   const working = ["OPEN", "SHOW_CAUSE", "ENQUIRY"].includes(c.status);
-  const done = async (text: string) => { setDialog(null); setMessage(text); await load(); };
+  const done = async (text: string, fineWarning: string | null = null) => { setDialog(null); setMessage(text); setWarning(fineWarning); await load(); };
 
   return (
     <div className="space-y-5">
@@ -78,6 +79,7 @@ export default function DisciplinaryCasePage() {
 
       {error && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
       {message && <p role="status" className="rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{message}</p>}
+      {warning && <p role="alert" className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">{warning}</p>}
       {c.nextStep && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
           <span>{c.nextStep.label}. This case does not exit the employee.</span>
@@ -107,7 +109,7 @@ export default function DisciplinaryCasePage() {
               {c.severity && <Item label="Severity">{c.severity}</Item>}
               <Item label="Incident date">{fmtDate(c.incidentDate)}</Item>
               {c.createdBy && <Item label="Raised by">{c.createdBy}</Item>}
-              {c.actionLabel && <Item label="Action">{c.actionLabel}{c.actionFrom ? ` from ${fmtDate(c.actionFrom)}` : ""}{c.actionTo ? ` to ${fmtDate(c.actionTo)}` : ""}{c.fineAmount ? ` · fine ${c.fineAmount} (recorded only, not deducted)` : ""}</Item>}
+              {c.actionLabel && <Item label="Action">{c.actionLabel}{c.actionFrom ? ` from ${fmtDate(c.actionFrom)}` : ""}{c.actionTo ? ` to ${fmtDate(c.actionTo)}` : ""}{c.fineAmount ? ` · fine ${c.fineAmount} (recovered from wages by payroll within the pay policy's cap)` : ""}</Item>}
               {c.proposedAction && <Item label="Proposed (awaiting approval)">{actionLabel(c.proposedAction)}{c.proposedTerms?.fineAmount ? ` · ${c.proposedTerms.fineAmount}` : ""}{c.proposedTerms?.actionFrom ? ` · ${fmtDate(c.proposedTerms.actionFrom)}` : ""}{c.proposedTerms?.actionTo ? ` to ${fmtDate(c.proposedTerms.actionTo)}` : ""}</Item>}
               {c.decidedBy && <Item label="Decided by">{c.decidedBy}</Item>}
               {c.replyBy && <Item label="Reply by">{fmtDate(c.replyBy)}</Item>}
@@ -232,7 +234,7 @@ const TITLES: Record<DialogKind, string> = {
   propose: "Propose an action", appeal: "Appeal the decision", decide_appeal: "Decide the appeal", close: "Close the case", withdraw: "Withdraw the case",
 };
 
-function ActionDialog({ kind, detail, onClose, onDone }: { kind: DialogKind; detail: Detail; onClose: () => void; onDone: (message: string) => void }) {
+function ActionDialog({ kind, detail, onClose, onDone }: { kind: DialogKind; detail: Detail; onClose: () => void; onDone: (message: string, warning?: string | null) => void }) {
   const c = detail.case;
   const [form, setForm] = useState<Record<string, string>>({ replyDays: "7", appealDays: "15", kind: "NOTE", proposed: "WRITTEN_WARNING", outcome: "REJECTED", on: todayISO() });
   const [busy, setBusy] = useState(false);
@@ -263,8 +265,8 @@ function ActionDialog({ kind, detail, onClose, onDone }: { kind: DialogKind; det
   async function submit() {
     setBusy(true); setError(null);
     try {
-      await post(`/api/disciplinary/${encodeURIComponent(c.id)}`, payload());
-      onDone(kind === "propose" ? "Action sent for approval. Nothing changes until it is approved." : kind === "show_cause" ? "Show-cause notice issued and the employee notified." : "Saved.");
+      const result = await post<{ warning?: string | null }>(`/api/disciplinary/${encodeURIComponent(c.id)}`, payload());
+      onDone(kind === "propose" ? "Action sent for approval. Nothing changes until it is approved." : kind === "show_cause" ? "Show-cause notice issued and the employee notified." : "Saved.", result?.warning ?? null);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Request failed");
     } finally {
@@ -282,7 +284,7 @@ function ActionDialog({ kind, detail, onClose, onDone }: { kind: DialogKind; det
           {suspension(key) && <Field label="Suspended to"><input type="date" className="input" value={form.actionTo ?? ""} onChange={set("actionTo")} /></Field>}
         </div>
       )}
-      {fine(key) && <Field label="Fine amount" hint="Recorded on the case only; it is not deducted from salary automatically."><input type="number" min="0.01" step="0.01" className="input" value={form.fineAmount ?? ""} onChange={set("fineAmount")} /></Field>}
+      {fine(key) && <Field label="Fine amount" hint="Payroll recovers it from wages in instalments within the pay policy's cap; you are warned if it exceeds the cap."><input type="number" min="0.01" step="0.01" className="input" value={form.fineAmount ?? ""} onChange={set("fineAmount")} /></Field>}
       {form[key] === "TERMINATION" && <p className="rounded-md bg-amber-50 px-2 py-1.5 text-xs text-amber-900">Approval records the decision and issues the letter. The exit itself is done afterwards through Separations (type Termination).</p>}
     </>
   );

@@ -51,6 +51,8 @@ export const GET = handle(async (req: Request) => {
   });
   const location = locationId ? await db.location.findFirst({ where: { id: locationId, companyId }, select: { id: true, name: true } }) : null;
   if (locationId && !location) return jsonError("Plant not found", 404);
+  // A user limited to some plants sees only those plants' periods.
+  if (locationId && allowedPlants && !allowedPlants.includes(locationId)) return jsonError("You do not have access to that plant", 403);
 
   const canManage = await canManagePeriod(session, locationId);
   const [period, monthPeriods, departments, payroll, lockSetting] = await Promise.all([

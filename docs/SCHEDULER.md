@@ -32,10 +32,19 @@ companies still run, so the endpoint answers `200` even then: watch the
 | `device-health` | Alerts ADMIN/HR once per outage when a punch machine goes offline | 5-15 min |
 | `expiry-alerts` | Document, certificate, skill and contractor licence expiry alerts, on each company's own date | daily (more often is harmless) |
 | `approval-sla` | Approval reminders and escalations (below) | 15-60 min |
+| `scheduled-reports` | Runs saved reports that have a schedule (daily, weekly or monthly, company calendar) and leaves each recipient a snapshot built with that recipient's own permissions | hourly or daily |
+| `leave-year-end` | Opens the new leave year: carries last year's unused days forward (capped by the leave type) and brings monthly-accrual balances up to date | daily |
+| `comp-off-expiry` | Lapses unused comp-off days once their expiry date (earned date + the company's comp-off expiry days, default 90) has passed, and tells the employee | daily |
+| `shift-swap-expiry` | Cancels shift swaps still pending on or after their date (and their open approval), audits `SHIFT_SWAP_EXPIRED` and tells the people involved | daily |
 
 Every job runs once per active (not suspended) company. Calling `/api/cron/run`
 every 15 minutes covers all of them; use `?job=` if you want different
-intervals per job.
+intervals per job. The daily jobs work on each company's own calendar date
+(its timezone), so running them more often is harmless: `leave-year-end` only
+opens a row that does not exist yet and re-derives carried-forward days rather
+than adding them, and `comp-off-expiry` records the lapsed days on the credit,
+so a second run finds nothing left to do. Comp-off days reserved by a pending
+leave application are kept until that application is decided.
 
 ### Approval SLA
 

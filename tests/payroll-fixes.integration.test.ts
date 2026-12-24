@@ -79,8 +79,9 @@ describe("payroll and settlement audit fixes", () => {
   }, 120_000);
 
   const calculate = async () => {
-    shared.role = "HR"; shared.sub = "u";
-    const response = await call(runPayroll, send("POST", "/api/payroll/run", { month: "2024-03" }));
+    // February was never run, so March runs out of sequence: an administrator override (audit L2).
+    shared.role = "ADMIN"; shared.sub = "u";
+    const response = await call(runPayroll, send("POST", "/api/payroll/run", { month: "2024-03", force: true, reason: "February payroll was never run" }));
     expect(response.status, await response.clone().text()).toBe(200);
     return (await response.json()).run as { id: string; totalsJson: { absencesMaterialized: number; advanceDuesDeferred: number } };
   };

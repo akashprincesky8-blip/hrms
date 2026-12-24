@@ -2,6 +2,7 @@ import { z } from "zod";
 import { db } from "@/lib/db";
 import { ApiError, handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { writeAudit } from "@/lib/audit";
+import { requirePermission } from "@/lib/permissions";
 import type { Prisma } from "@prisma/client";
 
 type Tx = Pick<Prisma.TransactionClient, "department" | "employee" | "location">;
@@ -38,8 +39,16 @@ async function checkStructure(tx: Tx, companyId: string, departmentId: string | 
   }
 }
 
-export const GET = handle(async () => {
+/** org.manage (ADMIN/HR by default). */
+async function orgSession() {
   const session = await requireAuth();
+  await requirePermission(session, "org.manage", "COMPANY");
+  return session;
+}
+
+export const GET = handle(async () => {
+  // Staff only: labour-provider logins have their own portal.
+  const session = await requireAuth(["ADMIN", "HR", "MANAGER", "EMPLOYEE"]);
   const departments = await db.department.findMany({
     where: { companyId: session.companyId },
     include: { _count: { select: { employees: true } } },
@@ -68,7 +77,7 @@ const createSchema = z.object({
 });
 
 export const POST = handle(async (req: Request) => {
-  const session = await requireAuth(["ADMIN", "HR"]);
+  const session = await orgSession();
   const parsed = createSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Check the name and code"));
 
@@ -109,7 +118,7 @@ const updateSchema = z.object({
 
 /** Rename a department (name/code, parent, head) or designation (title/level). */
 export const PATCH = handle(async (req: Request) => {
-  const session = await requireAuth(["ADMIN", "HR"]);
+  const session = await orgSession();
   const parsed = updateSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Check the name and code"));
   const d = parsed.data;
@@ -139,7 +148,7 @@ export const PATCH = handle(async (req: Request) => {
 
 /** Delete an unused department or designation; one still assigned to people is refused. */
 export const DELETE = handle(async (req: Request) => {
-  const session = await requireAuth(["ADMIN", "HR"]);
+  const session = await orgSession();
   const params = new URL(req.url).searchParams;
   const id = params.get("id");
   const kind = params.get("kind") === "DESIGNATION" ? "DESIGNATION" : "DEPARTMENT";

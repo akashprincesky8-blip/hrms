@@ -313,6 +313,31 @@ describe("disciplinary cases", () => {
     expect((await row(kase.id)).status).toBe("CLOSED");
   });
 
+  it("warns the proposer when a fine is above the pay policy's monthly cap (audit needs-lead #17)", async () => {
+    const proposeFine = async (data: Record<string, unknown>, fineAmount: number) => {
+      const { employee } = await worker(data);
+      const kase = await openCase(employee.id);
+      expect((await act(kase.id, { action: "show_cause", replyDays: 3 })).status).toBe(200);
+      const due = await shared.db.disciplinaryEvent.findFirstOrThrow({ where: { caseId: kase.id, kind: "REPLY_DUE" } });
+      await shared.db.disciplinaryEvent.update({ where: { id: due.id }, data: { on: addCalendarDays(today, -1) } });
+      const res = await act(kase.id, { action: "propose", proposed: "FINE", fineAmount, note: "No reply received in time" });
+      expect(res.status).toBe(200);
+      return (await res.json()) as { warning: string | null; approvalRequestId: string };
+    };
+    // Default policy: 3% of 10000 = 300 a month, recovery within 3 months (900).
+    expect((await proposeFine({ baseSalary: 10000 }, 250)).warning).toBeNull();
+    expect((await proposeFine({ baseSalary: 10000 }, 600)).warning).toMatch(/more than 3% .* over 2 month/);
+    const beyond = await proposeFine({ baseSalary: 10000 }, 1500);
+    expect(beyond.warning).toMatch(/at most 900.00 can be recovered/);
+    expect(beyond.approvalRequestId).toBeTruthy(); // the warning never blocks the proposal
+    expect((await proposeFine({}, 100)).warning).toMatch(/salary is not set up/);
+    // A non-fine proposal carries no warning.
+    const { employee } = await worker({ baseSalary: 10000 });
+    const kase = await openCase(employee.id);
+    const res = await act(kase.id, { action: "propose", proposed: "VERBAL_WARNING", note: "Talked to the worker" });
+    expect((await res.json()).warning).toBeNull();
+  });
+
   it("verbal warning and no action need no show-cause; verbal warning issues no letter and stays hidden from the employee", async () => {
     const { employee, who } = await worker();
     const kase = await openCase(employee.id);

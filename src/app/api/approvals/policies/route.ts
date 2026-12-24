@@ -3,9 +3,19 @@ import type { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
 import { ApiError, handle, issueMessage, jsonError, requireAuth } from "@/lib/api";
 import { writeAudit } from "@/lib/audit";
+import { requirePermission } from "@/lib/permissions";
+import { assertCompanyWide } from "@/lib/plant-scope";
 import {
-  APPROVAL_MODULE_LIST, APPROVER_ROLES, APPROVER_TYPE_LABELS, DEFAULT_APPROVAL_STEPS, isApprovalModule, validatePolicyConditions, validatePolicySteps,
+  APPROVAL_MODULE_LIST, APPROVER_ROLES, APPROVER_TYPE_LABELS, DEFAULT_APPROVAL_STEPS, POLICY_MODULE_LIST, isPolicyModule, validatePolicyConditions, validatePolicySteps,
 } from "@/lib/approvals";
+
+/** approvals.policies.manage (administrators by default); policies are company-wide. */
+async function policyManager() {
+  const session = await requireAuth();
+  await requirePermission(session, "approvals.policies.manage", "COMPANY");
+  await assertCompanyWide(session, "approval policies");
+  return session;
+}
 
 const stepSchema = z.object({
   level: z.number().int().min(1).max(10),
@@ -17,7 +27,8 @@ const stepSchema = z.object({
 const money = z.number().nonnegative().max(999_999_999_999).nullish();
 const dayCount = z.number().nonnegative().max(99_999).nullish();
 const fields = {
-  module: z.string().refine(isApprovalModule, "Choose a module from the list"),
+  // Modules nothing submits yet (UNCONNECTED_MODULES) cannot get a policy.
+  module: z.string().refine(isPolicyModule, "Choose a module from the list"),
   name: z.string().trim().min(2).max(120),
   priority: z.number().int().min(0).max(10_000),
   minAmount: money, maxAmount: money, minDays: dayCount, maxDays: dayCount,
@@ -56,7 +67,7 @@ async function checkScope(companyId: string, data: { locationId?: string | null;
 const include = { steps: { orderBy: { level: "asc" as const } }, _count: { select: { requests: { where: { status: "PENDING" as const } } } } };
 
 export const GET = handle(async () => {
-  const session = await requireAuth(["ADMIN"]);
+  const session = await policyManager();
   const companyId = session.companyId;
   const [policies, users, departments, locations] = await Promise.all([
     db.approvalPolicy.findMany({ where: { companyId }, include, orderBy: [{ module: "asc" }, { priority: "asc" }, { createdAt: "asc" }] }),
@@ -66,7 +77,8 @@ export const GET = handle(async () => {
   ]);
   return Response.json({
     policies: policies.map(({ _count, ...policy }) => ({ ...policy, pendingCount: _count.requests })),
-    modules: APPROVAL_MODULE_LIST,
+    // Connected modules, plus any other module that already has a policy (so it can still be reviewed or switched off).
+    modules: APPROVAL_MODULE_LIST.filter((m) => POLICY_MODULE_LIST.some((p) => p.value === m.value) || policies.some((p) => p.module === m.value)),
     approverTypes: Object.entries(APPROVER_TYPE_LABELS).map(([value, label]) => ({ value, label })),
     roles: APPROVER_ROLES,
     defaultSteps: DEFAULT_APPROVAL_STEPS,
@@ -76,7 +88,7 @@ export const GET = handle(async () => {
 });
 
 export const POST = handle(async (req) => {
-  const session = await requireAuth(["ADMIN"]);
+  const session = await policyManager();
   const parsed = createSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid approval policy"));
   const { steps: rawSteps, ...data } = parsed.data;
@@ -102,7 +114,7 @@ export const POST = handle(async (req) => {
 
 /** Edit a policy. Requests already submitted keep the chain they were resolved with. */
 export const PATCH = handle(async (req) => {
-  const session = await requireAuth(["ADMIN"]);
+  const session = await policyManager();
   const parsed = patchSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid approval policy"));
   const { id, steps: rawSteps, ...changes } = parsed.data;
@@ -142,7 +154,7 @@ export const PATCH = handle(async (req) => {
 
 /** Delete a policy that no pending request uses; otherwise deactivate it instead. */
 export const DELETE = handle(async (req) => {
-  const session = await requireAuth(["ADMIN"]);
+  const session = await policyManager();
   const id = new URL(req.url).searchParams.get("id");
   if (!id) return jsonError("Policy id is required");
   const policy = await db.approvalPolicy.findFirst({ where: { id, companyId: session.companyId }, select: { id: true, name: true, module: true } });

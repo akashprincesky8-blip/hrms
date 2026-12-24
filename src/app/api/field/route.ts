@@ -5,6 +5,8 @@ import {writeAudit} from '@/lib/audit';
 import {dateOnlySchema,validMonth} from '@/lib/validation';
 import {monthStart,monthEnd,addCalendarDays,dateOnlyInTimeZone,minutesBetween} from '@/lib/utils';
 import {assignedSite,checkAssignedSite,checkPunchGeoFence,getCompanySettings} from '@/lib/attendance';
+import {plantEmployeeFilter} from '@/lib/plant-scope';
+import {withTxRetry} from '@/lib/tx-retry';
 
 const text=z.string().trim().min(1).max(300);
 const location=z.object({lat:z.number().min(-90).max(90),lng:z.number().min(-180).max(180),accuracy:z.number().nonnegative()});
@@ -18,29 +20,36 @@ const event=z.discriminatedUnion('action',[
  location.extend({action:z.literal('exit'),id:text}),location.extend({action:z.literal('return'),id:text}),
 ]);
 const person={select:{employeeCode:true,firstName:true,lastName:true,department:{select:{name:true}}}};
+// Site duty and gate passes. ADMIN/HR manage sites, assignments and pass
+// reviews; a user limited to some plants sees and changes only the people of
+// those plants (lists and id lookups alike).
 export const GET=handle(async req=>{
- const {companyId,employeeId,role}=await requireAuth();
+ const session=await requireAuth();
+ const {companyId,employeeId,role}=session;
  const admin=['ADMIN','HR'].includes(role) && new URL(req.url).searchParams.get('self')!=='1';
  const month=new URL(req.url).searchParams.get('month')??'';
  if(!validMonth(month))return jsonError('Invalid month');
+ const plant=admin?await plantEmployeeFilter(session):{};
  const scope=admin?{}:{employeeId:employeeId??''};
  const date={gte:monthStart(month),lte:monthEnd(month)};
  const [clients,sites,shifts,assignments,passes]=await Promise.all([
  admin?db.client.findMany({where:{companyId,isActive:true},select:{id:true,name:true}}):[],
  admin?db.workSite.findMany({where:{client:{companyId,isActive:true},active:true},select:{id:true,name:true,address:true,client:{select:{name:true}}}}):[],
  admin?db.shiftType.findMany({where:{companyId},select:{id:true,name:true}}):[],
- db.siteAssignment.findMany({where:{...scope,date,employee:{companyId},site:{client:{companyId}}},orderBy:{date:'desc'},select:{id:true,date:true,supervisor:true,purpose:true,employee:person,site:{select:{name:true,address:true,client:{select:{name:true}}}},shift:{select:{name:true,startTime:true,endTime:true}},attendance:{select:{checkInAt:true,checkOutAt:true,workedMinutes:true,otMinutes:true,status:true,isRegularized:true,inDistance:true,outDistance:true,inAccuracy:true,outAccuracy:true,checkInGeoLat:admin,checkInGeoLng:admin,checkOutGeoLat:admin,checkOutGeoLng:admin}}}}),
- db.gatePass.findMany({where:{...scope,attendance:{companyId},OR:[{date},{returnAt:null,status:{in:['PENDING','APPROVED']}}]},orderBy:{createdAt:'desc'},include:{attendance:{select:{employee:person}}}})
+ db.siteAssignment.findMany({where:{...scope,date,employee:{companyId,...plant},site:{client:{companyId}}},orderBy:{date:'desc'},select:{id:true,date:true,supervisor:true,purpose:true,employee:person,site:{select:{name:true,address:true,client:{select:{name:true}}}},shift:{select:{name:true,startTime:true,endTime:true}},attendance:{select:{checkInAt:true,checkOutAt:true,workedMinutes:true,otMinutes:true,status:true,isRegularized:true,inDistance:true,outDistance:true,inAccuracy:true,outAccuracy:true,checkInGeoLat:admin,checkInGeoLng:admin,checkOutGeoLat:admin,checkOutGeoLng:admin}}}}),
+ db.gatePass.findMany({where:{...scope,attendance:{companyId,employee:plant},OR:[{date},{returnAt:null,status:{in:['PENDING','APPROVED']}}]},orderBy:{createdAt:'desc'},include:{attendance:{select:{employee:person}}}})
  ]);
  return Response.json({admin,clients,sites,shifts,assignments,passes:passes.map(p=>({id:p.id,own:p.employeeId===employeeId,employee:p.attendance.employee,date:p.date,kind:p.kind,reason:p.reason,destination:p.destination,expectedAt:p.expectedAt,status:p.status,exitAt:p.exitAt,returnAt:p.returnAt,minutes:p.minutes,...(admin?{paid:p.paid,note:p.note,exitPoint:p.exitPoint,returnPoint:p.returnPoint,reviewer:p.reviewer}:{})}))});
 });
 export const POST=handle(async req=>{
  const parsed=event.safeParse(await req.json().catch(()=>null));if(!parsed.success){const radius=parsed.error.issues.find(i=>i.path[0]==='radius');return jsonError(radius?.message??'Check the site, dates, location and required details')}
  const d=parsed.data;
- const {companyId,sub,employeeId}=await requireAuth(['site','assign','review','unassign','deactivate-site'].includes(d.action)?['ADMIN','HR']:undefined);
+ const session=await requireAuth(['site','assign','review','unassign','deactivate-site'].includes(d.action)?['ADMIN','HR']:undefined);
+ const {companyId,sub,employeeId}=session;
+ const plant=['assign','review','unassign'].includes(d.action)?await plantEmployeeFilter(session):{};
  const now=new Date(); const settings=await getCompanySettings(companyId);
  const today=dateOnlyInTimeZone(now,settings.timezone);
- const result=await db.$transaction(async tx=>{
+ const result=await withTxRetry(()=>db.$transaction(async tx=>{
  let entity='GatePass',id:string;
  if(d.action==='site'){
   if(!await tx.client.count({where:{id:d.clientId,companyId,isActive:true}}))throw new ApiError(404,'Client unavailable');
@@ -48,7 +57,7 @@ export const POST=handle(async req=>{
  }else if(d.action==='assign'){
   const start=new Date(d.start),end=new Date(d.end);
   if(start<today||end<start||end.getTime()-start.getTime()>30*86400000)throw new ApiError(400,'Choose up to 31 days starting today or later');
-  const employee=await tx.employee.findFirst({where:{companyId,employeeCode:d.code.toUpperCase(),status:'ACTIVE',dateOfJoining:{lte:start},OR:[{dateOfLeaving:null},{dateOfLeaving:{gte:end}}]}});
+  const employee=await tx.employee.findFirst({where:{companyId,...plant,employeeCode:d.code.toUpperCase(),status:'ACTIVE',dateOfJoining:{lte:start},OR:[{dateOfLeaving:null},{dateOfLeaving:{gte:end}}]}});
   if(!employee||!await tx.workSite.count({where:{id:d.siteId,client:{companyId,isActive:true},active:true}})||!await tx.shiftType.count({where:{companyId,id:d.shiftId}}))throw new ApiError(404,'Check employee code, site and shift');
   await tx.$queryRaw`SELECT id FROM "Employee" WHERE id=${employee.id} FOR UPDATE`;
   if(await tx.siteAssignment.count({where:{employeeId:employee.id,date:{gte:start,lte:end}}}))throw new ApiError(409,`${employee.employeeCode} is already assigned to a site on some of those dates; remove that assignment first or choose other dates`);
@@ -58,7 +67,7 @@ export const POST=handle(async req=>{
   if(employee.userId)await tx.notification.create({data:{userId:employee.userId,title:`Site duty: ${d.start} – ${d.end}`,body:d.purpose,link:'/field',type:'ATTENDANCE'}});
  }else if(d.action==='unassign'){
   // Only duty that has not started can be withdrawn; worked days are history.
-  const row=await tx.siteAssignment.findFirst({where:{id:d.id,employee:{companyId},site:{client:{companyId}}},include:{attendance:{select:{id:true}}}});
+  const row=await tx.siteAssignment.findFirst({where:{id:d.id,employee:{companyId,...plant},site:{client:{companyId}}},include:{attendance:{select:{id:true}}}});
   if(!row)throw new ApiError(404,'Assignment not found');
   if(row.date<today||row.attendance)throw new ApiError(409,'This site duty has already started and can no longer be removed');
   await tx.siteAssignment.delete({where:{id:row.id}});entity='SiteAssignment';id=row.id;
@@ -74,7 +83,7 @@ export const POST=handle(async req=>{
   const expectedAt=new Date(d.expected);if(expectedAt<=now||expectedAt.getTime()-now.getTime()>86400000)throw new ApiError(400,'Expected return must be within the next 24 hours');
   id=(await tx.gatePass.create({data:{employeeId,date:row.date,kind:d.kind,reason:d.reason,destination:d.destination,expectedAt}})).id;
  }else{
-  const pass=await tx.gatePass.findFirst({where:{id:d.id,attendance:{companyId},...(d.action==='review'?{}:{employeeId:employeeId??''})},include:{attendance:{select:{checkOutAt:true}}}});
+  const pass=await tx.gatePass.findFirst({where:{id:d.id,attendance:{companyId,employee:plant},...(d.action==='review'?{}:{employeeId:employeeId??''})},include:{attendance:{select:{checkOutAt:true}}}});
   if(!pass)throw new ApiError(404,'Pass not found');id=pass.id;
   if(pass.returnAt||pass.attendance.checkOutAt||!['PENDING','APPROVED'].includes(pass.status))throw new ApiError(409,'Pass already closed');
   if(d.action==='review'){
@@ -96,5 +105,5 @@ export const POST=handle(async req=>{
  }
  await writeAudit({companyId,userId:sub,entity,entityId:id,action:`FIELD_${d.action.toUpperCase()}`,meta:d.action==='assign'||d.action==='review'?d:{}},tx);
  return {id};
- },{isolationLevel:'Serializable'});return Response.json(result);
+ },{isolationLevel:'Serializable'}));return Response.json(result);
 });

@@ -5,6 +5,8 @@ import { dateOnlySchema } from "@/lib/validation";
 import { parseDateOnly } from "@/lib/utils";
 import { nextInvoiceNumber } from "@/lib/billing";
 import { getBillingConfig } from "@/lib/billing-server";
+import { requirePermission } from "@/lib/permissions";
+import { withTxRetry } from "@/lib/tx-retry";
 
 type Ctx = { params: Promise<{ id: string }> };
 async function findCompanyInvoice(companyId: string, id: string) {
@@ -15,7 +17,8 @@ async function findCompanyInvoice(companyId: string, id: string) {
 }
 
 export const GET = handle<Ctx>(async (_req, ctx) => {
-  const session = await requireAuth(["ADMIN", "HR", "MANAGER"]);
+  const session = await requireAuth();
+  await requirePermission(session, "invoices.view", "COMPANY");
   const invoice = await findCompanyInvoice(session.companyId, (await ctx.params).id);
   return invoice ? Response.json({ invoice }) : jsonError("Invoice not found", 404);
 });
@@ -33,6 +36,7 @@ const ALLOWED_TRANSITIONS: Record<string, string[]> = {
 
 export const PATCH = handle<Ctx>(async (req, ctx) => {
   const session = await requireAuth(["ADMIN", "HR"]);
+  await requirePermission(session, "invoices.view", "COMPANY");
   const { id } = await ctx.params;
   const invoice = await findCompanyInvoice(session.companyId, id);
   if (!invoice) return jsonError("Invoice not found", 404);
@@ -79,7 +83,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   // status we validated against, so concurrent payment edits cannot both
   // pass the amountPaid/total checks on stale reads.
   const prefix = data.status === "ISSUED" && invoice.number.startsWith("DRAFT-") ? (await getBillingConfig(session.companyId)).invoicePrefix : null;
-  const updated = await db.$transaction(async (tx) => {
+  const updated = await withTxRetry(() => db.$transaction(async (tx) => {
     const fresh = await tx.invoice.findFirst({ where: { id, companyId: session.companyId } });
     if (!fresh || fresh.tallySyncClaimId || fresh.status !== invoice.status || Number(fresh.amountPaid) !== currentPaid) {
       throw new Error("INVOICE_CONFLICT");
@@ -92,7 +96,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
     const updated = await tx.invoice.update({ where: { id }, data });
     await tx.auditLog.create({ data: { companyId: session.companyId, userId: session.sub, action: "INVOICE_UPDATED", entity: "Invoice", entityId: id, metaJson: { fields: Object.keys(data), status: updated.status } } });
     return updated;
-  }, { isolationLevel: "Serializable" }).catch((error: unknown) => {
+  }, { isolationLevel: "Serializable" })).catch((error: unknown) => {
     if (error instanceof Error && error.message === "INVOICE_CONFLICT") {
       throw new ApiError(409, "This invoice changed while you were editing; reload and try again");
     }
@@ -103,6 +107,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
 
 export const DELETE = handle<Ctx>(async (_req, ctx) => {
   const session = await requireAuth(["ADMIN", "HR"]);
+  await requirePermission(session, "invoices.view", "COMPANY");
   const { id } = await ctx.params;
   const invoice = await findCompanyInvoice(session.companyId, id);
   if (!invoice) return jsonError("Invoice not found", 404);

@@ -91,6 +91,8 @@ describe("office kiosk and hour extension", () => {
     shared.role = "EMPLOYEE";
     shared.sub = "u";
     shared.employeeId = "e";
+    // Kiosk rate limits live in PostgreSQL and would otherwise leak between tests.
+    await shared.db.rateLimitBucket.deleteMany({});
     await shared.db.attendanceRecord.deleteMany({});
     await shared.db.hourExtensionRequest.deleteMany({});
     await shared.db.regularizationRequest.deleteMany({});
@@ -154,23 +156,27 @@ describe("office kiosk and hour extension", () => {
     expect(JSON.stringify(body)).not.toContain("vector");
   });
 
-  it("gives the roster descriptors to the device but never to a browser session", async () => {
+  it("lists who is enrolled for the device but never sends a face template", async () => {
     const roster = await call(kioskRoster, req("GET", "/api/punch/roster", undefined, DEVICE_KEY));
     expect(roster.status).toBe(200);
     const body = await roster.json();
     expect(body.rows).toHaveLength(1);
-    expect(body.rows[0].vector).toHaveLength(128);
+    expect(body.rows[0]).toEqual({ employeeId: "e", code: "E", name: "Asha Rao" });
+    expect(JSON.stringify(body)).not.toContain("vector");
     expect((await roster.json().catch(() => ({}))).error).toBeUndefined();
   });
 
   it("checks in and out by face on the same screen and refuses a wrong face", async () => {
-    const bad = await call(kioskPunch, req("POST", "/api/punch", { action: "identify", employeeId: "e", similarity: 0.1, quality: 90 }, DEVICE_KEY));
-    expect(bad.status).toBe(400);
+    const scan = (descriptor: number[]) => ({ action: "identify", descriptor, quality: 90, capturedAt: new Date().toISOString() });
+    const bad = await call(kioskPunch, req("POST", "/api/punch", scan(vec(9)), DEVICE_KEY));
+    expect(bad.status).toBe(403);
 
-    const identified = await call(kioskPunch, req("POST", "/api/punch", { action: "identify", employeeId: "e", similarity: 0.99, quality: 90 }, DEVICE_KEY));
+    const identified = await call(kioskPunch, req("POST", "/api/punch", scan(close(1)), DEVICE_KEY));
     expect(identified.status).toBe(200);
-    const { identity } = await identified.json();
+    const { identity, slip, moment } = await identified.json();
     expect(typeof identity).toBe("string");
+    expect(typeof slip).toBe("string");
+    expect(moment).toBe("IN");
 
     const evidence = (descriptor: number[]) => ({
       method: "FACE",
@@ -182,10 +188,10 @@ describe("office kiosk and hour extension", () => {
       stationId: "GATE1",
     });
 
-    const wrongFace = await call(kioskPunch, req("POST", "/api/punch", { action: "punch", identity, moment: "IN", evidence: evidence(vec(9)) }, DEVICE_KEY));
+    const wrongFace = await call(kioskPunch, req("POST", "/api/punch", { action: "punch", identity, slip, moment: "IN", evidence: evidence(vec(9)) }, DEVICE_KEY));
         expect(wrongFace.status).toBe(403);
 
-    const checkIn = await call(kioskPunch, req("POST", "/api/punch", { action: "punch", identity, moment: "IN", evidence: evidence(close(1)) }, DEVICE_KEY));
+    const checkIn = await call(kioskPunch, req("POST", "/api/punch", { action: "punch", identity, slip, moment: "IN", evidence: evidence(close(1)) }, DEVICE_KEY));
     expect(checkIn.status).toBe(200);
     const inBody = await checkIn.json();
     expect(inBody.moment).toBe("IN");
@@ -193,9 +199,10 @@ describe("office kiosk and hour extension", () => {
     expect(inBody.presence.method).toBe("FACE");
 
     // Same device, same screen: the checkout re-identifies and punches out.
-    const reidentified = await call(kioskPunch, req("POST", "/api/punch", { action: "identify", employeeId: "e", similarity: 0.99, quality: 90 }, DEVICE_KEY));
-    const outIdentity = (await reidentified.json()).identity;
-    const checkOut = await call(kioskPunch, req("POST", "/api/punch", { action: "punch", identity: outIdentity, moment: "OUT", evidence: evidence(close(1)) }, DEVICE_KEY));
+    const reidentified = await (await call(kioskPunch, req("POST", "/api/punch", scan(close(1)), DEVICE_KEY))).json();
+    // The server decides the action from the day's punches.
+    expect(reidentified.moment).toBe("OUT");
+    const checkOut = await call(kioskPunch, req("POST", "/api/punch", { action: "punch", identity: reidentified.identity, slip: reidentified.slip, moment: "OUT", evidence: evidence(close(1)) }, DEVICE_KEY));
     expect(checkOut.status).toBe(200);
     expect((await checkOut.json()).record.checkOutAt).toBeTruthy();
 
@@ -211,11 +218,12 @@ describe("office kiosk and hour extension", () => {
   });
 
   it("records a face attempt for a rejected match so HR can see repeated failures", async () => {
-    const identified = await call(kioskPunch, req("POST", "/api/punch", { action: "identify", employeeId: "e", similarity: 0.99, quality: 90 }, DEVICE_KEY));
-    const { identity } = await identified.json();
+    const identified = await call(kioskPunch, req("POST", "/api/punch", { action: "identify", descriptor: close(1), quality: 90, capturedAt: new Date().toISOString() }, DEVICE_KEY));
+    const { identity, slip } = await identified.json();
     await call(kioskPunch, req("POST", "/api/punch", {
       action: "punch",
       identity,
+      slip,
       moment: "IN",
       evidence: { method: "FACE", descriptor: vec(9), similarity: 0.99, quality: 90, capturedAt: new Date().toISOString(), templateId: "t-e", stationId: "GATE1" },
     }, DEVICE_KEY));
@@ -286,6 +294,11 @@ describe("office kiosk and hour extension", () => {
     // Comp-off is credited to the CO leave balance (8 h day: 48 min = 0.1 day).
     const balance = await shared.db.leaveBalance.findFirstOrThrow({ where: { employeeId: "e", leaveTypeId: co.id } });
     expect(Number(balance.entitled)).toBe(0.1);
+    // ...and tracked as a credit that lapses compOffExpiryDays (default 90) after it was earned.
+    const credit = await shared.db.compOffCredit.findFirstOrThrow({ where: { employeeId: "e", leaveTypeId: co.id } });
+    expect(Number(credit.days)).toBe(0.1);
+    expect(credit.sourceId).toBe(request.id);
+    expect(credit.expiresOn!.getTime() - credit.earnedOn.getTime()).toBe(90 * 86_400_000);
 
     // Payable minutes (60 - 48) flow into the normal overtime ledger.
     const ot = await shared.db.overtimeLog.findFirstOrThrow({ where: { employeeId: "e" } });

@@ -12,11 +12,20 @@
  * 240-day interpretation is opt-in after compliance review. Death/disablement
  * exceptions require a separate reviewed process; this engine does not infer them.
  * A fraction exceeding six months counts as another year for the amount.
+ *
+ * Formula factors: a published GRATUITY statutory rule (ceilingAmount,
+ * daysPerYear, divisor, minimumServiceYears; see settlement-gratuity.ts)
+ * wins. Without one, the documented defaults below keep the previous
+ * behaviour: ceiling 20,00,000, 15 days' wages per completed year, a 26-day
+ * month and five years of continuous service.
  */
 export const GRATUITY_CEILING = 2_000_000;
 /** Reviewed, opt-in fifth-year eligibility threshold. */
 export const GRATUITY_FIFTH_YEAR_DAYS = 240;
 export const GRATUITY_MIN_YEARS = 5;
+/** Default days' wages per completed year and day divisor (without a published rule). */
+export const GRATUITY_DAYS_PER_YEAR = 15;
+export const GRATUITY_DIVISOR = 26;
 
 export interface GratuityInput {
   dateOfJoining: Date;
@@ -29,6 +38,14 @@ export interface GratuityInput {
   ceiling?: number;
   /** Enable only after review of jurisdiction and continuous-service evidence. */
   allow240DayEligibility?: boolean;
+  /** Days' wages per completed year (published rule); default GRATUITY_DAYS_PER_YEAR. */
+  daysPerYear?: number;
+  /** Monthly wage ÷ divisor = a day's wage (published rule); default GRATUITY_DIVISOR. */
+  divisor?: number;
+  /** Minimum continuous service in years (published rule); default GRATUITY_MIN_YEARS. */
+  minimumServiceYears?: number;
+  /** Where the factors came from, printed in the basis (e.g. "rule:<id> v2"). */
+  source?: string;
 }
 
 export interface ServicePeriod {
@@ -53,6 +70,7 @@ export function servicePeriod(
   dateOfJoining: Date,
   lastWorkingDay: Date,
   allow240DayEligibility = false,
+  minimumServiceYears = GRATUITY_MIN_YEARS,
 ): ServicePeriod {
   const dateOfLeaving = new Date(
     Date.UTC(lastWorkingDay.getUTCFullYear(), lastWorkingDay.getUTCMonth(), lastWorkingDay.getUTCDate() + 1),
@@ -93,13 +111,17 @@ export function servicePeriod(
       eligible: false,
     };
 
+  // Whole years only for the 240-day reading; a fractional minimum is compared on elapsed years.
+  const minYears = Math.max(0, minimumServiceYears);
+  const elapsed = years + months / 12 + days / 365;
   const eligible =
-    years >= GRATUITY_MIN_YEARS ||
+    (Number.isInteger(minYears) ? years >= minYears : elapsed >= minYears) ||
     (allow240DayEligibility &&
-      years === GRATUITY_MIN_YEARS - 1 &&
+      Number.isInteger(minYears) && minYears >= 1 &&
+      years === minYears - 1 &&
       end -
         Date.UTC(
-          dateOfJoining.getUTCFullYear() + 4,
+          dateOfJoining.getUTCFullYear() + minYears - 1,
           dateOfJoining.getUTCMonth(),
           dateOfJoining.getUTCDate(),
         ) >=
@@ -132,12 +154,17 @@ export interface GratuityResult {
 const round2 = (value: number) => Math.round(value * 100) / 100;
 
 export function computeGratuity(input: GratuityInput): GratuityResult {
+  const minYears = input.minimumServiceYears ?? GRATUITY_MIN_YEARS;
   const service = servicePeriod(
     input.dateOfJoining,
     input.dateOfLeaving,
     input.allow240DayEligibility,
+    minYears,
   );
   const ceiling = input.ceiling ?? GRATUITY_CEILING;
+  const perYear = input.daysPerYear ?? GRATUITY_DAYS_PER_YEAR;
+  const divisor = input.divisor ?? GRATUITY_DIVISOR;
+  const source = input.source ? ` · factors: ${input.source}` : "";
   const wages =
     Math.max(0, input.basicMonthly) +
     Math.max(0, input.dearnessAllowanceMonthly ?? 0);
@@ -162,9 +189,9 @@ export function computeGratuity(input: GratuityInput): GratuityResult {
   if (!service.eligible) {
     return {
       ...base,
-      basis: `Service ${service.years}y ${service.months}m ${service.days}d (${service.totalDays} days) — below the five-year continuous-service threshold`,
+      basis: `Service ${service.years}y ${service.months}m ${service.days}d (${service.totalDays} days) — below the ${minYears === 5 ? "five" : minYears}-year continuous-service threshold${source}`,
       reason:
-        "Less than five years of continuous service; gratuity is payable only on the statutory exceptions (death/disablement)",
+        `Less than ${minYears === 5 ? "five" : minYears} years of continuous service; gratuity is payable only on the statutory exceptions (death/disablement)`,
     };
   }
   if (wages <= 0) {
@@ -176,15 +203,15 @@ export function computeGratuity(input: GratuityInput): GratuityResult {
     };
   }
 
-  // 15 days' wages per completed year, with a 26-day month.
-  const gross = round2((wages * 15 * service.completedYears) / 26);
+  // `perYear` days' wages per completed year, with a `divisor`-day month (defaults 15 and 26).
+  const gross = round2((wages * perYear * service.completedYears) / divisor);
   const amount = Math.min(gross, ceiling);
   const basis = [
     `Service ${service.years}y ${service.months}m (${service.completedYears} completed years)`,
-    `wages ₹${round2(wages).toFixed(2)}/month = ₹${round2((wages * 15) / 26).toFixed(2)} per 15 days`,
-    `${round2((wages * 15) / 26).toFixed(2)} × ${service.completedYears} = ₹${gross.toFixed(2)}`,
+    `wages ₹${round2(wages).toFixed(2)}/month = ₹${round2((wages * perYear) / divisor).toFixed(2)} per ${perYear} days (÷ ${divisor})`,
+    `${round2((wages * perYear) / divisor).toFixed(2)} × ${service.completedYears} = ₹${gross.toFixed(2)}`,
     `ceiling ₹${ceiling.toFixed(2)}${gross > ceiling ? " applied" : ""}`,
-  ].join(" · ");
+  ].join(" · ") + source;
 
   return {
     eligible: true,

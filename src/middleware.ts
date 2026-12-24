@@ -11,6 +11,9 @@ const SESSION_COOKIE = "nupurhrms_session";
  */
 const PAGE_ROLES: [prefix: string, roles: string[]][] = [
   ["/tasks", ["ADMIN", "HR"]],
+  // attendance.correct and devices.manage default to ADMIN/HR (src/lib/permissions.ts).
+  ["/attendance/corrections", ["ADMIN", "HR"]],
+  ["/attendance/devices", ["ADMIN", "HR"]],
   ["/settlements", ["ADMIN", "HR"]],
   ["/compensation", ["ADMIN", "HR"]],
   ["/payroll/structures", ["ADMIN", "HR"]],

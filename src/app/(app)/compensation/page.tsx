@@ -20,7 +20,7 @@ export default function Policies(){
  <div className="col-span-full flex flex-wrap items-center gap-2 text-sm">Monthly PT slabs starting at ₹0<button type="button" className="btn-secondary" disabled={slabs>=30} onClick={()=>setSlabs(slabs+1)}>Add slab</button><button type="button" className="btn-secondary" disabled={slabs===1} onClick={()=>setSlabs(slabs-1)}>Remove last</button></div>
  {Array.from({length:slabs},(_,i)=><div className="grid grid-cols-2 gap-2" key={i}><Input name={`to${i}`} label={`Slab ${i+1} up to ₹`} type="number"/><Input name={`pt${i}`} label="Tax ₹" type="number"/></div>)}
  </Entry></details>
- <p className="mt-3 text-xs text-slate-500">Benefits are monthly amounts in rupees. Only an independently designated administrator may approve. Monthly policies cannot be edited after review.</p>
+ <p className="mt-3 text-xs text-slate-500">Benefits are monthly amounts in rupees. Only an independently designated administrator may approve. Monthly policies cannot be edited after review. Professional tax and labour welfare fund follow the published PT and LWF rules of the state of the employee plant; the PT slabs here apply only to employees whose plant has no state, and the welfare fund amounts are not deducted without a published LWF rule.</p>
  </Card>
  {!data.rows.length&&<EmptyState title="No policy proposals"/>}
  {data.rows.map(r=><Card key={r.id} title={`${r.employee.employeeCode} · ${r.employee.firstName} ${r.employee.lastName}`} subtitle={`${r.date.slice(0,7)} – ${r.expires.slice(0,7)} · ${r.terms.state} · ${r.terms.category}`} action={<Badge>{r.status}</Badge>}>

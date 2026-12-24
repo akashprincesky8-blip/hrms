@@ -1,5 +1,5 @@
 import { teamScope } from "@/lib/workforce";
-import { plantEmployeeFilter } from "@/lib/plant-scope";
+import { plantEmployeeFilter, plantIdsFor, scopedEmployeeWhere } from "@/lib/plant-scope";
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import bcrypt from "bcryptjs";
@@ -7,29 +7,43 @@ import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { dateOnlySchema, parsePagination, paginationMeta } from "@/lib/validation";
 import { parseDateOnly } from "@/lib/utils";
-import { writeAudit } from "@/lib/audit";
-import { assignStructureOnHire } from "@/lib/salary";
+import { isPermission, requirePermission } from "@/lib/permissions";
+import { createEmployeeTx } from "@/lib/employee-create";
 import type { Prisma } from "@prisma/client";
-import { LIFECYCLES, isLifecycle, lifecycleMap, lifecycleWhere, recordStatusChange } from "@/lib/lifecycle";
-import { assertUniqueIdentity, assertValidManager, bankAccountSchema, ifscSchema, panSchema, sensitiveFieldsSet, skillCategorySchema, uanSchema } from "./_lib";
+import { LIFECYCLES, isLifecycle, lifecycleMap, lifecycleWhere } from "@/lib/lifecycle";
+import { bankAccountSchema, ifscSchema, panSchema, skillCategorySchema, stripForManager, uanSchema } from "./_lib";
 
 const EMPLOYEE_STATUSES = ["ACTIVE", "ON_LEAVE", "SUSPENDED", "EXITED"] as const;
+
+function optionRows(companyId: string, scope: Prisma.EmployeeWhereInput) {
+  return db.employee.findMany({
+    where: { companyId, status: { not: "EXITED" }, AND: [scope] },
+    select: { id: true, employeeCode: true, firstName: true, lastName: true },
+    orderBy: { employeeCode: "asc" },
+    take: 20000,
+  });
+}
 
 export const GET = handle(async (req: Request) => {
   const url = new URL(req.url);
 
   // ?view=options: every current employee as a pick-list entry (e.g. the
   // "reports to" picker), unpaginated and without pay or statutory fields.
+  // Without ?for= it is the ADMIN/HR list (narrowed by plant access). With
+  // ?for=<permission key> any staff role may ask: the list is the people that
+  // permission covers for this user (scope + plant access), so a page can
+  // offer exactly the employees its action will accept.
   if (url.searchParams.get("view") === "options") {
+    const forKey = url.searchParams.get("for");
+    if (forKey) {
+      if (!isPermission(forKey)) return jsonError("for must be a permission key");
+      const session = await requireAuth(["ADMIN", "HR", "MANAGER", "EMPLOYEE"]);
+      const scope = await scopedEmployeeWhere(session, await requirePermission(session, forKey));
+      return Response.json({ employees: await optionRows(session.companyId, scope) });
+    }
     const session = await requireAuth(["ADMIN", "HR"]);
     // A user limited to plants picks only from those plants (ADMIN never is).
-    const employees = await db.employee.findMany({
-      where: { companyId: session.companyId, status: { not: "EXITED" }, AND: [await plantEmployeeFilter(session)] },
-      select: { id: true, employeeCode: true, firstName: true, lastName: true },
-      orderBy: { employeeCode: "asc" },
-      take: 20000,
-    });
-    return Response.json({ employees });
+    return Response.json({ employees: await optionRows(session.companyId, await plantEmployeeFilter(session)) });
   }
 
   const session = await requireAuth(["ADMIN", "HR", "MANAGER"]);
@@ -76,13 +90,7 @@ export const GET = handle(async (req: Request) => {
   const lifecycles = await lifecycleMap(db, employees);
   const withLifecycle = employees.map((employee) => ({ ...employee, lifecycle: lifecycles.get(employee.id) ?? "Live" }));
   if (session.role === "MANAGER") {
-    const safeEmployees = withLifecycle.map((employee) => {
-      const { baseSalary: _baseSalary, bankName: _bankName, bankAccount: _bankAccount, bankIfsc: _bankIfsc,
-        panNumber: _panNumber, uanNumber: _uanNumber, pfNumber: _pfNumber, esiNumber: _esiNumber, ...safe } = employee;
-      void [_baseSalary, _bankName, _bankAccount, _bankIfsc, _panNumber, _uanNumber, _pfNumber, _esiNumber];
-      return {...safe,location:employee.location ? {id:employee.location.id,name:employee.location.name}:null};
-    });
-    return Response.json({ employees: safeEmployees, pagination: paginationOut });
+    return Response.json({ employees: withLifecycle.map((employee) => stripForManager(employee)), pagination: paginationOut });
   }
   return Response.json({ employees: withLifecycle, pagination: paginationOut });
 });
@@ -101,6 +109,9 @@ const createSchema = z.object({
   // Minimum-wage skill category; null or absent = not classified yet.
   skillCategory: skillCategorySchema.nullable().optional(),
   salaryStructureId: z.string().min(1).optional(),
+  // Statutory applicability (HR/ADMIN only; defaults keep PF, EPS and PT applying).
+  pfApplicable: z.boolean().optional(), epsEligible: z.boolean().optional(),
+  higherPensionOpted: z.boolean().optional(), ptExempt: z.boolean().optional(),
   probationEndsOn: dateOnlySchema.optional(), confirmedOn: dateOnlySchema.optional(),
   createLogin: z.boolean().default(true),
 });
@@ -110,61 +121,19 @@ export const POST = handle(async (req: Request) => {
   const parsed = createSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid data"));
   const input = parsed.data;
-  const email = input.email.toLowerCase();
-  if ((input.probationEndsOn && input.probationEndsOn < input.dateOfJoining) || (input.confirmedOn && input.confirmedOn < input.dateOfJoining)) {
-    return jsonError("Probation end and confirmation date cannot be before the date of joining");
-  }
-
-  const clash = await db.employee.findFirst({
-    where: { companyId: session.companyId, OR: [{ email }, { employeeCode: input.employeeCode }] },
-  });
-  if (clash) return jsonError("An employee with this email or code already exists", 409);
-
-  const references = [
-    input.departmentId ? db.department.count({ where: { id: input.departmentId, companyId: session.companyId } }) : Promise.resolve(1),
-    input.designationId ? db.designation.count({ where: { id: input.designationId, companyId: session.companyId } }) : Promise.resolve(1),
-    input.locationId ? db.location.count({ where: { id: input.locationId, companyId: session.companyId } }) : Promise.resolve(1),
-    input.managerId ? db.employee.count({ where: { id: input.managerId, companyId: session.companyId } }) : Promise.resolve(1),
-    input.defaultShiftId ? db.shiftType.count({ where: { id: input.defaultShiftId, companyId: session.companyId } }) : Promise.resolve(1),
-  ];
-  if ((await Promise.all(references)).some((count) => count !== 1)) return jsonError("One or more selected organization values were not found", 404);
-  if (input.managerId) await assertValidManager(db, session.companyId, null, input.managerId);
-  await assertUniqueIdentity(db, session.companyId, null, input);
 
   const temporaryPassword = input.createLogin ? `Np!${randomBytes(9).toString("base64url")}` : undefined;
-  const passwordHash = temporaryPassword ? await bcrypt.hash(temporaryPassword, 12) : undefined;
-  const employee = await db.$transaction(async (tx) => {
-    const user = passwordHash ? await tx.user.create({
-      data: { email, passwordHash, role: "EMPLOYEE", companyId: session.companyId, mustChangePassword: true },
-    }) : null;
-    const employee = await tx.employee.create({
-      data: {
-        companyId: session.companyId, employeeCode: input.employeeCode, firstName: input.firstName, lastName: input.lastName,
-        email, phone: input.phone, gender: input.gender, dateOfBirth: input.dateOfBirth ? parseDateOnly(input.dateOfBirth) : null,
-        dateOfJoining: parseDateOnly(input.dateOfJoining)!, departmentId: input.departmentId || null,
-        designationId: input.designationId || null, locationId: input.locationId || null, managerId: input.managerId || null,
-        defaultShiftId: input.defaultShiftId || null, employmentType: input.employmentType, baseSalary: input.baseSalary,
-        bankName: input.bankName, bankAccount: input.bankAccount, bankIfsc: input.bankIfsc, panNumber: input.panNumber,
-        uanNumber: input.uanNumber, pfNumber: input.pfNumber, esiNumber: input.esiNumber, userId: user?.id,
-        noticePeriodDays: input.noticePeriodDays ?? null, skillCategory: input.skillCategory ?? null,
-        probationEndsOn: input.probationEndsOn ? parseDateOnly(input.probationEndsOn) : null,
-        confirmedOn: input.confirmedOn ? parseDateOnly(input.confirmedOn) : null,
-      },
-    });
-    await recordStatusChange(tx, { companyId: session.companyId, employeeId: employee.id, fromStatus: null, toStatus: employee.status,
-      effectiveOn: employee.dateOfJoining, reason: "Joined", changedById: session.sub, lifecycle: "Live" });
-    // Chosen structure, else the company default; none = payroll keeps using baseSalary.
-    await assignStructureOnHire(tx, { companyId: session.companyId, employeeId: employee.id, structureId: input.salaryStructureId ?? null,
-      basic: input.baseSalary, effectiveFrom: employee.dateOfJoining, actorUserId: session.sub });
-    // Identity and org placement only; pay and statutory numbers are named, never stored.
-    await writeAudit({ companyId: session.companyId, userId: session.sub, action: "EMPLOYEE_CREATED", entity: "Employee", entityId: employee.id, meta: {
-      employeeCode: employee.employeeCode, name: `${employee.firstName} ${employee.lastName}`, email,
-      dateOfJoining: input.dateOfJoining, employmentType: employee.employmentType,
-      departmentId: employee.departmentId, designationId: employee.designationId, locationId: employee.locationId,
-      managerId: employee.managerId, defaultShiftId: employee.defaultShiftId, skillCategory: employee.skillCategory, login: !!user,
-      sensitiveFieldsSet: sensitiveFieldsSet(input),
-    } }, tx);
-    return employee;
-  });
+  const passwordHash = temporaryPassword ? await bcrypt.hash(temporaryPassword, 12) : null;
+  const plants = await plantIdsFor(session);
+  // All checks, the login, status history, structure on hire and the audit
+  // live in createEmployeeTx (shared with the recruitment offer conversion).
+  const employee = await db.$transaction((tx) => createEmployeeTx(tx, { companyId: session.companyId, sub: session.sub, plants }, {
+    ...input,
+    dateOfJoining: parseDateOnly(input.dateOfJoining)!,
+    dateOfBirth: input.dateOfBirth ? parseDateOnly(input.dateOfBirth) : null,
+    probationEndsOn: input.probationEndsOn ? parseDateOnly(input.probationEndsOn) : null,
+    confirmedOn: input.confirmedOn ? parseDateOnly(input.confirmedOn) : null,
+    passwordHash,
+  }));
   return Response.json({ employee, temporaryPassword }, { status: 201 });
 });

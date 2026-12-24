@@ -4,6 +4,7 @@ import { db } from "@/lib/db";
 import { ApiError, handle, jsonError, requireAuth } from "@/lib/api";
 import { writeAudit } from "@/lib/audit";
 import { averageDescriptor } from "@/lib/biometrics";
+import { allOf, approverEmployeeWhere } from "@/lib/plant-scope";
 
 /**
  * Face enrolment and enrolment status.
@@ -12,7 +13,8 @@ import { averageDescriptor } from "@/lib/biometrics";
  * by any read endpoint (the kiosk roster is device-key only). An employee may
  * enrol their own face once (re-enrolling needs an HR/Admin reset); enrolling
  * *someone else* is Admin-only and audited,
- * with the consent text stored next to the template.
+ * with the consent text stored next to the template. HR/Admin limited to some
+ * plants only see and act on employees of those plants.
  */
 const sample = z.array(z.number().min(-2).max(2)).length(128);
 const enrollSchema = z.object({
@@ -45,7 +47,10 @@ export const POST = handle(async (req: Request) => {
     if (!targetId) throw new ApiError(400, "Employee not specified");
     const self = targetId === session.employeeId;
     if (!self && !["ADMIN", "HR"].includes(session.role)) throw new ApiError(403, "Only HR or Admin can remove another employee's face");
-    const employee = await db.employee.findFirst({ where: { id: targetId, companyId: session.companyId }, select: { id: true } });
+    const employee = await db.employee.findFirst({
+      where: self ? { id: targetId, companyId: session.companyId } : allOf({ id: targetId, companyId: session.companyId }, await approverEmployeeWhere(session)),
+      select: { id: true },
+    });
     if (!employee) throw new ApiError(404, "Employee not found");
     const active = await db.faceTemplate.findFirst({ where: { companyId: session.companyId, employeeId: employee.id, status: "ACTIVE" } });
     if (!active) throw new ApiError(404, "No active face enrolment");
@@ -66,7 +71,10 @@ export const POST = handle(async (req: Request) => {
       ? await db.employee.findFirst({ where: { id: session.employeeId, companyId: session.companyId }, select: { id: true } })
       : null
     : await db.employee.findFirst({
-        where: { companyId: session.companyId, employeeCode: d.employeeCode ?? "", status: { in: ["ACTIVE", "ON_LEAVE"] } },
+        where: allOf(
+          { companyId: session.companyId, employeeCode: d.employeeCode ?? "", status: { in: ["ACTIVE", "ON_LEAVE"] } },
+          await approverEmployeeWhere(session),
+        ),
         select: { id: true },
       });
   if (!employee) throw new ApiError(404, "Select an active employee of this company");
@@ -158,8 +166,9 @@ export const GET = handle(async (req: Request) => {
     });
   }
 
+  const visible = await approverEmployeeWhere(session);
   const employees = await db.employee.findMany({
-    where: { companyId: session.companyId, status: { in: ["ACTIVE", "ON_LEAVE"] } },
+    where: allOf({ companyId: session.companyId, status: { in: ["ACTIVE", "ON_LEAVE"] } }, visible),
     select: {
       id: true,
       employeeCode: true,
@@ -173,7 +182,11 @@ export const GET = handle(async (req: Request) => {
   });
   const failures = await db.faceAttempt.groupBy({
     by: ["employeeId"],
-    where: { companyId: session.companyId, outcome: "NO_MATCH", createdAt: { gte: new Date(Date.now() - 7 * 86400000) } },
+    where: {
+      companyId: session.companyId, outcome: "NO_MATCH", createdAt: { gte: new Date(Date.now() - 7 * 86400000) },
+      // Plant-limited HR: failures of their own plants' employees only.
+      ...(Object.keys(visible).length ? { employeeId: { in: employees.map((e) => e.id) } } : {}),
+    },
     _count: { _all: true },
   });
   const failureMap = new Map(failures.map((f) => [f.employeeId, f._count._all]));

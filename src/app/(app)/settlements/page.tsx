@@ -9,11 +9,16 @@ const amounts={salary:'Unpaid salary (last month)',arrears:'Additional salary ar
 const COMPUTED=['salary','leave','notice','noticePay','gratuity'] as const;
 type ComputedKey=typeof COMPUTED[number];
 type Field={amount:number|null;working:string};
-type Computed={lastDay:string;wageError?:string;fields:Record<ComputedKey,Field>;inServiceEncashments:{id:string;days:number;amount:number;status:string}[];heldSalaries:{rows:{id:string;month:string;reason:string;status:string;netPay:number|null}[];total:number;working:string};advance:{amount:number;count:number;working:string};assets?:Assets;proposedNet:number};
+type Tax={fy:string;regime:string;gross:number;exempt:{gratuity:number;leave:number;basis:string|null};taxable:number;tds:number|null;source:string;working:string;deducted?:number};
+type Lines={amount:number;working:string};
+type Bonus={eligible:boolean|null;minimum:number|null;maximum:number|null;working:string;notes:string[]};
+type Computed={lastDay:string;wageError?:string;fields:Record<ComputedKey,Field>;inServiceEncashments:{id:string;days:number;amount:number;status:string}[];inServicePayable?:Lines;recoveries?:{canteen:Lines;fines:Lines&{warnings:string[]};benefits:Lines};fineRefunds?:Lines;bonus?:Bonus;tax?:Tax;heldSalaries:{rows:{id:string;month:string;reason:string;status:string;netPay:number|null}[];total:number;working:string};advance:{amount:number;count:number;working:string};assets?:Assets;proposedNet:number};
 // Unreturned assets and approved asset recoveries (deducted as assetRecovery; a different figure needs a reason).
 type Assets={unreturned:{assignmentId:string;name:string;assetTag:string|null;assignedAt:string;dueBackOn:string|null}[];recoveries:{id:string;name:string;assetTag:string|null;reason:string;amount:number;workingLines:string[]}[];pending:{id:string;name:string;assetTag:string|null;reason:string;proposedAmount:number}[];amount:number;working:string};
 type Preview={employee:{code:string;name:string};eligible:boolean;amount:number;gross:number;ceiling:number;capped:boolean;completedYears:number;basis:string;reason?:string;basicMonthly:number;computed:Computed};
-type Case={id:string;employee:{employeeCode:string;firstName:string;lastName:string};lastDay:string;status:string;preparedBy:string;net:string;paymentRef?:string;note?:string;breakdown:Record<string,string|number>&{computed?:Partial<Record<ComputedKey,number|null>>;overrideReasons?:Partial<Record<ComputedKey|'assetRecovery',string>>}};
+type Case={id:string;employee:{employeeCode:string;firstName:string;lastName:string};lastDay:string;status:string;preparedBy:string;net:string;paymentRef?:string;note?:string;breakdown:Record<string,string|number>&{computed?:Partial<Record<ComputedKey,number|null>>;overrideReasons?:Partial<Record<ComputedKey|'assetRecovery'|'tds',string>>;tax?:Tax}};
+// Fields of the prepare form that are not plain amounts.
+const EXTRA=['tds','exemptGratuity','exemptLeave','exemptBasis','assetRecovery'];
 export default function Settlements(){
  const {data,feedback,busy,save}=useRegister<{admin:boolean;sub:string;rows:Case[]}>('/api/settlements');
  const [preview,setPreview]=useState<Preview|null>(null);
@@ -24,9 +29,10 @@ export default function Settlements(){
  <div className="my-3"><SeparationPrefill/></div>
  <div className="mb-3"><FnfPreview onResult={setPreview}/></div>
  <Entry key={preview?.employee.code??'blank'} label="Submit for independent approval" submit={v=>{
-  const reasons=Object.fromEntries([...COMPUTED.filter(k=>k!=='gratuity'),'assetRecovery'].filter(k=>v[`reason_${k}`]?.trim()).map(k=>[k,v[`reason_${k}`].trim()]));
-  const rest=Object.fromEntries(Object.entries(v).filter(([k])=>!k.startsWith('reason_')&&k!=='assetRecovery'));
-  return save({...rest,action:'prepare',...Object.fromEntries(Object.keys(amounts).map(k=>[k,Number(v[k])])),...(v.assetRecovery!==undefined&&v.assetRecovery!==''?{assetRecovery:Number(v.assetRecovery)}:{}),...(Object.keys(reasons).length?{reasons}:{})});
+  const reasons=Object.fromEntries([...COMPUTED.filter(k=>k!=='gratuity'),'assetRecovery','tds'].filter(k=>v[`reason_${k}`]?.trim()).map(k=>[k,v[`reason_${k}`].trim()]));
+  const rest=Object.fromEntries(Object.entries(v).filter(([k])=>!k.startsWith('reason_')&&!EXTRA.includes(k)));
+  const exemptions={gratuity:Number(v.exemptGratuity||0),leave:Number(v.exemptLeave||0),...(v.exemptBasis?.trim()?{basis:v.exemptBasis.trim()}:{})};
+  return save({...rest,action:'prepare',...Object.fromEntries(Object.keys(amounts).map(k=>[k,Number(v[k])])),...(v.assetRecovery!==undefined&&v.assetRecovery!==''?{assetRecovery:Number(v.assetRecovery)}:{}),...(v.tds!==undefined&&v.tds!==''?{tds:Number(v.tds)}:{}),exemptions,...(Object.keys(reasons).length?{reasons}:{})});
  }}>
  <Input label="Exited employee code" name="code" initial={preview?.employee.code}/><Input label="Receiving employee code" name="receiver"/><Input label="Pending work and tasks" name="pendingWork"/><Input label="Assets, ID and document return" name="assets"/><Input label="Access revoked / transferred (no passwords)" name="access"/><Input label="Department and HR clearance references" name="clearance"/>
  {Object.entries(amounts).map(([k,v])=>{
@@ -35,8 +41,13 @@ export default function Settlements(){
  })}
  {c?.assets&&(c.assets.amount>0||c.assets.recoveries.length>0)&&<div><Input type="number" initial={String(c.assets.amount)} name="assetRecovery" label="Approved asset recovery (₹)"/><p className="mt-1 text-[11px] text-slate-500">Approved <b>{fmtMoney(c.assets.amount)}</b>: {c.assets.working}. Never more than approved.</p></div>}
  <Input name="gratuityBasis" label="Eligibility and verified calculation reference (also the reason if gratuity differs)"/>
+ <div><Input type="number" initial="0" name="exemptGratuity" label="Exempt part of gratuity u/s 10(10) (₹, optional)"/><p className="mt-1 text-[11px] text-slate-500">Gratuity and leave encashment are taxed in full unless you enter the exempt amount and its basis.</p></div>
+ <Input type="number" initial="0" name="exemptLeave" label="Exempt part of leave encashment u/s 10(10AA) (₹, optional)"/>
+ <Input name="exemptBasis" optional label="Basis of the exempt amounts (section and how the limit was worked out)"/>
+ <div><Input type="number" initial={c?.tax?.tds!=null?String(c.tax.tds):'0'} name="tds" label="Income tax (TDS) to deduct (₹)"/>{c?.tax&&<p className="mt-1 text-[11px] text-slate-500">{c.tax.tds!=null?<>Computed on the computed figures <b>{fmtMoney(c.tax.tds)}</b>: </>:null}{c.tax.working}. On submit the TDS is recomputed from the figures entered and exemptions; a different figure needs a reason.</p>}</div>
  {c&&COMPUTED.filter(k=>k!=='gratuity'&&c.fields[k].amount!=null).map(k=><Input key={`reason_${k}`} name={`reason_${k}`} optional label={`Reason if ${amounts[k].toLowerCase()} differs from computed`}/>)}
  {c?.assets&&(c.assets.amount>0||c.assets.recoveries.length>0)&&<Input name="reason_assetRecovery" optional label="Reason if the asset recovery differs from approved"/>}
+ <Input name="reason_tds" optional label="Reason if the TDS differs from the computed TDS"/>
  </Entry></details></Card>
  {!data.rows.length&&<EmptyState title="No settlements"/>}
  {data.rows.map(r=><Card key={r.id} title={`${r.employee.employeeCode} · ${r.employee.firstName} ${r.employee.lastName} · ${Number(r.net)<0?`Recoverable from employee ${fmtMoney(-Number(r.net))}`:fmtMoney(r.net)}`} subtitle={`Last day ${fmtDate(r.lastDay)} · Advance recovery ${fmtMoney(r.breakdown.advance)}`} action={<Badge>{r.status}</Badge>}>
@@ -111,7 +122,16 @@ function FnfPreview({onResult}:{onResult:(p:Preview|null)=>void}){
     <li><b>Advance recovery</b>: {fmtMoney(c.advance.amount)} · {c.advance.working}</li>
     <li><b>Held salary</b>: {c.heldSalaries.working}{c.heldSalaries.rows.map(h=><span key={h.id} className="block pl-3">{h.month} · {h.status.toLowerCase().replace('_',' ')}{h.netPay!=null&&<> · {fmtMoney(h.netPay)}</>} · {h.reason}</span>)}</li>
     {c.assets&&<AssetItems a={c.assets}/>}
-    {c.inServiceEncashments.length>0&&<li className="text-amber-700"><b>In-service encashment</b>: {c.inServiceEncashments.length} request(s) still pending or unpaid ({c.inServiceEncashments.reduce((s,e)=>s+e.days,0)} day(s)); they are not part of this settlement.</li>}
+    {c.inServicePayable&&c.inServicePayable.amount>0&&<li><b>Approved in-service encashment (paid here)</b>: {fmtMoney(c.inServicePayable.amount)} · {c.inServicePayable.working}</li>}
+    {c.inServiceEncashments.some(e=>e.status==='PENDING')&&<li className="text-amber-700"><b>In-service encashment</b>: {c.inServiceEncashments.filter(e=>e.status==='PENDING').length} request(s) still pending; decide or cancel them (they are not part of this settlement).</li>}
+    {c.recoveries&&<>
+     <li><b>Canteen recovery</b>: {fmtMoney(c.recoveries.canteen.amount)} · {c.recoveries.canteen.working}</li>
+     <li><b>Fine recovery</b>: {fmtMoney(c.recoveries.fines.amount)} · {c.recoveries.fines.working}</li>
+     <li><b>Benefit premium recovery</b>: {fmtMoney(c.recoveries.benefits.amount)} · {c.recoveries.benefits.working}</li>
+    </>}
+    {c.fineRefunds&&c.fineRefunds.amount>0&&<li><b>Fine refund (paid here)</b>: {fmtMoney(c.fineRefunds.amount)} · {c.fineRefunds.working}</li>}
+    {c.tax&&<li><b>Income tax (TDS)</b>: {c.tax.tds!=null?fmtMoney(c.tax.tds):'not computed'} · {c.tax.working}</li>}
+    {c.bonus&&<li><b>Statutory bonus (suggestion only, not added)</b>: {c.bonus.minimum!=null?<>{fmtMoney(c.bonus.minimum)} to {fmtMoney(c.bonus.maximum??c.bonus.minimum)} · </>:null}{c.bonus.working}{c.bonus.notes.length>0&&<span className="block pl-3 text-slate-500">{c.bonus.notes.join(' ')}</span>}</li>}
    </ul>
   </div>}
  </div>
@@ -124,6 +144,7 @@ function CaseFigures({b}:{b:Case['breakdown']}){
  return <div className="mb-3 overflow-x-auto"><table className="w-full text-xs"><thead><tr className="text-left text-slate-500"><th className="py-1 pr-3">Figure</th><th className="pr-3">Settled</th><th className="pr-3">Computed</th><th>Reason for change</th></tr></thead>
   <tbody>{COMPUTED.map(k=><tr key={k} className="border-t border-slate-100"><td className="py-1 pr-3">{amounts[k]}</td><td className="pr-3">{fmtMoney(Number(b[k]??0))}</td><td className="pr-3">{computed[k]!=null?fmtMoney(computed[k]!):'not computed'}</td><td>{b.overrideReasons?.[k]??(k==='gratuity'&&computed.gratuity!=null&&Number(b.gratuity??0)!==computed.gratuity?String(b.gratuityBasis??''):'')}</td></tr>)}</tbody></table>
   {b.assetRecovery!=null&&<p className="mt-1">Asset recovery {fmtMoney(Number(b.assetRecovery))} (approved {fmtMoney(Number(b.assetRecoveryApproved??0))}){b.overrideReasons?.assetRecovery&&<> · {b.overrideReasons.assetRecovery}</>}{b.assetRecoveryItems&&<span className="block text-slate-500">{String(b.assetRecoveryItems)}</span>}</p>}
+  {b.tax&&<p className="mt-1">Income tax (TDS) {fmtMoney(b.tax.deducted??0)} on taxable {fmtMoney(b.tax.taxable)} (FY {b.tax.fy}, {b.tax.regime} regime{b.tax.tds!=null?`, computed ${fmtMoney(b.tax.tds)}`:', not computed'}){b.overrideReasons?.tds&&<> · {b.overrideReasons.tds}</>}{(b.tax.exempt.gratuity>0||b.tax.exempt.leave>0)&&<span className="block text-slate-500">Exempt: gratuity {fmtMoney(b.tax.exempt.gratuity)}, leave {fmtMoney(b.tax.exempt.leave)} · {b.tax.exempt.basis}</span>}</p>}
   {b.heldSalaryToRelease!=null&&<p className="mt-1 text-amber-700">Held salary {fmtMoney(b.heldSalaryToRelease)} ({String(b.heldSalaryMonths??'')}) to be released via approval; not part of this settlement.</p>}
  </div>
 }

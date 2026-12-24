@@ -83,3 +83,26 @@ export function clientIp(req: Request): string {
   if (fwd) return fwd.split(",")[0].trim();
   return req.headers.get("x-real-ip")?.trim() || "unknown-proxy-client";
 }
+
+/**
+ * Failed sign-ins tolerated in a 15-minute window before every attempt for
+ * that company (or, globally, for everyone) is slowed down. A budget only
+ * adds delay; it never refuses or locks an account.
+ */
+export const LOGIN_FAILURE_BUDGET = { windowMs: 15 * 60 * 1000, perCompany: 100, global: 1000 } as const;
+
+/** Upper bound on the deliberate sign-in delay. */
+export const MAX_LOGIN_DELAY_MS = 8000;
+
+/**
+ * Deliberate delay before a password is checked. The first three failures
+ * on an email cost nothing (typos); after that each failure doubles the wait
+ * (0.5s, 1s, 2s, 4s, capped at 4s). A spent company or global failure budget
+ * adds 2s each. Applied whatever the outcome, so it reveals nothing.
+ */
+export function loginDelayMs(input: { recentEmailFailures: number; companyOverBudget?: boolean; globalOverBudget?: boolean }): number {
+  const failures = Math.max(0, Math.floor(input.recentEmailFailures));
+  const perEmail = failures < 3 ? 0 : Math.min(4000, 500 * 2 ** (failures - 3));
+  const budgets = (input.companyOverBudget ? 2000 : 0) + (input.globalOverBudget ? 2000 : 0);
+  return Math.min(MAX_LOGIN_DELAY_MS, perEmail + budgets);
+}

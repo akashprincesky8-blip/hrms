@@ -17,6 +17,8 @@ import {
   type PunchResult,
 } from "@/lib/punch-log";
 import { writeAudit } from "@/lib/audit";
+import { MAX_JSON_BYTES } from "@/lib/body";
+import { readBodyOrNull } from "@/lib/kiosk-guard";
 
 /**
  * Attendance-machine ingest (our own JSON contract, see docs/DEVICES.md).
@@ -42,7 +44,7 @@ export const POST = handle(async (req: Request) => {
   if (!(MACHINE_TYPES as readonly string[]).includes(device.deviceType)) {
     throw new ApiError(403, "Face kiosks punch through /clock. Set the device type to an attendance machine to push punches.");
   }
-  const parsed = bodySchema.safeParse(await req.json().catch(() => null));
+  const parsed = bodySchema.safeParse(await readBodyOrNull(req, MAX_JSON_BYTES));
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
     return jsonError(`Invalid punch batch${issue ? ` at ${issue.path.join(".")}: ${issue.message}` : ""}. Send 1 to ${MAX_PUNCHES_PER_BATCH} punches.`);

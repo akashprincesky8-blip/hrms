@@ -13,11 +13,11 @@ Roles required are shown per endpoint; "any" = any authenticated role.
 | GET/POST | `/api/compensation` | HR, ADMIN | Effective-dated Indian compensation proposals (state, category, notification references, eligibility, PF/ESI/PT rates, employer benefits). Approval needs `COMPLIANCE_REVIEWERS` (comma-separated Admin user IDs) and an independent reviewer. `403` when the caller is not a designated reviewer |
 | GET | `/api/settlements/preview?code=` | ADMIN, HR | Read-only statutory gratuity: calendar service, five-year eligibility by default (4 y + 240 days requires reviewed `GRATUITY_ALLOW_240_DAYS=true`), 15/26 of verified monthly basic+DA per payable year (fractions exceeding six months round up), ₹20,00,000 ceiling. DA uses earning code `DA` in the salary structure. Missing verified wages returns `409`. Returns the human-readable basis; writes nothing |
 | GET/POST | `/api/settlements` | ADMIN (+HR to prepare) | Exit handover and full-and-final settlement. Preparation requires an exited employee, the final month's paid payroll and returned assets. Gratuity above the computed entitlement is refused (`409`); discretionary additions use `other`. `GET ?id=&type=handover\|settlement` streams the PDF |
-| GET/POST | `/api/contractors/invoices` | ADMIN, HR | Provider invoices. Approval (independent Admin) reconciles every rostered worker to that month's payslip. `pay` records a completed bank payment with `paidOn`. A gratuity amount above the statutory figure for that employee is refused (`409`) and the statutory figure is stored with the breakdown |
+| GET/POST | `/api/contractors/invoices` | `contractors.manage` (review/pay company-wide; `pay` also needs `finance.pay`) | Provider invoices. `create` takes optional `supplierGstin` (else the provider's GST licence); CGST/SGST vs IGST come from the company and provider states (no hard-coded state). Approval (independent Admin) reconciles every rostered worker to that month's payslip; a second APPROVED/PAID invoice for the same provider and month is refused (`409`) unless `review` sends `supplementary: true`. `pay` records a completed bank payment with `paidOn`. A gratuity amount above the statutory figure for that employee is refused (`409`) and the statutory figure is stored with the breakdown |
 | GET | `/api/contractors/invoices/pdf?id=` | ADMIN, HR | Provider invoice PDF |
 | GET | `/api/tasks` `/api/tasks/...` | ADMIN, HR | Internal HR tasks, private comments, submit/review, reminders (Admin) and `POST /api/tasks/reminders` for a scheduler using `CRON_SECRET` |
 | GET/POST | `/api/tasks/files?taskId=` | ADMIN, HR | Private encrypted attachments (PDF/JPEG/PNG ≤2 MB) on internal tasks; HR sees only tasks assigned to them |
-| GET/POST | `/api/finance` | any / reviews ADMIN | Expense claims, salary advances with instalment ledger, petty cash vouchers |
+| GET/POST | `/api/finance` | submit `finance.claims.submit`; review `finance.review`, pay `finance.pay` (within the caller's plants) | Expense claims, salary advances with instalment ledger, petty cash vouchers (petty cash needs company-wide `finance.review`). Rows carry `canReview` / `canPay` |
 | GET/POST | `/api/documents?type=upload\|verify` | owner / ADMIN, HR | Encrypted employee documents; independent verification |
 | GET/POST | `/api/field` | any / ADMIN, HR | Client sites, daily assignments and gate passes |
 
@@ -25,21 +25,28 @@ Roles required are shown per endpoint; "any" = any authenticated role.
 
 The office door device (a single shared Android phone or tablet) authenticates
 with its **own** key, never a user session, so colleagues without a smartphone
-still punch. Every punch is re-verified server-side: the descriptor is compared
-with the stored template, then the normal attendance pipeline (geofence, shift,
-payroll lock, leave/gate-pass blocks) runs unchanged.
+still punch. The device never holds face templates: it posts the descriptor
+its camera captured, the **server** finds whose face it is (1:N over the
+company's enrolled templates) and hands back a single-use punch code. The
+punch needs that code, re-checks the face, and then the normal attendance
+pipeline (geofence, shift, payroll lock, leave/gate-pass blocks) runs
+unchanged.
+
+Flow: `identify` (descriptor) -> server 1:N match -> `{identity, slip}` (slip =
+single-use KIOSK punch code, 2 minutes, bound to the employee and the moment)
+-> `punch` (identity + slip + evidence) -> check-in / check-out.
 
 Device endpoints send `x-device-key: pdev_…`; user endpoints use the session
 cookie. The two are never accepted on the same request.
 
 | Method | Endpoint | Auth | Notes |
 | --- | --- | --- | --- |
-| GET | `/api/punch` | device key | Kiosk bootstrap: registered device, presence policy, enrolled roster (names only), company timezone and today's date. `401` for an unknown or disabled key |
-| POST | `/api/punch` `{action:"identify"}` | device key | Local match result (`employeeId`, `similarity`, `quality`) → short-lived signed identity token (90 s, bound to this device). Below `0.4` similarity the request is refused |
-| POST | `/api/punch` `{action:"punch"}` | device key | `{identity, moment:"IN"\|"OUT", evidence:{method:"FACE", descriptor, similarity, quality, capturedAt, templateId, stationId}, passkey?, operator?}`. The server recomputes the match, records a `FaceAttempt`, applies the geofence of the device's own coordinates, and runs check-in/check-out. `passkey` carries the `KIOSK_PUNCH` assertion when the policy sets `passkeyRequired`. A failed checkout because no check-in exists is reported to HR instead of inventing hours |
-| GET | `/api/punch/roster` | device key | Descriptor pack (`employeeId`, `templateId`, `code`, `name`, `vector`) for the on-device matcher. Never exposed through a user session; `Cache-Control: private, no-store` |
+| GET | `/api/punch` | device key | Kiosk bootstrap: registered device (`requiresLocation` when it is geofenced), presence policy, enrolled employees (names and codes only), company timezone and today's date. `401` for an unknown or disabled key |
+| POST | `/api/punch` `{action:"identify"}` | device key | `{descriptor (128 numbers), quality, capturedAt, moment?}`. The server checks the capture is fresh, matches the descriptor 1:N against the company's active templates with the policy's `matchThreshold`, and answers `{identity, slip, moment, templateId, similarity, employee}`: `identity` is a signed token (90 s, bound to this device), `slip` a single-use punch code (2 minutes, bound to the employee and the moment). Without `moment` the server decides IN or OUT from the day's punches. Throttled per device (40 scans / min; 15 unrecognised faces / 5 min pause the device) and per employee (8 / 10 min); bursts are audited and alert HR. An unrecognised face gets `403` |
+| POST | `/api/punch` `{action:"punch"}` | device key | `{identity, slip, moment:"IN"\|"OUT", evidence:{method:"FACE", descriptor, quality, capturedAt, ...}, passkey?, operator?, lat?, lng?, accuracy?, locatedAt?}`. The slip is checked first and consumed with the attendance write. The server re-checks the face, records a `FaceAttempt`, and runs check-in/check-out. A geofenced device (its own coordinates, else its plant's) must send a fresh fix: `lat`, `lng` and `locatedAt` no older than 2 minutes, within the fence radius (at least 50 m); its registered coordinates are never used in place of a missing fix. `passkey` carries the `KIOSK_PUNCH` assertion when the policy sets `passkeyRequired`. A failed checkout because no check-in exists is reported to HR instead of inventing hours (once per slip) |
+| GET | `/api/punch/roster` | device key | Who is enrolled on this device: `employeeId`, `code`, `name` only. Face templates are never sent to any client, so a copied device key yields no face data to replay. Bounded (`truncated: true` and `X-Roster-Truncated` when cut); `Cache-Control: private, no-store` |
 | GET | `/api/punch/status?date=` | device key | Punch flags only (`checkedIn`, `checkedOut`) so the kiosk knows whether the scanned face is checking in or out. No times, no hours, no salary |
-| POST | `/api/punch/buddy` | device key | `{code, targetEmployeeId, descriptor, quality, capturedAt}` — HR/Admin/Manager verifying a coworker. The operator's own face must match, buddy punches must be enabled on the device *and* in the company policy, and the operator cannot verify themselves. Returns a secret bound to (device, operator, employee) that `/api/punch` re-derives |
+| POST | `/api/punch/buddy` | device key | `{code, targetEmployeeId, descriptor, quality, capturedAt}` — HR/Admin/Manager verifying a coworker (the employee named by `identify`). The operator's own face must match their template on the server, buddy punches must be enabled on the device *and* in the company policy, and the operator cannot verify themselves. Returns a secret bound to (device, operator, employee) that `/api/punch` re-derives |
 | GET | `/api/punch/passkey?code=` | device key | WebAuthn options for an employee who enrolled a passkey on this phone (challenge purpose `KIOSK_PUNCH`) |
 | GET/POST | `/api/punch-devices` | ADMIN (GET also HR) | `create` returns the plaintext `pdev_…` key **once** (only its SHA-256 is stored); `update` for label/location/radius/flags; `rotate` issues a new key. `GET` adds 7-day `FaceAttempt` counts and the company's locations |
 | GET/POST | `/api/biometrics` | any / ADMIN, HR | `GET ?self=1` = your own enrolment status. HR/Admin get the status board (who is enrolled, failures in 7 days) and the verifier list. `POST {action:"enroll"}` needs 3–8 samples, `quality` and explicit `consent: true` + `consentText`; self-enrolment is open to the employee, enrolling someone else is ADMIN-only. `POST {action:"revoke"}` withdraws consent (own face) or removes it as HR/Admin. Descriptors are never returned |
@@ -50,7 +57,8 @@ cookie. The two are never accepted on the same request.
 | POST | `/api/attendance/hour-extension` `{action:"review"}` | ADMIN, HR, MANAGER | `{id, approve, approvedMinutes?, compOffMinutes?, note?}`. The requester can never review their own request. Approved minutes are capped at the requested amount; the payable part upserts an `APPROVED` `OvertimeLog` with the working-day/night multiplier, the comp-off part is stored on the request. Reviewed requests cannot be re-reviewed (`409`) |
 
 **Face data handling.** The camera frame never leaves the phone: only a
-128-number descriptor, a quality score and a capture timestamp are uploaded.
+128-number descriptor, a quality score and a capture timestamp are uploaded,
+and matching happens on the server. Stored templates never leave the server.
 Models are served from this origin (`/face-models`, `/vendor/face-api.esm.js`)
 so nothing reaches a third-party CDN. Consent text, actor and timestamp are
 stored with the template; revoking a template is immediate.
@@ -65,9 +73,9 @@ so an HR session never has to stay open on the shared device.
 
 | Method | Endpoint | Auth | Notes |
 | --- | --- | --- | --- |
-| POST | `/api/attendance/terminal` `{action:"identify",code,pin}` | — | Checks code + PIN against the bcrypt `User.pinHash`. Returns `{challenge, employee{code,name}}`; the challenge is signed, single-purpose and expires in 3 minutes. Wrong code and wrong PIN give the same `401`; unknown codes still run a bcrypt compare, so timing does not reveal who exists. Only failures count against the throttle (8 / code, plus 60 / IP when `TRUST_PROXY_HEADERS=true`, per 5 min) → `429`; a correct PIN returns its reservation |
-| POST | `/api/attendance/terminal` `{action:"sign-in",challenge}` | — | Exchanges a valid challenge for a **punch-only** session (`loginMethod:"code"`, 12 h) in its own `nupurhrms_terminal` cookie. The normal session cookie is not touched, so the HR user who set the device up stays logged in on their own browser |
-| GET/POST/DELETE | `/api/users/pins` | ADMIN (GET also HR) | `GET ?q=` roster with `hasPin`/`pinSetAt`/`lastUsedAt` and a summary. `POST {employeeCode, pin?}` sets a 4–8 digit PIN, generates one when omitted, returns the plaintext **once**, and bumps `tokenVersion`. `DELETE ?employeeCode=` revokes it. Only bcrypt hashes are stored |
+| POST | `/api/attendance/terminal` `{action:"identify",code,pin,companyCode?}` | — | Checks code + PIN against the bcrypt `User.pinHash`. Returns `{challenge, employee{code,name}}`, plus `pinUpgrade: true` and a notice when the PIN is a legacy 4- or 5-digit one (it still works; HR should issue a 6-8 digit PIN). The challenge is signed, single-purpose and expires in 3 minutes. A terminal may bind itself to one company with `companyCode` and/or a registered device key (`x-device-key`); an unknown or mismatched binding matches nobody. Wrong code and wrong PIN give the same `401`; unknown codes still run a bcrypt compare, so timing does not reveal who exists. Only failures count against the limits, and a correct PIN returns its reservations: 8 / code per 5 min, 5 / code and client (address, device or company code) per 15 min, 60 / address per 5 min when `TRUST_PROXY_HEADERS=true`, and a company budget of 50 failures per 15 min (spraying one PIN across many codes pauses that company's terminal sign-in, audited as `TERMINAL_PIN_BURST` with an alert) → `429` with `Retry-After` |
+| POST | `/api/attendance/terminal` `{action:"sign-in",challenge}` | — | Exchanges a valid challenge for a **punch-only** session (`loginMethod:"code"`) in its own `nupurhrms_terminal` cookie, which the browser drops after 15 minutes (the terminal screen ends it seconds after the punch). The normal session cookie is not touched, so the HR user who set the device up stays logged in on their own browser |
+| GET/POST/DELETE | `/api/users/pins` | ADMIN (GET also HR) | `GET ?q=` roster with `hasPin`/`pinSetAt`/`lastUsedAt` and a summary. `POST {employeeCode, pin?}` sets a 6-8 digit PIN, generates one when omitted, and returns the plaintext **once**. `DELETE ?employeeCode=` revokes it. Only bcrypt hashes are stored. Older 4- and 5-digit PINs keep working at the terminal until reset |
 | POST | `/api/attendance/sheet` `{code}` | — | "Forgot PIN": issues an attendance slip (8-character, ambiguity-free token, 30 min). The answer is identical whether or not the code exists or has a PIN (always a token, never a name), so nobody can enumerate employees. When several companies use the same code each gets its own slip, confirmable only by that company's HR |
 | POST | `/api/attendance/sheet` `{action:"preview",token}` | ADMIN, HR | Shows whose slip it is (`employee{code,name}`) so HR can check the worker's ID before confirming |
 | POST | `/api/attendance/sheet` `{action:"confirm",token}` | ADMIN, HR | HR confirms the slip at the desk. Single-use, audited (`PIN_RESET_CONFIRMED`); returns the employee |
@@ -140,7 +148,7 @@ answer `403` until it is switched on, including for the tenant administrator.
 | GET | `/api/contractors/account` | ADMIN, HR | Providers with `login: {email, isActive, lastLoginAt} \| null` and a worker count |
 | POST | `/api/contractors/account` | ADMIN, HR | `{action:"create", id, email}` makes one login per provider and returns the one-time password (shown once); `{action:"reset", id}` rotates it. Both bump `tokenVersion`, so an open portal closes |
 | PATCH | `/api/contractors/account` | ADMIN, HR | `{id, active}` disables/enables the provider login; disabling revokes the session |
-| DELETE | `/api/contractors/account?id=` | ADMIN | Removes the link, deactivates the login and keeps the audit trail |
+| DELETE | `/api/contractors/account?id=` | `contractors.manage` (company-wide) | Removes the link, deactivates the login and keeps the audit trail |
 | GET | `/api/supplier?month=YYYY-MM` | CONTRACTOR | The provider's own portal: its roster, per-worker day-wise attendance (in/out, worked, OT) and its own supplier invoices. The provider is taken from the session (`Contractor.userId`), never from the query; a `contractorId` parameter is ignored |
 
 A provider login (`Role.CONTRACTOR`) is read-only and single-purpose: no
@@ -201,7 +209,8 @@ All AI endpoints return `503` with a friendly message when the GLM service is un
 
 | Method | Endpoint | Roles | Body | Notes |
 | --- | --- | --- | --- | --- |
-| POST | `/api/ai/assistant` | any | `{ messages: [{ role: "user" \| "assistant", content ≤1200 }] }` (1–24, trimmed server-side to last 12) | Chat grounded in a role-scoped live snapshot: employees get their own attendance, leave balances and worked hours; approvers also get headcount, today's counts, pending approvals, OT hours, departments and announcements. Rate limit 10/min. Returns `{ reply }` |
+| GET | `/api/ai/assistant` | any but CONTRACTOR | Suggested questions for the caller's scope (`{ suggestions }`) |
+| POST | `/api/ai/assistant` | any but CONTRACTOR | `{ messages: [{ role: "user" \| "assistant", content ≤1200 }] }` (1–24, trimmed server-side to last 12) | Chat grounded in a role-scoped live snapshot: employees get their own attendance, leave balances and worked hours; approvers also get headcount, today's counts, pending approvals, OT hours, departments and announcements. Rate limit 10/min. Names, codes, emails, phones, PAN, Aadhaar and bank details are replaced by placeholders before the model sees them and restored in the reply; HR/ADMIN figures are limited to their plants. Returns `{ reply }` |
 | POST | `/api/ai/announcement` | ADMIN, HR | `{ points (10–800 chars), tone: "formal" \| "friendly" \| "urgent" \| "celebratory" }` | Drafts `{ draft: { title, body } }` for the publish form; publishing stays manual. Rate limit 5/min |
 | POST | `/api/ai/insights` | ADMIN, HR, MANAGER | `{ month: "YYYY-MM", type: "attendance" \| "late" \| "overtime" }` | Recomputes report rows server-side (same engine as the Reports table) and returns `{ insights, rowCount }`. Rate limit 6/min |
 

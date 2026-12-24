@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowDown, ArrowLeft, ArrowUp, Download, Play, Plus, Save, Trash2, X } from "lucide-react";
 import { api, del, patch, post } from "@/lib/client";
 import { Badge, Card, EmptyState, Field, Modal, Spinner, toast } from "@/components/ui";
+import { fmtDate, fmtInstantDate, fmtMoney, fmtTime } from "@/lib/utils";
 
 type ColumnType = "string" | "number" | "date" | "money" | "boolean";
 type FilterType = "string" | "enum" | "number" | "date" | "boolean";
@@ -84,10 +85,13 @@ function saveBlob(blob: Blob, name: string) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
+const fmtStamp = (iso: string) => `${fmtInstantDate(iso)} ${fmtTime(iso)}`;
+
 function show(v: Value, type: ColumnType) {
   if (v == null || v === "") return "—";
   if (typeof v === "boolean") return v ? "Yes" : "No";
-  if (type === "money" && typeof v === "number") return v.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (type === "money" && typeof v === "number") return fmtMoney(v);
+  if (type === "date" && typeof v === "string") return fmtDate(v);
   return String(v);
 }
 
@@ -262,7 +266,7 @@ export default function ReportBuilderPage() {
                     <td className="td">{r.datasetLabel}</td>
                     <td className="td">{r.sharedRoles.length ? r.sharedRoles.join(", ") : "—"}</td>
                     <td className="td">{scheduleText(r) ?? "—"}</td>
-                    <td className="td">{r.lastRunAt ? new Date(r.lastRunAt).toLocaleString() : "—"}</td>
+                    <td className="td">{r.lastRunAt ? fmtStamp(r.lastRunAt) : "—"}</td>
                     <td className="td">
                       <div className="flex flex-wrap justify-end gap-1">
                         <button className="btn-secondary !px-2.5 !py-1" onClick={() => runSaved(r)} disabled={busy}><Play size={13} /> Run</button>
@@ -660,7 +664,7 @@ function SnapshotsModal({ report, highlight, onClose }: { report: Saved; highlig
         <ul className="divide-y divide-slate-100">
           {snapshots.map((s) => (
             <li key={s.id} className={`flex items-center justify-between gap-3 py-2 text-sm ${s.id === highlight ? "bg-brand-50" : ""}`}>
-              <span>{new Date(s.generatedAt).toLocaleString()} · {s.rowCount} rows</span>
+              <span>{fmtStamp(s.generatedAt)} · {s.rowCount} rows</span>
               {s.expired ? <Badge tone="slate">expired</Badge> : <button className="btn-secondary !px-2.5 !py-1" onClick={() => download(s)}><Download size={13} /> CSV</button>}
             </li>
           ))}

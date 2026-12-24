@@ -3,6 +3,7 @@ import { handle, requireAuth } from "@/lib/api";
 import { requireModule } from "@/lib/modules";
 import { monthEnd, monthStart } from "@/lib/utils";
 import { monthSchema } from "@/lib/validation";
+import { requirePortalContractor } from "@/lib/contractor-compliance";
 
 /**
  * Labour provider portal — the provider's own view, nothing else.
@@ -19,7 +20,8 @@ import { monthSchema } from "@/lib/validation";
 export const GET = handle(async (req: Request) => {
   const session = await requireAuth(["CONTRACTOR"]);
   await requireModule(session.companyId);
-  const contractorId = session.contractorId!;
+  // contractors.portal OWN, and the provider id only ever from the session.
+  const contractorId = await requirePortalContractor(session);
   const url = new URL(req.url);
   const requested = url.searchParams.get("month") ?? "";
   const month = monthSchema.safeParse(requested).success ? requested : new Date().toISOString().slice(0, 7);

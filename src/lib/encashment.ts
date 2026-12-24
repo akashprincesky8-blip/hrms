@@ -3,11 +3,16 @@ import { z } from "zod";
 import { db } from "./db";
 import { ApiError } from "./errors";
 import { settlementPrefill } from "./handlers/separation";
-import { resolveOpeningBalance, type PriorBalanceLike } from "./leave";
+import { recomputeCarryForward, resolveOpeningBalance, type PriorBalanceLike } from "./leave";
 import { compensation } from "./payroll-inputs";
 import { pfWages, type SalaryComponent } from "./rules";
 import { gratuityPreview } from "./settlement-gratuity";
 import { fnfAssets, type FnfAssets } from "./assets";
+import { benefitDeductions } from "./benefits";
+import { allocateFines, loadDisciplinePolicy, loadFineCases, loadFineRefunds } from "./discipline-pay";
+import { getCompanySettings } from "./attendance";
+import { computeFnfTax, type FnfTax } from "./settlement-tax";
+import { bonusRule, bonusWagesByEmployee, fyOfDate, noBonusRule, statutoryBonus, type BonusResult } from "./settlement-bonus";
 
 /**
  * Leave encashment and the computed full & final (F&F) figures.
@@ -270,15 +275,34 @@ export function leaveYearOf(row: { basisJson: Prisma.JsonValue; createdAt: Date 
   return typeof year === "number" ? year : row.createdAt.getUTCFullYear();
 }
 
-/** Move an encashment's reserved days: approve (pending -> used) or release (pending -> available). */
+/**
+ * Move an encashment's reserved days: approve (pending -> used) or release
+ * (pending -> available), then re-derive the carry-forward of later leave
+ * years from the changed balance (recomputeCarryForward), as leave decisions do.
+ */
 export async function settleReservedDays(tx: Tx, row: { employeeId: string; leaveTypeId: string; days: Prisma.Decimal | number; basisJson: Prisma.JsonValue; createdAt: Date }, outcome: "APPROVED" | "RELEASED") {
-  const balance = await lockBalanceRow(tx, row.employeeId, row.leaveTypeId, leaveYearOf(row));
+  const year = leaveYearOf(row);
+  const balance = await lockBalanceRow(tx, row.employeeId, row.leaveTypeId, year);
   const days = Number(row.days);
   if (Number(balance.pending) + 1e-9 < days) throw new ApiError(409, "The leave balance no longer holds these encashment days; repair the balance before deciding");
   await tx.leaveBalance.update({
     where: { id: balance.id },
     data: outcome === "APPROVED" ? { pending: { decrement: days }, used: { increment: days } } : { pending: { decrement: days } },
   });
+  await recomputeCarryForward(tx, row.employeeId, row.leaveTypeId, year);
+}
+
+/**
+ * Reserve encashment days in a balance (pending += days) and re-derive the
+ * carry-forward of later years. Refuses when a later year would be left with
+ * a negative balance (days already carried forward and taken).
+ */
+export async function reserveEncashmentDays(tx: Tx, employeeId: string, leaveTypeId: string, year: number, days: number) {
+  const balance = await lockBalanceRow(tx, employeeId, leaveTypeId, year);
+  await tx.leaveBalance.update({ where: { id: balance.id }, data: { pending: { increment: days } } });
+  const overdrawn = await recomputeCarryForward(tx, employeeId, leaveTypeId, year);
+  if (overdrawn.length) throw new ApiError(409, `Encashing ${days} day(s) from ${year} would leave the ${overdrawn[0].year} balance negative (days already carried forward and taken)`);
+  return balance;
 }
 
 // ---------- Full & final computation ----------
@@ -321,13 +345,31 @@ export interface FnfComputed {
     noticePay: ComputedField & { shortfallDays?: number; ratePerDay?: number };
     gratuity: ComputedField;
   };
-  /** In-service encashments still pending or approved but unpaid: not part of the F&F figure. */
+  /** In-service encashments still pending or approved but unpaid (listed); the APPROVED ones are paid in this settlement (inServicePayable). */
   inServiceEncashments: { id: string; days: number; amount: number; status: string }[];
+  /** APPROVED in-service encashments not paid on a payslip: paid with the settlement and marked APPLIED when it is paid. */
+  inServicePayable: { amount: number; rows: { id: string; days: number; amount: number }[]; working: string };
+  /** Payroll recoveries the exit leaves behind, deducted automatically (like advances) and linked to the settlement. */
+  recoveries: {
+    canteen: { amount: number; entryIds: string[]; months: string[]; working: string };
+    fines: { amount: number; lines: { caseId: string; caseNo: string; amount: number }[]; warnings: string[]; working: string };
+    benefits: { amount: number; lines: { code: string; name: string; amount: number; enrolmentId: string }[]; working: string };
+  };
+  /** Fines lowered on appeal and still to be refunded: paid with the settlement. */
+  fineRefunds: { amount: number; lines: { caseId: string; caseNo: string; amount: number }[]; working: string };
+  /** Statutory bonus suggestion from the published BONUS rule (never added to the net; enter the bonus agreed). */
+  bonus: BonusResult;
+  /** TDS on the computed taxable figures (no exemptions); prepare recomputes it from the entered figures. */
+  tax: FnfTax;
   heldSalaries: { rows: { id: string; month: string; reason: string; status: string; netPay: number | null }[]; total: number; working: string };
   advance: { amount: number; count: number; working: string };
   /** Unreturned assets and asset recoveries; `assets.amount` (approved recoveries) is deducted as assetRecovery. */
   assets: FnfAssets;
-  /** salary + leave + notice pay + gratuity - notice recovery - advance - approved asset recovery, from the computed figures only. */
+  /**
+   * salary + leave + notice pay + gratuity + in-service encashment + fine
+   * refunds - notice recovery - advance - approved asset recovery - canteen,
+   * fine and benefit recoveries - TDS, from the computed figures only.
+   */
   proposedNet: number;
 }
 
@@ -453,8 +495,34 @@ export async function computeFnf(client: FnfClient, input: {
   // 7. Assets: unreturned issues and APPROVED recoveries (deducted), pending ones listed.
   const assets = await fnfAssets(tx, companyId, employeeId);
 
+  // 8. Approved in-service encashments never paid on a payslip (the employee exited first).
+  const payable = await tx.leaveEncashment.findMany({
+    where: { companyId, employeeId, context: "IN_SERVICE", status: "APPROVED", payslipId: null, exitCaseId: null },
+    select: { id: true, days: true, amount: true }, orderBy: { createdAt: "asc" },
+  });
+  const payableRows = payable.map((e) => ({ id: e.id, days: Number(e.days), amount: Number(e.amount) }));
+  const payableTotal = round2(payableRows.reduce((sum, e) => sum + e.amount, 0));
+  const inServicePayable = {
+    amount: payableTotal, rows: payableRows,
+    working: payableRows.length ? `${payableRows.length} approved in-service encashment(s) (${payableRows.reduce((s2, e) => s2 + e.days, 0)} day(s)) not paid on a payslip: paid with this settlement` : "No approved in-service encashment left unpaid",
+  };
+
+  // 9. Payroll recoveries left behind: canteen (incl. arrears), fine instalments, benefit premiums; fine refunds due.
+  const recoveries = await exitRecoveries(tx, { companyId, employeeId, lastDay, monthlyWage: wages?.gross ?? null });
+
+  // 10. Statutory bonus suggestion (published BONUS rule only).
+  const bonus = await bonusSuggestion(tx, { companyId, employeeId, lastDay, wages });
+
+  // 11. TDS on the computed taxable figures.
+  const tax = await computeFnfTax(tx, {
+    companyId, employeeId, lastDay,
+    amounts: { salary: salary.amount ?? 0, leave: leave.amount ?? 0, noticePay: noticePay.amount ?? 0, gratuity: gratuity.amount ?? 0, inServiceEncashment: payableTotal },
+  });
+
   const cents = (v: number | null) => Math.round((v ?? 0) * 100);
-  const proposedNet = (cents(salary.amount) + cents(leave.amount) + cents(noticePay.amount) + cents(gratuity.amount) - cents(notice.amount) - Math.round(advance * 100) - cents(assets.amount)) / 100;
+  const proposedNet = (cents(salary.amount) + cents(leave.amount) + cents(noticePay.amount) + cents(gratuity.amount) + cents(payableTotal) + cents(recoveries.fineRefunds.amount)
+    - cents(notice.amount) - Math.round(advance * 100) - cents(assets.amount)
+    - cents(recoveries.canteen.amount) - cents(recoveries.fines.amount) - cents(recoveries.benefits.amount) - cents(tax.tds)) / 100;
 
   return {
     lastDay: iso(lastDay),
@@ -462,14 +530,93 @@ export async function computeFnf(client: FnfClient, input: {
     ...(wageError ? { wageError } : {}),
     fields: { salary, leave, notice, noticePay, gratuity },
     inServiceEncashments: pendingInService.map((e) => ({ id: e.id, days: Number(e.days), amount: Number(e.amount), status: e.status })),
+    inServicePayable,
     heldSalaries: {
       rows: heldRows, total: heldTotal,
       working: heldRows.length ? `${heldRows.length} held salary month(s) (INR ${heldTotal.toFixed(2)}) to be released via approval (Salary hold); not included in this settlement` : "No held salary",
     },
     advance: { amount: advance, count: dues.length, working: dues.length ? `${dues.length} unscheduled advance due(s) deducted automatically` : "No outstanding advance" },
     assets,
+    recoveries: { canteen: recoveries.canteen, fines: recoveries.fines, benefits: recoveries.benefits },
+    fineRefunds: recoveries.fineRefunds,
+    bonus,
+    tax,
     proposedNet,
   };
+}
+
+const monthStartOf = (d: Date) => new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1));
+
+/**
+ * What payroll leaves to the settlement for an exited employee (payroll warns
+ * "recover in settlement" for these):
+ *  - canteen: every consumption up to the last day not billed to a payslip
+ *    or another settlement (the month's own rows and arrears);
+ *  - fines: outstanding instalments of decided fines, under the company's
+ *    discipline policy (fineCapPercent of the monthly wages, fineMaxMonths
+ *    from imposition) like a payroll month;
+ *  - benefit premiums of the last month that its payslip did not deduct;
+ *  - fine refunds after an appeal (paid to the employee).
+ */
+export async function exitRecoveries(client: FnfClient, input: { companyId: string; employeeId: string; lastDay: Date; monthlyWage: number | null }) {
+  const tx = client as Tx;
+  const { companyId, employeeId, lastDay } = input;
+  const month = iso(lastDay).slice(0, 7);
+  const settings = await getCompanySettings(companyId, tx);
+  const [canteenRows, fineCases, refunds, policy, premiums, slip] = await Promise.all([
+    tx.canteenConsumption.findMany({ where: { companyId, employeeId, payslipId: null, exitCaseId: null, date: { lte: lastDay } }, select: { id: true, amount: true, date: true }, orderBy: [{ date: "asc" }, { id: "asc" }] }),
+    loadFineCases(tx, companyId, [employeeId], { lastDay, timezone: settings.timezone }),
+    loadFineRefunds(tx, companyId),
+    loadDisciplinePolicy(tx, companyId),
+    benefitDeductions(tx, companyId, monthStartOf(lastDay), lastDay),
+    tx.payslip.findFirst({ where: { employeeId, payrollRun: { companyId, month } }, select: { componentsJson: true } }),
+  ]);
+  const canteenAmount = round2(canteenRows.reduce((sum, r) => sum + Number(r.amount), 0));
+  const canteenMonths = [...new Set(canteenRows.map((r) => iso(r.date).slice(0, 7)))];
+  const canteen = {
+    amount: canteenAmount, entryIds: canteenRows.map((r) => r.id), months: canteenMonths,
+    working: canteenRows.length ? `${canteenRows.length} canteen entr${canteenRows.length === 1 ? "y" : "ies"} not billed to any payslip (${canteenMonths.join(", ")}): INR ${canteenAmount.toFixed(2)} deducted` : "No unbilled canteen entries",
+  };
+
+  const cases = fineCases.get(employeeId) ?? [];
+  const allocation = cases.length
+    ? allocateFines(cases, { month, wages: input.monthlyWage ?? 0, headroomPaise: Number.MAX_SAFE_INTEGER, policy: policy.policy })
+    : { recoveries: [], warnings: [], capPaise: 0 };
+  const fineLines = allocation.recoveries.map((r) => ({ caseId: r.caseId, caseNo: r.caseNo, amount: r.amount }));
+  const fineAmount = round2(fineLines.reduce((sum, r) => sum + r.amount, 0));
+  const fineWarnings = input.monthlyWage == null && cases.length ? ["Fine instalments not computed: verify the employee's wages first", ...allocation.warnings] : allocation.warnings;
+  const fines = {
+    amount: fineAmount, lines: fineLines, warnings: fineWarnings,
+    working: !cases.length ? "No outstanding fine" : `${fineLines.map((l) => `case ${l.caseNo}: INR ${l.amount.toFixed(2)}`).join("; ") || "Nothing recoverable"} (fine cap ${policy.policy.fineCapPercent}% of monthly wages${policy.policy.fineMaxMonths != null ? `, within ${policy.policy.fineMaxMonths} month(s) of imposition` : ""})${fineWarnings.length ? `; ${fineWarnings.join("; ")}` : ""}`,
+  };
+
+  const lines = new Set((((slip?.componentsJson as { lines?: { code?: unknown }[] } | null)?.lines) ?? []).map((l) => String(l?.code ?? "")));
+  const owed = (premiums.get(employeeId) ?? []).filter((p) => p.amount > 0 && !lines.has(p.code)).map((p) => ({ code: p.code, name: p.name, amount: p.amount, enrolmentId: p.enrolmentId }));
+  const benefitAmount = round2(owed.reduce((sum, p) => sum + p.amount, 0));
+  const benefits = {
+    amount: benefitAmount, lines: owed,
+    working: owed.length ? `${month} premium${owed.length === 1 ? "" : "s"} not deducted on the last payslip: ${owed.map((p) => `${p.name} INR ${p.amount.toFixed(2)}`).join("; ")}` : `No ${month} benefit premium left undeducted`,
+  };
+
+  const mine = refunds.filter((r) => r.employeeId === employeeId).map((r) => ({ caseId: r.caseId, caseNo: r.caseNo, amount: r.amount }));
+  const refundAmount = round2(mine.reduce((sum, r) => sum + r.amount, 0));
+  const fineRefunds = {
+    amount: refundAmount, lines: mine,
+    working: mine.length ? `Fine refund after appeal: ${mine.map((r) => `case ${r.caseNo} INR ${r.amount.toFixed(2)}`).join("; ")}` : "No fine refund due",
+  };
+  return { canteen, fines, benefits, fineRefunds };
+}
+
+/** Statutory bonus for the financial year of the last day (see settlement-bonus.ts). */
+async function bonusSuggestion(tx: Tx, input: { companyId: string; employeeId: string; lastDay: Date; wages: Wages | null }): Promise<BonusResult> {
+  const employee = await tx.employee.findUnique({ where: { id: input.employeeId }, select: { location: { select: { state: true } } } });
+  const monthlyWage = input.wages ? round2(input.wages.basic + input.wages.dearnessAllowance) : 0;
+  const rule = await bonusRule(tx, input.companyId, employee?.location?.state?.trim() || null, input.lastDay);
+  if (!rule) return noBonusRule(monthlyWage);
+  if (!input.wages) return { ...noBonusRule(0), source: rule.source, working: "Statutory bonus not computed: verify the employee's wages first" };
+  const fy = fyOfDate(input.lastDay);
+  const months = (await bonusWagesByEmployee(tx, input.companyId, [input.employeeId], fy, iso(input.lastDay).slice(0, 7))).get(input.employeeId) ?? [];
+  return statutoryBonus(rule.payload, { monthlyWage, months, source: rule.source });
 }
 
 /** Fields whose entered figure differs from a computed one and has no reason. */

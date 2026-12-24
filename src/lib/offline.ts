@@ -9,6 +9,9 @@
  *   leave application and expense / advance requests. Attendance punches are
  *   never queued — the server stamps the time, and a late replay would record
  *   the wrong time.
+ * - A busy server (5xx, 408, 429) or a 409 the server marks retryable (a
+ *   write conflict, or the same request still being processed) is not a
+ *   refusal: the item stays pending and is resent with exponential backoff.
  * - Nothing is reported as done until the server answers 2xx. A queued item
  *   says "waiting to sync"; a refused one says why and stays until dismissed.
  * - Every replay carries the same Idempotency-Key, so a request whose answer
@@ -27,6 +30,8 @@ export type QueueItem = {
   attempts: number;
   state: "pending" | "failed";
   lastError?: string;
+  /** Earliest time (ms) to resend after a busy/conflict answer (backoff). */
+  nextAttemptAt?: number;
 };
 
 type Draft = { id: string; values: Record<string, string>; savedAt: number };
@@ -87,6 +92,7 @@ export async function setOfflineOwner(owner: string) {
 
 /** Wipe drafts, queue and owner (sign-out). */
 export async function clearOfflineData() {
+  cancelScheduledFlush();
   try {
     await Promise.all([QUEUE, DRAFTS, META].map((store) => tx(store, "readwrite", (s) => { s.clear(); })));
   } catch {
@@ -166,6 +172,56 @@ async function errorText(res: Response) {
   }
 }
 
+/**
+ * True when an HTTP answer means "try again later" rather than "refused":
+ * server trouble, timeouts, rate limits, and a 409 the server flags as
+ * retryable (body `retryable: true` or a Retry-After header).
+ */
+export async function isRetryableResponse(res: Response): Promise<boolean> {
+  if (res.status >= 500 || res.status === 408 || res.status === 429) return true;
+  if (res.status !== 409) return false;
+  if (res.headers.get("retry-after")) return true;
+  try {
+    const data = await res.clone().json();
+    return data?.retryable === true;
+  } catch {
+    return false;
+  }
+}
+
+const MIN_BACKOFF_MS = 2000;
+const MAX_BACKOFF_MS = 5 * 60 * 1000;
+
+/**
+ * Wait before resending: the server's Retry-After when given, otherwise
+ * 2s, 4s, 8s ... capped at 5 minutes, with up to 20% jitter so many devices
+ * coming back online do not resend in lockstep.
+ */
+export function backoffMs(attempts: number, retryAfter: string | null, random = Math.random): number {
+  const seconds = retryAfter != null && /^\d+$/.test(retryAfter.trim()) ? Number(retryAfter.trim()) : NaN;
+  const base = Number.isFinite(seconds)
+    ? seconds * 1000
+    : MIN_BACKOFF_MS * 2 ** Math.max(0, Math.min(attempts - 1, 20));
+  const capped = Math.min(MAX_BACKOFF_MS, Math.max(MIN_BACKOFF_MS, base));
+  return Math.round(capped * (1 + 0.2 * random()));
+}
+
+let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+function cancelScheduledFlush() {
+  if (flushTimer) clearTimeout(flushTimer);
+  flushTimer = null;
+}
+
+/** Resend the queue once the earliest backoff ends (one timer at a time). */
+function scheduleFlush(at: number) {
+  cancelScheduledFlush();
+  flushTimer = setTimeout(() => {
+    flushTimer = null;
+    void flushQueue();
+  }, Math.max(0, at - Date.now()));
+}
+
 async function requestBackgroundSync() {
   try {
     const reg = await navigator.serviceWorker?.ready;
@@ -203,6 +259,13 @@ export async function submitOrQueue<T = unknown>(url: string, body: unknown, lab
     void requestBackgroundSync();
     return { queued: true };
   }
+  if (res.status === 409 && (await isRetryableResponse(res))) {
+    // A momentary write conflict: not a refusal. Keep it and resend later.
+    const nextAttemptAt = Date.now() + backoffMs(1, res.headers.get("retry-after"));
+    await putQueued({ ...item, attempts: 1, lastError: await errorText(res), nextAttemptAt });
+    scheduleFlush(nextAttemptAt);
+    return { queued: true };
+  }
   if (!res.ok) throw new Error(await errorText(res));
   return { queued: false, data: (await res.json()) as T };
 }
@@ -217,6 +280,11 @@ export async function flushQueue(): Promise<{ sent: number; failed: number }> {
   const run = async () => {
     for (const item of await listQueue()) {
       if (item.state !== "pending") continue;
+      // Still backing off: stop here so later items do not overtake it.
+      if (item.nextAttemptAt && item.nextAttemptAt > Date.now()) {
+        scheduleFlush(item.nextAttemptAt);
+        break;
+      }
       let res: Response;
       try {
         res = await send(item);
@@ -227,9 +295,12 @@ export async function flushQueue(): Promise<{ sent: number; failed: number }> {
       if (res.ok) {
         await discardQueued(item.id);
         sent++;
-      } else if (res.status >= 500 || res.status === 408 || res.status === 429) {
-        await putQueued({ ...item, attempts: item.attempts + 1, lastError: await errorText(res) });
-        break; // try again later
+      } else if (await isRetryableResponse(res)) {
+        const attempts = item.attempts + 1;
+        const nextAttemptAt = Date.now() + backoffMs(attempts, res.headers.get("retry-after"));
+        await putQueued({ ...item, attempts, lastError: await errorText(res), nextAttemptAt });
+        scheduleFlush(nextAttemptAt);
+        break; // try again later, in order
       } else {
         // Refused (e.g. leave balance changed, period locked): keep it visible.
         await putQueued({ ...item, state: "failed", attempts: item.attempts + 1, lastError: await errorText(res) });
@@ -251,6 +322,6 @@ export async function flushQueue(): Promise<{ sent: number; failed: number }> {
 export async function retryQueued(id: string) {
   const item = (await listQueue()).find((q) => q.id === id);
   if (!item) return;
-  await putQueued({ ...item, state: "pending", lastError: undefined });
+  await putQueued({ ...item, state: "pending", lastError: undefined, nextAttemptAt: undefined });
   await flushQueue();
 }

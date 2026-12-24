@@ -149,9 +149,13 @@ export function deskCovers(desk: DeskAccess, locationId: string): boolean {
   return !!desk && (desk.plants === null || desk.plants.includes(locationId));
 }
 
-/** Contact numbers go to the plant's desk, the host or requester, and ADMIN/HR only. */
-export function seesContact(actor: GateActor, desk: DeskAccess, pass: { locationId: string; createdById: string; hostEmployeeId?: string | null }): boolean {
-  if (actor.role === "ADMIN" || actor.role === "HR") return true;
+/**
+ * Contact numbers go to the plant's desk, the host or requester, and ADMIN/HR
+ * of that plant only. `plants` is the actor's plant access (`plantIdsFor`):
+ * null = every plant; HR limited to some plants sees contacts there only.
+ */
+export function seesContact(actor: GateActor, desk: DeskAccess, pass: { locationId: string; createdById: string; hostEmployeeId?: string | null }, plants: string[] | null = null): boolean {
+  if ((actor.role === "ADMIN" || actor.role === "HR") && (plants === null || plants.includes(pass.locationId))) return true;
   if (deskCovers(desk, pass.locationId)) return true;
   if (pass.createdById === actor.sub) return true;
   return !!actor.employeeId && !!pass.hostEmployeeId && pass.hostEmployeeId === actor.employeeId;
@@ -421,11 +425,12 @@ export async function visitorPassViews(client: Client, actor: GateActor, desk: D
     client.location.findMany({ where: { companyId: actor.companyId, id: { in: [...new Set(rows.map((r) => r.locationId))] } }, select: { id: true, name: true } }),
     client.employee.findMany({ where: { companyId: actor.companyId, id: { in: [...new Set(rows.map((r) => r.hostEmployeeId))] } }, select: { id: true, employeeCode: true, firstName: true, lastName: true, department: { select: { name: true } } } }),
   ]);
+  const access = await plantIdsFor(actor);
   const plantName = new Map(plants.map((p) => [p.id, p.name]));
   const hostOf = new Map(hosts.map((h) => [h.id, h]));
   return rows.map((row) => {
     const host = hostOf.get(row.hostEmployeeId);
-    const contact = seesContact(actor, desk, row);
+    const contact = seesContact(actor, desk, row, access);
     return {
       id: row.id, passNo: row.passNo, status: row.status, statusLabel: GATE_STATUS_LABELS[row.status],
       purpose: row.purpose, expectedAt: row.expectedAt, validTo: row.validTo, safetyBriefed: row.safetyBriefed,
@@ -561,11 +566,12 @@ export async function cancelVehiclePass(tx: Tx, actor: GateActor & { role: Role 
 export async function vehiclePassViews(client: Client, actor: GateActor, desk: DeskAccess, rows: VehiclePass[], now = new Date()) {
   const plants = await client.location.findMany({ where: { companyId: actor.companyId, id: { in: [...new Set(rows.map((r) => r.locationId))] } }, select: { id: true, name: true } });
   const plantName = new Map(plants.map((p) => [p.id, p.name]));
+  const access = await plantIdsFor(actor);
   const num = (value: Prisma.Decimal | null) => (value == null ? null : Number(value.toString()));
   return rows.map((row) => ({
     id: row.id, passNo: row.passNo, status: row.status, statusLabel: GATE_STATUS_LABELS[row.status],
     vehicleNo: row.vehicleNo, vehicleType: row.vehicleType, driverName: row.driverName,
-    driverPhone: seesContact(actor, desk, row) ? row.driverPhone : null, transporter: row.transporter, purpose: row.purpose,
+    driverPhone: seesContact(actor, desk, row, access) ? row.driverPhone : null, transporter: row.transporter, purpose: row.purpose,
     material: Array.isArray(row.materialJson) ? (row.materialJson as unknown as MaterialLine[]) : [],
     expectedAt: row.expectedAt, validTo: vehicleValidTo(row.expectedAt), inAt: row.inAt, outAt: row.outAt,
     inWeightKg: num(row.inWeightKg), outWeightKg: num(row.outWeightKg), netWeightKg: netWeight(row.inWeightKg, row.outWeightKg),

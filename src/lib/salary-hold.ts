@@ -45,8 +45,13 @@ async function lockHold(tx: Tx, companyId: string, holdId: string): Promise<Sala
   return tx.salaryHold.findUniqueOrThrow({ where: { id: holdId } });
 }
 
-/** Serialise hold changes of one company and month with payroll payment. */
-function lockMonth(tx: Pick<Tx, "$executeRaw">, companyId: string, month: string) {
+/**
+ * Serialise hold changes of one company and month with payroll payment.
+ * Recording a run's payment takes the same lock before reading
+ * heldPayslipIds, so a hold requested at the same moment either lands before
+ * (and is held out of the bank batch) or sees the month as paid.
+ */
+export function lockMonth(tx: Pick<Tx, "$executeRaw">, companyId: string, month: string) {
   return tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`salary-hold:${companyId}:${month}`}))`;
 }
 

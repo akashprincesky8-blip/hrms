@@ -5,6 +5,22 @@ import { monthSchema, validMonth } from "@/lib/validation";
 import { monthStart, monthEnd } from "@/lib/utils";
 import { writeAudit } from "@/lib/audit";
 import { requireModule } from "@/lib/modules";
+import { requirePermission } from "@/lib/permissions";
+import { scopedEmployeeWhere } from "@/lib/plant-scope";
+import { withTxRetry } from "@/lib/tx-retry";
+
+/**
+ * Labour providers and their monthly rosters: contractors.manage (default
+ * ADMIN and HR). Workers are employees, so the roster shows and accepts only
+ * employees inside the caller's scope (a plant-limited user sees its plants).
+ * Provider logins (see ./account) need the COMPANY scope; `canManageLogins`
+ * tells the page.
+ */
+async function managerScope() {
+  const session = await requireAuth();
+  const scope = await requirePermission(session, "contractors.manage", "PLANT");
+  return { session, scope, employees: await scopedEmployeeWhere(session, scope) };
+}
 
 const profile = z.object({
   name: z.string().trim().min(2).max(150),
@@ -22,7 +38,8 @@ const mutation = z.discriminatedUnion("action", [
 ]);
 
 export const GET = handle(async (req) => {
-  const { companyId } = await requireAuth(["ADMIN", "HR"]);
+  const { session, scope, employees } = await managerScope();
+  const { companyId } = session;
   await requireModule(companyId);
   const params = new URL(req.url).searchParams;
   const contractorId = params.get("id");
@@ -33,11 +50,12 @@ export const GET = handle(async (req) => {
     orderBy: { name: "asc" },
     select: { id: true, name: true, contactPerson: true, phone: true, licenseNo: true, isActive: true },
   });
-  if (!contractorId) return Response.json({ contractors, workers: [] });
+  const canManageLogins = scope === "COMPANY";
+  if (!contractorId) return Response.json({ contractors, workers: [], canManageLogins });
   if (!contractors.some((c) => c.id === contractorId)) return jsonError("Contractor not found", 404);
   const start = monthStart(month);
   const workers = await db.contractorWorker.findMany({
-    where: { contractorId, date: start, isActive: true, employee: { companyId } },
+    where: { contractorId, date: start, isActive: true, employee: { companyId, AND: [employees] } },
     orderBy: { name: "asc" },
     select: {
       id: true,
@@ -90,16 +108,17 @@ export const GET = handle(async (req) => {
             : "Calculated",
     };
   });
-  return Response.json({ contractors, workers: rows });
+  return Response.json({ contractors, workers: rows, canManageLogins });
 });
 
 export const POST = handle(async (req) => {
-  const { companyId, sub } = await requireAuth(["ADMIN", "HR"]);
+  const { session, employees } = await managerScope();
+  const { companyId, sub } = session;
   await requireModule(companyId);
   const parsed = mutation.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError("Check contractor fields, employee code and month");
   const d = parsed.data;
-  const result = await db.$transaction(
+  const result = await withTxRetry(() => db.$transaction(
     async (tx) => {
       const contractor =
         d.action === "create"
@@ -130,6 +149,7 @@ export const POST = handle(async (req) => {
             companyId,
             employeeCode: d.code,
             employmentType: "CONTRACT",
+            AND: [employees],
             dateOfJoining: { lte: monthEnd(d.month) },
             OR: [{ dateOfLeaving: null }, { dateOfLeaving: { gte: date } }],
           },
@@ -150,7 +170,7 @@ export const POST = handle(async (req) => {
       }
       if (d.action === "remove") {
         const claim = await tx.contractorWorker.updateMany({
-          where: { contractorId: id, id: d.workerId, date: monthStart(d.month), isActive: true },
+          where: { contractorId: id, id: d.workerId, date: monthStart(d.month), isActive: true, ...(Object.keys(employees).length ? { employee: { AND: [employees] } } : {}) },
           data: { isActive: false },
         });
         if (!claim.count) throw new ApiError(409, "Assignment changed; refresh the roster");
@@ -174,6 +194,6 @@ export const POST = handle(async (req) => {
       return { id };
     },
     { isolationLevel: "Serializable" },
-  );
+  ));
   return Response.json(result);
 });

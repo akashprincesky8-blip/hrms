@@ -29,8 +29,18 @@ import {
 import { addCalendarDays, dateOnlyInTimeZone, monthStart } from "./utils";
 import { resolveBiometricPolicy } from "./biometrics";
 import { consumePunchSlip, markPunchDeviceSeen, verifyPresence } from "./presence";
-import { recordAppPunch } from "./punch-log";
+import { approvedHalfDayLeave, recordAppPunch, suspensionOn, SUSPENDED_MESSAGE } from "./punch-log";
+import { canCloseOpenCheckIn, MAX_OPEN_CHECK_IN_MS } from "./punch-window";
+import { withTxRetry } from "./tx-retry";
 import type { Prisma, PunchDevice } from "@prisma/client";
+
+export {
+  canCloseOpenCheckIn,
+  kioskPunchState,
+  MAX_OPEN_CHECK_IN_MS,
+  NIGHT_CHECKOUT_GRACE_MINUTES,
+  type KioskRecordState,
+} from "./punch-window";
 
 export interface PunchBody {
   lat?: number;
@@ -72,6 +82,9 @@ async function presenceGate(input: {
   );
   const device = body.device && body.device.companyId === actor.companyId && body.device.isActive ? body.device : null;
   if (body.device && !device) throw new ApiError(403, "This office device is not registered. Ask HR to register it.");
+  // A device punch must carry the single-use code the server issued when it
+  // identified the face (consumed inside the punch transaction).
+  if (device && !body.slip) throw new ApiError(400, "This punch has no punch code from the device. Scan again.");
   if (device) await markPunchDeviceSeen(device);
   if (device && actor.employeeId !== targetEmployeeId && !device.allowBuddy && !policy.buddyPunch) {
     throw new ApiError(403, "This office device only accepts the signed-in employee's own punch");
@@ -105,6 +118,19 @@ export async function performCheckIn(actor: Actor, targetEmployeeId: string, bod
   const overnight = inOvernightTail(prior, minutesSinceMidnight(now, settings.timezone));
   const dateOnly = overnight ? yesterday : today;
   if (await isDateInLockedPayroll(actor.companyId, dateOnly)) throw new ApiError(409, PAYROLL_LOCKED_MESSAGE);
+  // A disciplinary suspension bars attendance on its days (payroll pays the
+  // subsistence allowance instead). Refused for every punch source.
+  const suspended = await suspensionOn(db, actor.companyId, targetEmployeeId, dateOnly);
+  if (suspended) {
+    await db.auditLog.create({
+      data: {
+        companyId: actor.companyId, userId: actor.userId === "kiosk" ? null : actor.userId, action: "PUNCH_REFUSED_SUSPENDED",
+        entity: "Employee", entityId: targetEmployeeId,
+        metaJson: { date: dateOnly.toISOString().slice(0, 10), caseNo: suspended.caseNo, device: device?.code ?? null },
+      },
+    });
+    throw new ApiError(403, SUSPENDED_MESSAGE);
+  }
 
   const existing = await db.attendanceRecord.findUnique({
     where: { employeeId_date: { employeeId: targetEmployeeId, date: dateOnly } },
@@ -134,13 +160,16 @@ export async function performCheckIn(actor: Actor, targetEmployeeId: string, bod
   const shift = overnight ? prior : await resolveShift(actor.companyId, targetEmployeeId, dateOnly);
   // Employee-aware: plant holidays and rotation week-offs apply too.
   const holiday = await isHoliday(actor.companyId, dateOnly, targetEmployeeId);
+  // An approved half-day leave covers half the shift: arriving for the other
+  // half is not late, and the day stays HALF_DAY.
+  const halfDay = existing?.status === "HALF_DAY" || await approvedHalfDayLeave(db, actor.companyId, targetEmployeeId, dateOnly);
   const lateCount = await db.attendanceRecord.count({
     where: { employeeId: targetEmployeeId, companyId: actor.companyId, status: "LATE", date: { gte: monthStart(dateOnly.toISOString().slice(0, 7)), lt: dateOnly } },
   });
   // Work on a week-off or holiday has no shift start to be late for.
   const weekOff = !holiday && await isWeekOffFor(actor.companyId, targetEmployeeId, dateOnly, settings.weekOffDay, shift);
   let late = { lateMinutes: 0, isLate: false, isEscalation: false, effectiveLateMinutes: 0 };
-  if (shift && !holiday && !weekOff) {
+  if (shift && !holiday && !weekOff && !halfDay) {
     const win = shiftWindow(shift.startTime, shift.endTime, shift.breakMinutes);
     late = computeLateArrival(parseHHMM(shift.startTime), now, {
       ...settings.lateRules,
@@ -149,15 +178,24 @@ export async function performCheckIn(actor: Actor, targetEmployeeId: string, bod
   }
   const notes = [geo.note, presence.note, late.isEscalation ? `Late-mark escalation: ${lateCount + 1} this month` : null].filter(Boolean).join("; ") || null;
 
-  const record = await db.$transaction(async (tx) => {
+  const minuteNow = minutesSinceMidnight(now, settings.timezone);
+  const record = await withTxRetry(() => db.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "Employee" WHERE id=${targetEmployeeId} AND "companyId"=${actor.companyId} FOR UPDATE`;
     const slip = await consumePunchSlip(tx, { companyId: actor.companyId, employeeId: targetEmployeeId, moment: "IN", token: body.slip });
+    if (device && slip?.purpose !== "KIOSK") throw new ApiError(400, "This punch code was not issued to an office device. Scan again.");
     const current = await tx.siteAssignment.findUnique({ where: { employeeId_date: { employeeId: targetEmployeeId, date: dateOnly } } });
     if (current?.id !== site?.id) throw new ApiError(409, "Site assignment changed; retry your punch");
-    const open = await tx.attendanceRecord.findFirst({
-      where: { companyId: actor.companyId, employeeId: targetEmployeeId, checkInAt: { not: null }, checkOutAt: null },
+    // Only a check-in a checkout can still close blocks a new one. A day
+    // shift left open overnight (or anything older) cannot be closed by a
+    // punch any more: it waits for HR's regularization, and today's
+    // check-in goes ahead.
+    const open = await tx.attendanceRecord.findMany({
+      where: { companyId: actor.companyId, employeeId: targetEmployeeId, checkInAt: { not: null }, checkOutAt: null, date: { gte: yesterday } },
+      select: { date: true, checkInAt: true, checkOutAt: true, shiftType: { select: { startTime: true, endTime: true } } },
     });
-    if (open) throw new ApiError(409, "Previous check-in still open. Check out or request a correction first.");
+    if (open.some((r) => canCloseOpenCheckIn({ ...r, shift: r.shiftType }, today, now, minuteNow))) {
+      throw new ApiError(409, "Previous check-in still open. Check out or request a correction first.");
+    }
     await tx.attendanceRecord.createMany({
       data: [{ companyId: actor.companyId, employeeId: targetEmployeeId, date: dateOnly, shiftTypeId: shift?.id }],
       skipDuplicates: true,
@@ -169,7 +207,7 @@ export async function performCheckIn(actor: Actor, targetEmployeeId: string, bod
         appliedGraceMinutes: shift?.graceMinutes ?? settings.lateRules.graceMinutes,
         checkInAt: now, checkInGeoLat: body.lat, checkInGeoLng: body.lng, shiftTypeId: shift?.id,
         source: device ? "FACE_KIOSK" : "PWA",
-        status: holiday ? "HOLIDAY" : late.isLate ? "LATE" : "PRESENT",
+        status: holiday ? "HOLIDAY" : halfDay ? "HALF_DAY" : late.isLate ? "LATE" : "PRESENT",
         lateMinutes: late.lateMinutes, notes,
         presenceMethod: presence.method,
         biometricJson: presence.method === "FACE" && presence.meta ? presence.meta : undefined,
@@ -210,7 +248,7 @@ export async function performCheckIn(actor: Actor, targetEmployeeId: string, bod
       }
     }
     return record;
-  });
+  }));
 
   return { record, late, presence: { method: presence.method, note: presence.note } };
 }
@@ -233,6 +271,17 @@ export async function performCheckOut(actor: Actor, targetEmployeeId: string, bo
   if (!record?.checkInAt) throw new NoOpenCheckInError();
   if (now.getTime() - record.checkInAt.getTime() > MAX_OPEN_CHECK_IN_MS) {
     throw new ApiError(400, "This check-in is too old to close; submit a regularization request");
+  }
+  if (record.date.getTime() !== today.getTime()) {
+    // Yesterday's check-in closes only for a night shift, until its end +
+    // NIGHT_CHECKOUT_GRACE_MINUTES. A forgotten day-shift checkout must not
+    // become a 24-hour day with auto-approved overtime.
+    const recordShift = record.shiftTypeId
+      ? await db.shiftType.findFirst({ where: { id: record.shiftTypeId, companyId: actor.companyId }, select: { startTime: true, endTime: true } })
+      : await resolveShift(actor.companyId, targetEmployeeId, record.date);
+    if (!canCloseOpenCheckIn({ ...record, shift: recordShift }, today, now, minutesSinceMidnight(now, settings.timezone))) {
+      throw new OpenCheckInNeedsRegularizationError(record.date);
+    }
   }
   if (await isDateInLockedPayroll(actor.companyId, record.date)) throw new ApiError(409, PAYROLL_LOCKED_MESSAGE);
 
@@ -268,10 +317,19 @@ export async function performCheckOut(actor: Actor, targetEmployeeId: string, bo
     checkInAt: record.checkInAt, checkOutAt: now, settings,
     existingLateCountThisMonth: priorLateCount,
   });
+  // Approved half-day leave: the other half was leave, so neither a late
+  // arrival nor an early leave is counted and the day stays HALF_DAY.
+  if (record.status === "HALF_DAY" || await approvedHalfDayLeave(db, actor.companyId, targetEmployeeId, record.date)) {
+    computed.status = "HALF_DAY";
+    computed.lateMinutes = 0;
+    computed.earlyLeaveMinutes = 0;
+    computed.isEscalation = false;
+  }
   const notes = [computed.notes, geo.note, presence.note].filter(Boolean).join("; ") || null;
 
-  const updated = await db.$transaction(async (tx) => {
+  const updated = await withTxRetry(() => db.$transaction(async (tx) => {
     const slip = await consumePunchSlip(tx, { companyId: actor.companyId, employeeId: targetEmployeeId, moment: "OUT", token: body.slip });
+    if (device && slip?.purpose !== "KIOSK") throw new ApiError(400, "This punch code was not issued to an office device. Scan again.");
     const latest = await tx.gatePass.count({ where: { employeeId: targetEmployeeId, date: record.date, status: { in: ["PENDING", "APPROVED"] } } });
     if (latest !== passes.length) throw new ApiError(409, "Gate pass changed. Retry checkout");
     const claim = await tx.attendanceRecord.updateMany({
@@ -312,7 +370,9 @@ export async function performCheckOut(actor: Actor, targetEmployeeId: string, bo
         },
       });
     } else if (settings.otRules.autoDetectFromAttendance) {
-      await tx.overtimeLog.deleteMany({ where: { employeeId: targetEmployeeId, date: record.date, status: { in: ["AUTO_DRAFT", "APPROVED"] } } });
+      // Only auto-detected overtime is cleared: overtime HR entered or
+      // approved by hand (a planned request) is never deleted by a checkout.
+      await tx.overtimeLog.deleteMany({ where: { employeeId: targetEmployeeId, date: record.date, status: { in: ["AUTO_DRAFT", "APPROVED"] }, plannedMinutes: null, approvedById: null } });
     }
     const updated = await tx.attendanceRecord.update({
       where: { id: record.id },
@@ -350,7 +410,7 @@ export async function performCheckOut(actor: Actor, targetEmployeeId: string, bo
       },
     });
     return updated;
-  }, { isolationLevel: "Serializable" });
+  }, { isolationLevel: "Serializable" }));
 
   return { record: updated, computed: { ...computed, notes }, presence: { method: presence.method, note: presence.note } };
 }
@@ -366,53 +426,15 @@ export class NoOpenCheckInError extends ApiError {
   }
 }
 
-/** Checkouts older than this are refused by performCheckOut. */
-export const MAX_OPEN_CHECK_IN_MS = 36 * 60 * 60 * 1000;
 /**
- * How long after a night shift's scheduled end the kiosk still offers
- * "check out" for it. Later than this a forgotten checkout is left for HR
- * (the kiosk offers IN and the server explains the open check-in) instead of
- * closing the night with a whole extra day of hours.
+ * Yesterday's check-in is still open but can no longer be closed by a punch
+ * (a day shift, or a night shift past its grace). HR regularizes it; today's
+ * check-in is allowed.
  */
-export const NIGHT_CHECKOUT_GRACE_MINUTES = 12 * 60;
-
-export interface KioskRecordState {
-  date: Date;
-  checkInAt: Date | null;
-  checkOutAt: Date | null;
-  shift: { startTime: string; endTime: string } | null;
-}
-
-/**
- * What the kiosk should offer an employee right now, from their records dated
- * today and yesterday (company timezone). Mirrors the punch pipeline:
- *  - performCheckOut closes an open check-in from today, else from yesterday;
- *  - performCheckIn attributes a punch in the overnight tail of yesterday's
- *    shift to yesterday (inOvernightTail).
- * So a night-shift worker who checked in last night is reported as "in" and
- * is offered OUT, instead of the kiosk sending IN and getting a 409.
- * Returns null when there is nothing to report (no punch yet).
- */
-export function kioskPunchState(
-  records: { today?: KioskRecordState | null; yesterday?: KioskRecordState | null },
-  now: Date,
-  minuteOfDay: number,
-): { checkedIn: boolean; checkedOut: boolean } | null {
-  const { today, yesterday } = records;
-  const fresh = (r: KioskRecordState) => !!r.checkInAt && now.getTime() - r.checkInAt.getTime() <= MAX_OPEN_CHECK_IN_MS;
-  if (today?.checkInAt && !today.checkOutAt && fresh(today)) return { checkedIn: true, checkedOut: false };
-  if (yesterday?.checkInAt && yesterday.shift) {
-    const window = shiftWindow(yesterday.shift.startTime, yesterday.shift.endTime);
-    const overnight = window.end > 24 * 60;
-    const tailEnd = window.end - 24 * 60;
-    if (!yesterday.checkOutAt && overnight && fresh(yesterday) && minuteOfDay < Math.min(24 * 60, tailEnd + NIGHT_CHECKOUT_GRACE_MINUTES)) {
-      return { checkedIn: true, checkedOut: false };
-    }
-    // Inside the tail a new IN would be attributed to yesterday's record.
-    if (inOvernightTail(yesterday.shift, minuteOfDay)) return { checkedIn: true, checkedOut: !!yesterday.checkOutAt };
+export class OpenCheckInNeedsRegularizationError extends ApiError {
+  constructor(date: Date) {
+    super(409, `Your check-in from ${date.toISOString().slice(0, 10)} is still open: submit a regularization`);
   }
-  if (today) return { checkedIn: !!today.checkInAt, checkedOut: !!today.checkOutAt };
-  return null;
 }
 
 /** Active status for a target employee; the kiosk may only punch real employees. */

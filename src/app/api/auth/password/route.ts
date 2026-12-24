@@ -2,7 +2,8 @@ import bcrypt from "bcryptjs";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { handle, jsonError, requireAuth, issueMessage } from "@/lib/api";
+import { ApiError, handle, jsonError, requireAuth, issueMessage } from "@/lib/api";
+import { readJson } from "@/lib/body";
 import { SESSION_COOKIE, signSession } from "@/lib/auth";
 import { writeAudit } from "@/lib/audit";
 import { sharedRateLimit } from "@/lib/ratelimit-server";
@@ -17,7 +18,11 @@ const schema = z.object({
 
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth(undefined, { allowPasswordChange: true });
-  const parsed = schema.safeParse(await req.json().catch(() => null));
+  const raw = await readJson(req, 16 * 1024).catch((error: unknown) => {
+    if (error instanceof ApiError && error.status === 413) throw error;
+    return null;
+  });
+  const parsed = schema.safeParse(raw);
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid password"));
   if (parsed.data.currentPassword === parsed.data.newPassword) return jsonError("Choose a different password");
 

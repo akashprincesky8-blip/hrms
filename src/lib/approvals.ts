@@ -65,6 +65,22 @@ export function isApprovalModule(value: unknown): value is ApprovalModule {
   return typeof value === "string" && Object.prototype.hasOwnProperty.call(APPROVAL_MODULES, value);
 }
 
+/**
+ * Modules in the catalogue that nothing submits yet and that have no
+ * decision handler. They stay valid keys (stored policies and requests keep
+ * working) but the policy builder and the delegation form do not offer them.
+ */
+export const UNCONNECTED_MODULES: readonly ApprovalModule[] = ["STATUTORY_RULE_PUBLISH", "FULL_AND_FINAL", "ATTENDANCE_CORRECTION", "REQUISITION_HIRE"];
+/** Modules a company can configure a policy (or a delegation) for. */
+export const POLICY_MODULE_LIST = APPROVAL_MODULE_LIST.filter((m) => !UNCONNECTED_MODULES.includes(m.value));
+
+export function isPolicyModule(value: unknown): value is ApprovalModule {
+  return isApprovalModule(value) && !UNCONNECTED_MODULES.includes(value);
+}
+
+/** Roles that can receive delegated approvals: approvers, never plain employees or contractors. */
+export const DELEGATE_ROLES = ["ADMIN", "HR", "MANAGER"] as const satisfies readonly Role[];
+
 export function approvalModuleLabel(module: string): string {
   return isApprovalModule(module) ? APPROVAL_MODULES[module] : module.replace(/_/g, " ").toLowerCase().replace(/^./, (c) => c.toUpperCase());
 }
@@ -105,6 +121,8 @@ export interface ResolvedStep {
   /** Added because no configured step had an eligible approver. */
   fallback?: "ADMIN";
   note?: string;
+  /** Parties to the record (e.g. the colleague in a shift swap): never approvers of this request. */
+  excludedUserIds?: string[];
 }
 
 /** Used when a company has no matching active policy for the module. */
@@ -197,6 +215,8 @@ interface ResolveContext {
   lineEmployeeId?: string | null;
   /** Explicit subject: their own login is never an approver either. */
   subjectUserId?: string | null;
+  /** Other parties to the record who must not decide it. */
+  excludedUserIds?: string[];
   locationId?: string | null;
   departmentId?: string | null;
 }
@@ -223,7 +243,8 @@ export async function resolveChain(client: ChainClient, ctx: ResolveContext, ste
     : null;
   const manager = line?.manager?.companyId === ctx.companyId ? line.manager : null;
   const skip = manager?.manager?.companyId === ctx.companyId ? manager.manager : null;
-  const excluded = new Set([ctx.requesterUserId, ctx.subjectUserId].filter((id): id is string => !!id));
+  const parties = [...new Set((ctx.excludedUserIds ?? []).filter((id) => !!id))];
+  const excluded = new Set([ctx.requesterUserId, ctx.subjectUserId, ...parties].filter((id): id is string => !!id));
 
   const candidatesFor = async (step: PolicyStepInput): Promise<{ ids: string[]; note?: string }> => {
     switch (step.approverType) {
@@ -276,6 +297,7 @@ export async function resolveChain(client: ChainClient, ctx: ResolveContext, ste
       userIds,
       slaHours: step.slaHours ?? null,
       ...(userIds.length ? {} : { skipped: true, note: reason }),
+      ...(parties.length ? { excludedUserIds: parties } : {}),
     };
   });
 
@@ -288,6 +310,7 @@ export async function resolveChain(client: ChainClient, ctx: ResolveContext, ste
     level: lastLevel + 1, approverType: "ROLE", role: "ADMIN", userId: null, userIds: admins.map((user) => user.id),
     slaHours: steps.find((step) => step.slaHours)?.slaHours ?? null, fallback: "ADMIN",
     note: "No configured approver was available, so company administrators decide",
+    ...(parties.length ? { excludedUserIds: parties } : {}),
   });
   return resolved;
 }
@@ -308,17 +331,54 @@ async function delegatesOf(client: Pick<Tx, "approvalDelegation" | "user" | "com
     select: { fromUserId: true, toUserId: true },
   });
   if (!delegations.length) return [];
-  const active = new Set((await client.user.findMany({ where: { companyId, isActive: true, role: { not: "CONTRACTOR" }, id: { in: delegations.map((d) => d.toUserId) } }, select: { id: true } })).map((u) => u.id));
+  const active = new Set((await client.user.findMany({ where: { companyId, isActive: true, role: { in: [...DELEGATE_ROLES] }, id: { in: delegations.map((d) => d.toUserId) } }, select: { id: true } })).map((u) => u.id));
   return delegations.filter((d) => active.has(d.toUserId));
+}
+
+type ActionClient = Pick<Tx, "approvalAction">;
+
+/** Users who already approved an earlier level of the request, directly or on someone's behalf (they never decide a later level). */
+export async function priorApprovers(client: ActionClient, request: Pick<ApprovalRequest, "id" | "currentLevel">): Promise<Set<string>> {
+  const actions = await client.approvalAction.findMany({ where: { requestId: request.id, decision: "APPROVED", level: { lt: request.currentLevel } }, select: { actorUserId: true, onBehalfOf: true } });
+  return new Set(actions.flatMap((a) => [a.actorUserId, a.onBehalfOf].filter((id): id is string => !!id)));
+}
+
+/**
+ * Approvers of a step who can still decide it: active, non-contractor, not a
+ * party to the record and not someone who approved an earlier level. Empty
+ * means the level is stuck (approver exited or deactivated, or only earlier
+ * approvers are left): company administrators may then decide it instead.
+ */
+export async function remainingApprovers(client: Pick<Tx, "user">, companyId: string, step: ResolvedStep, prior: Set<string>): Promise<string[]> {
+  const parties = new Set(step.excludedUserIds ?? []);
+  const ids = step.userIds.filter((id) => !prior.has(id) && !parties.has(id));
+  if (!ids.length) return [];
+  const active = await client.user.findMany({ where: { companyId, isActive: true, role: { not: "CONTRACTOR" }, id: { in: ids } }, select: { id: true } });
+  const set = new Set(active.map((u) => u.id));
+  return ids.filter((id) => set.has(id));
+}
+
+/** Active administrators who may stand in for a stuck level (never the requester, the subject, a party or an earlier approver). */
+async function fallbackAdmins(client: Pick<Tx, "user" | "employee">, request: Pick<ApprovalRequest, "companyId" | "requesterUserId" | "subjectEmployeeId">, step: ResolvedStep | undefined, prior: Set<string>): Promise<string[]> {
+  const subjectUserId = request.subjectEmployeeId
+    ? (await client.employee.findFirst({ where: { id: request.subjectEmployeeId, companyId: request.companyId }, select: { userId: true } }))?.userId ?? null
+    : null;
+  const skip = new Set([request.requesterUserId, subjectUserId, ...(step?.excludedUserIds ?? []), ...prior].filter((id): id is string => !!id));
+  const admins = await client.user.findMany({ where: { companyId: request.companyId, isActive: true, role: "ADMIN" }, select: { id: true }, orderBy: { createdAt: "asc" } });
+  return admins.map((u) => u.id).filter((id) => !skip.has(id));
 }
 
 const approvalLink = (id: string) => `/approvals?id=${encodeURIComponent(id)}`;
 const clip = (text: string, max = 120) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
 
-async function notifyLevel(tx: Tx, request: Pick<ApprovalRequest, "id" | "companyId" | "module" | "title">, step: ResolvedStep, excluded: (string | null)[]) {
-  const delegates = await delegatesOf(tx, request.companyId, request.module, step.userIds);
-  const skip = new Set(excluded.filter(Boolean));
-  const recipients = [...step.userIds, ...delegates.map((d) => d.toUserId)].filter((id) => !skip.has(id));
+async function notifyLevel(tx: Tx, request: Pick<ApprovalRequest, "id" | "companyId" | "module" | "title" | "currentLevel" | "requesterUserId" | "subjectEmployeeId">, step: ResolvedStep, excluded: (string | null)[]) {
+  const prior = await priorApprovers(tx, request);
+  const remaining = await remainingApprovers(tx, request.companyId, step, prior);
+  const delegates = await delegatesOf(tx, request.companyId, request.module, remaining);
+  const skip = new Set([...excluded, ...prior].filter(Boolean));
+  let recipients = [...remaining, ...delegates.map((d) => d.toUserId)].filter((id) => !skip.has(id));
+  // Nobody left who may decide this level: the administrators stand in.
+  if (!remaining.length) recipients = await fallbackAdmins(tx, request, step, prior);
   await notifyUsers(tx, recipients, {
     type: "APPROVAL",
     title: clip(`Approval needed: ${request.title}`),
@@ -346,6 +406,12 @@ export interface StartApprovalInput {
   locationId?: string | null;
   /** Default: the subject's (or else the requester's) department. */
   departmentId?: string | null;
+  /**
+   * Other parties to the record who must not decide it (removed from every
+   * step, like the requester). The module's handler can add more through
+   * `partiesOf` (e.g. the colleague in a shift swap).
+   */
+  excludeUserIds?: string[] | null;
 }
 
 /**
@@ -388,12 +454,15 @@ export async function startApproval(tx: Tx, input: StartApprovalInput): Promise<
   });
   const policy = pickPolicy(policies, facts);
   const policySteps: PolicyStepInput[] = policy?.steps.length ? policy.steps : DEFAULT_APPROVAL_STEPS;
+  const handlerParties = (await getApprovalHandler(moduleKey)?.partiesOf?.(tx, { companyId: input.companyId, entityType: input.entityType, entityId: input.entityId })) ?? [];
+  const parties = [...new Set([...(input.excludeUserIds ?? []), ...handlerParties].filter((id): id is string => !!id))];
 
   const steps = await resolveChain(tx, {
     companyId: input.companyId,
     requesterUserId: requester.id,
     lineEmployeeId: lineEmployee?.id ?? null,
     subjectUserId: subject?.userId ?? null,
+    excludedUserIds: parties,
     locationId: facts.locationId,
     departmentId: facts.departmentId,
   }, policySteps);
@@ -431,27 +500,46 @@ async function lockRequest(tx: Tx, requestId: string, companyId: string): Promis
   return tx.approvalRequest.findUniqueOrThrow({ where: { id: requestId } });
 }
 
-export type ApproverCapacity = { allowed: true; onBehalfOf: string | null } | { allowed: false; reason: string };
+export type ApproverCapacity = { allowed: true; onBehalfOf: string | null; fallback?: "ADMIN" } | { allowed: false; reason: string };
 
 /**
  * Whether the session may decide the request's current level: directly, or
  * through an active delegation (today, all modules or this one) from one of
  * the level's approvers who is still active.
+ *
+ * Nobody decides two levels of one request: whoever approved an earlier level
+ * (directly or on someone's behalf) is refused, and so is a delegation from
+ * them. Parties to the record (step.excludedUserIds) are refused too.
+ *
+ * Stuck level: when none of the level's approvers can still decide it (they
+ * exited or were deactivated, or only earlier approvers are left), an active
+ * ADMIN who is not the requester, the subject, a party or an earlier approver
+ * may decide it (`fallback: "ADMIN"`, audited).
  */
-export async function approverCapacity(client: Pick<Tx, "approvalDelegation" | "user" | "company">, request: Pick<ApprovalRequest, "companyId" | "module" | "status" | "currentLevel" | "stepsJson" | "requesterUserId" | "subjectEmployeeId">, session: ApprovalSession): Promise<ApproverCapacity> {
+export async function approverCapacity(
+  client: Pick<Tx, "approvalDelegation" | "user" | "company" | "approvalAction" | "employee">,
+  request: Pick<ApprovalRequest, "id" | "companyId" | "module" | "status" | "currentLevel" | "stepsJson" | "requesterUserId" | "subjectEmployeeId">,
+  session: ApprovalSession,
+): Promise<ApproverCapacity> {
   if (request.companyId !== session.companyId) return { allowed: false, reason: "Approval request not found" };
   if (request.status !== "PENDING") return { allowed: false, reason: "This request was already decided" };
   if (request.requesterUserId === session.sub) return { allowed: false, reason: "You cannot decide your own request" };
   if (request.subjectEmployeeId && session.employeeId === request.subjectEmployeeId) return { allowed: false, reason: "You cannot decide a request about yourself" };
   const step = stepAt(readSteps(request.stepsJson), request.currentLevel);
   if (!step) return { allowed: false, reason: "This approval has no approver at its current level; an administrator should cancel it" };
+  if (step.excludedUserIds?.includes(session.sub)) return { allowed: false, reason: "You cannot approve a request you are a party to" };
+  const prior = await priorApprovers(client, request);
+  if (prior.has(session.sub)) return { allowed: false, reason: "You already approved an earlier level of this request; another approver must decide this level" };
   if (step.userIds.includes(session.sub)) return { allowed: true, onBehalfOf: null };
-  const candidates = step.userIds.filter((id) => id !== request.requesterUserId);
+  const candidates = step.userIds.filter((id) => id !== request.requesterUserId && !prior.has(id) && !step.excludedUserIds?.includes(id));
   const delegations = (await delegatesOf(client, request.companyId, request.module, candidates)).filter((d) => d.toUserId === session.sub);
   if (delegations.length) {
     const activeFrom = await client.user.findMany({ where: { companyId: request.companyId, isActive: true, id: { in: delegations.map((d) => d.fromUserId) } }, select: { id: true } });
     const from = delegations.find((d) => activeFrom.some((u) => u.id === d.fromUserId));
     if (from) return { allowed: true, onBehalfOf: from.fromUserId };
+  }
+  if (session.role === "ADMIN" && !(await remainingApprovers(client, request.companyId, step, prior)).length) {
+    if ((await fallbackAdmins(client, request, step, prior)).includes(session.sub)) return { allowed: true, onBehalfOf: null, fallback: "ADMIN" };
   }
   return { allowed: false, reason: "You are not an approver for this step" };
 }
@@ -519,12 +607,17 @@ export async function decideApproval(tx: Tx, input: DecideApprovalInput): Promis
     companyId: session.companyId, userId: session.sub,
     action: finishing ? `APPROVAL_${decision}` : "APPROVAL_STEP_APPROVED",
     entity: "ApprovalRequest", entityId: request.id,
-    meta: { module: request.module, entityType: request.entityType, entityId: request.entityId, level: request.currentLevel, onBehalfOf: capacity.onBehalfOf, nextLevel },
+    meta: { module: request.module, entityType: request.entityType, entityId: request.entityId, level: request.currentLevel, onBehalfOf: capacity.onBehalfOf, nextLevel, ...(capacity.fallback ? { fallback: capacity.fallback } : {}) },
   }, tx);
   return { id: updated.id, status: updated.status, currentLevel: updated.currentLevel };
 }
 
-/** Withdraw a pending request: its requester, or an ADMIN. A reason is required. */
+/**
+ * Withdraw a pending request: its requester, or an ADMIN. A reason is
+ * required. An administrator cannot cancel a request about themself that
+ * someone else raised (it would let them overrule a decision on their own
+ * record).
+ */
 export async function cancelApproval(tx: Tx, input: { requestId: string; session: ApprovalSession; reason: string }): Promise<{ id: string; status: ApprovalRequest["status"] }> {
   const { session } = input;
   const reason = input.reason?.trim();
@@ -532,6 +625,9 @@ export async function cancelApproval(tx: Tx, input: { requestId: string; session
   if (reason.length > 1000) throw new ApiError(400, "Reason must be 1000 characters or fewer");
   const request = await lockRequest(tx, input.requestId, session.companyId);
   if (request.requesterUserId !== session.sub && session.role !== "ADMIN") throw new ApiError(403, "Only the requester or an administrator can cancel this request");
+  if (request.requesterUserId !== session.sub && request.subjectEmployeeId && session.employeeId === request.subjectEmployeeId) {
+    throw new ApiError(403, "You cannot cancel a request about yourself; another administrator must do it");
+  }
   if (request.status !== "PENDING") throw new ApiError(409, "Only a pending request can be cancelled");
 
   await tx.approvalAction.create({ data: { requestId: request.id, level: request.currentLevel, actorUserId: session.sub, decision: "CANCELLED", comment: reason } });
@@ -548,18 +644,52 @@ export async function cancelApproval(tx: Tx, input: { requestId: string; session
   return { id: updated.id, status: updated.status };
 }
 
-export type PendingApproval = ApprovalRequest & { onBehalfOf: string | null; currentStep: ResolvedStep | null };
+/**
+ * Close a pending request as CANCELLED without a person's permission checks:
+ * for the system (a scheduled job) or a cleanup that already holds the right
+ * (an employee's exit). Runs the module's onCancelled handler like a normal
+ * cancellation; refuses (409) a module without a handler, so the record and
+ * its approval cannot disagree. Returns null when the request is no longer
+ * pending. `actorUserId` is recorded on the action ("SYSTEM" for jobs).
+ */
+export async function systemCancelApproval(tx: Tx, input: { requestId: string; companyId: string; actorUserId: string | null; reason: string; action?: string }): Promise<ApprovalRequest | null> {
+  const reason = input.reason.trim().slice(0, 1000) || "Cancelled";
+  const request = await lockRequest(tx, input.requestId, input.companyId);
+  if (request.status !== "PENDING") return null;
+  const handler = getApprovalHandler(request.module);
+  if (!handler) throw new ApiError(409, `${approvalModuleLabel(request.module)} approvals are not connected; the request was not cancelled`);
+  const actor = input.actorUserId ?? "SYSTEM";
+  await tx.approvalAction.create({ data: { requestId: request.id, level: request.currentLevel, actorUserId: actor, decision: "CANCELLED", comment: reason } });
+  const claimed = await tx.approvalRequest.updateMany({ where: { id: request.id, status: "PENDING" }, data: { status: "CANCELLED", decidedAt: new Date(), dueAt: null } });
+  if (claimed.count !== 1) throw new ApiError(409, "This request changed while it was being cancelled; try again");
+  const updated = await tx.approvalRequest.findUniqueOrThrow({ where: { id: request.id } });
+  await handler.onCancelled?.(tx, updated);
+  const step = stepAt(readSteps(request.stepsJson), request.currentLevel);
+  const recipients = [...(step?.userIds ?? []), ...(request.requesterUserId ? [request.requesterUserId] : [])].filter((id) => id !== input.actorUserId);
+  await notifyUsers(tx, recipients, { type: "APPROVAL", title: clip(`Cancelled: ${request.title}`), body: clip(reason, 200), link: approvalLink(request.id) });
+  await writeAudit({
+    companyId: input.companyId, userId: input.actorUserId ?? undefined, action: input.action ?? "APPROVAL_CANCELLED", entity: "ApprovalRequest", entityId: request.id,
+    meta: { module: request.module, entityType: request.entityType, entityId: request.entityId, reason, system: true },
+  }, tx);
+  return updated;
+}
+
+export type PendingApproval = ApprovalRequest & { onBehalfOf: string | null; currentStep: ResolvedStep | null; fallback?: "ADMIN" };
 
 /**
  * Pending requests the session can decide now: its own current-level ones
- * plus those of users who delegated to it today. Oldest first.
+ * plus those of users who delegated to it today, and for an ADMIN the stuck
+ * ones (no current-level approver can still decide). Requests whose earlier
+ * level the session approved, or that it is a party to, are left out (see
+ * approverCapacity). Oldest first.
  */
 export async function pendingApprovalsFor(session: ApprovalSession, client: Client = db): Promise<PendingApproval[]> {
   const today = await companyToday(client, session.companyId);
-  const delegations = await client.approvalDelegation.findMany({
+  const canReceive = (DELEGATE_ROLES as readonly string[]).includes(session.role);
+  const delegations = canReceive ? await client.approvalDelegation.findMany({
     where: { companyId: session.companyId, toUserId: session.sub, startsOn: { lte: today }, endsOn: { gte: today } },
     select: { fromUserId: true, module: true },
-  });
+  }) : [];
   const activeFrom = delegations.length
     ? new Set((await client.user.findMany({ where: { companyId: session.companyId, isActive: true, id: { in: delegations.map((d) => d.fromUserId) } }, select: { id: true } })).map((u) => u.id))
     : new Set<string>();
@@ -576,8 +706,33 @@ export async function pendingApprovalsFor(session: ApprovalSession, client: Clie
       )
     ORDER BY r."createdAt" ASC
     LIMIT 500`;
-  if (!rows.length) return [];
-  const requests = await client.approvalRequest.findMany({ where: { id: { in: rows.map((r) => r.id) }, companyId: session.companyId, status: "PENDING" }, orderBy: { createdAt: "asc" } });
+  // Stuck levels: no listed approver is still active and free to decide (not an earlier approver of the request).
+  const stuck = session.role === "ADMIN" ? await client.$queryRaw<{ id: string }[]>`
+    SELECT r.id FROM "ApprovalRequest" r
+    WHERE r."companyId" = ${session.companyId} AND r.status = 'PENDING'
+      AND EXISTS (SELECT 1 FROM jsonb_array_elements(r."stepsJson") s WHERE (s->>'level')::int = r."currentLevel" AND COALESCE((s->>'skipped')::boolean, false) = false)
+      AND NOT EXISTS (
+        SELECT 1 FROM jsonb_array_elements(r."stepsJson") s
+        CROSS JOIN LATERAL jsonb_array_elements_text(s->'userIds') AS u(id)
+        JOIN "User" usr ON usr.id = u.id AND usr."companyId" = r."companyId" AND usr."isActive" = true AND usr.role <> 'CONTRACTOR'
+        WHERE (s->>'level')::int = r."currentLevel" AND COALESCE((s->>'skipped')::boolean, false) = false
+          AND NOT (COALESCE(s->'excludedUserIds', '[]'::jsonb) ? u.id)
+          AND NOT EXISTS (
+            SELECT 1 FROM "ApprovalAction" a
+            WHERE a."requestId" = r.id AND a.decision = 'APPROVED' AND a.level < r."currentLevel" AND (a."actorUserId" = u.id OR a."onBehalfOf" = u.id)
+          )
+      )
+    ORDER BY r."createdAt" ASC
+    LIMIT 500` : [];
+  const stuckIds = new Set(stuck.map((r) => r.id));
+  const allIds = [...new Set([...rows.map((r) => r.id), ...stuckIds])];
+  if (!allIds.length) return [];
+  const requests = await client.approvalRequest.findMany({ where: { id: { in: allIds }, companyId: session.companyId, status: "PENDING" }, orderBy: { createdAt: "asc" } });
+  const actions = await client.approvalAction.findMany({ where: { requestId: { in: requests.map((r) => r.id) }, decision: "APPROVED" }, select: { requestId: true, level: true, actorUserId: true, onBehalfOf: true } });
+  const subjectIds = [...new Set(requests.map((r) => r.subjectEmployeeId).filter((id): id is string => !!id))];
+  const subjectUsers = new Map(subjectIds.length
+    ? (await client.employee.findMany({ where: { id: { in: subjectIds }, companyId: session.companyId }, select: { id: true, userId: true } })).map((e) => [e.id, e.userId])
+    : []);
 
   const result: PendingApproval[] = [];
   for (const request of requests) {
@@ -585,12 +740,22 @@ export async function pendingApprovalsFor(session: ApprovalSession, client: Clie
     if (request.subjectEmployeeId && request.subjectEmployeeId === session.employeeId) continue;
     const step = stepAt(readSteps(request.stepsJson), request.currentLevel) ?? null;
     if (!step) continue;
+    if (step.excludedUserIds?.includes(session.sub)) continue;
+    const prior = new Set(actions.filter((a) => a.requestId === request.id && a.level < request.currentLevel).flatMap((a) => [a.actorUserId, a.onBehalfOf].filter((id): id is string => !!id)));
+    if (prior.has(session.sub)) continue;
     if (step.userIds.includes(session.sub)) {
       result.push({ ...request, onBehalfOf: null, currentStep: step });
       continue;
     }
-    const via = usable.find((d) => step.userIds.includes(d.fromUserId) && d.fromUserId !== request.requesterUserId && (d.module == null || d.module === request.module));
-    if (via) result.push({ ...request, onBehalfOf: via.fromUserId, currentStep: step });
+    const via = usable.find((d) => step.userIds.includes(d.fromUserId) && d.fromUserId !== request.requesterUserId && !prior.has(d.fromUserId)
+      && !step.excludedUserIds?.includes(d.fromUserId) && (d.module == null || d.module === request.module));
+    if (via) {
+      result.push({ ...request, onBehalfOf: via.fromUserId, currentStep: step });
+      continue;
+    }
+    if (stuckIds.has(request.id) && subjectUsers.get(request.subjectEmployeeId ?? "") !== session.sub) {
+      result.push({ ...request, onBehalfOf: null, currentStep: step, fallback: "ADMIN" });
+    }
   }
   return result;
 }

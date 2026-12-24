@@ -6,6 +6,25 @@ import { db } from "@/lib/db";
 import { approvalHistory, approvalPeople, companyToday } from "@/lib/approvals";
 import { permissionScope } from "@/lib/permissions";
 import { caseAccess, caseInclude, canManageCase, DISCIPLINARY_ENTITY, presentCase, type Viewer } from "@/lib/disciplinary";
+import { fineDecisionWarning, loadDisciplinePolicy } from "@/lib/discipline-pay";
+import { wagesOn } from "@/lib/encashment";
+
+/**
+ * Warning for a fine at decision time (fineDecisionWarning in
+ * src/lib/discipline-pay.ts) against the employee's contracted monthly gross
+ * wages today. Without verified wages the decider is told that the cap cannot
+ * be checked. Never blocks the decision.
+ */
+export async function fineWarning(companyId: string, employeeId: string, fineAmount: number): Promise<string | null> {
+  const { policy } = await loadDisciplinePolicy(db, companyId);
+  let monthlyWages: number;
+  try {
+    monthlyWages = (await wagesOn(db, employeeId, await companyToday(db, companyId))).gross;
+  } catch {
+    return `The employee's salary is not set up, so the fine could not be checked against the ${policy.fineCapPercent}% monthly cap. Payroll recovers at most that share of each month's wages.`;
+  }
+  return fineDecisionWarning({ fineAmount, monthlyWages, policy });
+}
 
 export async function loadCase(session: Viewer, id: string) {
   const kase = await db.disciplinaryCase.findFirst({ where: { id, companyId: session.companyId }, include: caseInclude });

@@ -64,11 +64,17 @@ export function statutoryTerms(r: PayrollRules) {
   ];
 }
 
+/**
+ * Indian payroll needs PF/ESI rates and ceilings and a TDS schedule. The PT
+ * slabs may be all zero: several states levy no professional tax, and PT is
+ * taken from the published rule of the plant's state anyway (see
+ * payroll/statutory.ts); the settings slabs are only the fallback for
+ * employees whose plant has no state.
+ */
 export function assertStatutoryEnabled(r: PayrollRules) {
   if (
     r.countryPreset !== "IN" ||
     ![r.pfEmployeeRate, r.esiEmployeeRate, r.pfWageCeiling, r.esiGrossCeiling].every((v) => v > 0) ||
-    !r.ptAnnualSlabs.some((s) => s.monthly > 0) ||
     !r.tdsSlabs.some((s) => s.rate > 0)
   ) {
     throw new ApiError(409, "Statutory configuration requires compliance review before payroll");

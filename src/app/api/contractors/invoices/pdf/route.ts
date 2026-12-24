@@ -6,19 +6,33 @@ import { getBillingConfig } from '@/lib/billing-server';
 import { getCompanySettings } from '@/lib/attendance';
 import { requireModule } from '@/lib/modules';
 import { amountInWordsINR } from '@/lib/billing';
+import { requirePermission } from '@/lib/permissions';
+import { companyGstState, isIntraStateSupply } from '@/lib/contractor-invoice';
 
 const fmt = (n: unknown) =>
   `Rs. ${Number(n).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 export const GET = handle(async (req) => {
-  const { companyId, sub } = await requireAuth(['ADMIN', 'HR']);
+  const session = await requireAuth();
+  await requirePermission(session, 'contractors.manage', 'PLANT');
+  const { companyId, sub } = session;
   await requireModule(companyId);
   const id = new URL(req.url).searchParams.get('id');
   const invoice = id
     ? await db.supplierInvoice.findFirst({ where: { id, companyId }, include: { contractor: true, company: { select: { name: true } }, reconciliations: true } })
     : null;
   if (!invoice) return jsonError('Invoice not found', 404);
-  const [billing, settings] = await Promise.all([getBillingConfig(companyId), getCompanySettings(companyId)]);
+  const [billing, settings, plants, gstLicence, created] = await Promise.all([
+    getBillingConfig(companyId),
+    getCompanySettings(companyId),
+    db.location.findMany({ where: { companyId, isActive: true }, select: { state: true } }),
+    db.contractorLicence.findFirst({ where: { companyId, contractorId: invoice.contractorId, kind: 'GST' }, orderBy: [{ verifiedAt: { sort: 'desc', nulls: 'last' } }, { createdAt: 'desc' }], select: { number: true } }),
+    db.auditLog.findFirst({ where: { companyId, entity: 'SupplierInvoice', entityId: invoice.id, action: 'SUPPLIER_INVOICE_CREATE' }, select: { metaJson: true } }),
+  ]);
+  // The GSTIN checked when the invoice was booked, else the provider's GST licence.
+  const bookedGstin = (created?.metaJson as { supplierGstin?: unknown } | null)?.supplierGstin;
+  const supplierGstin = typeof bookedGstin === 'string' ? bookedGstin : gstLicence?.number ?? null;
+  const companyState = companyGstState(billing, plants.map((p) => p.state));
   const doc = new PDFDocument({ size: 'A4', margin: 44 });
   const pdf = await new Promise<Buffer>((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -34,8 +48,9 @@ export const GET = handle(async (req) => {
     doc.text(`Provider: ${invoice.contractor.name}`);
     doc.text(`Contact: ${invoice.contractor.contactPerson ?? '-'} ${invoice.contractor.phone ?? ''}`);
     doc.text(`Licence: ${invoice.contractor.licenseNo ?? 'Not recorded'}`);
+    if (supplierGstin && Number(invoice.gst) > 0) doc.text(`Provider GSTIN: ${supplierGstin}`);
     doc.text(`Invoice ${invoice.number} dated ${day(invoice.date)} | Supply month ${invoice.month.toISOString().slice(0, 7)}`).moveDown();
-    const intra = (billing.companyStateCode ?? '27') === '27';
+    const intra = isIntraStateSupply(companyState, supplierGstin);
     const half = Number(invoice.gst) / 2;
     const lines: [string, string][] = [['Taxable value', fmt(invoice.taxable)]];
     if (Number(invoice.gst) > 0)

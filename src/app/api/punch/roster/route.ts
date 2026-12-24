@@ -4,13 +4,10 @@ import { authenticateKiosk, KIOSK_ROSTER_LIMIT } from "@/lib/kiosk";
 import { logInfo } from "@/lib/logger";
 
 /**
- * Descriptor roster for the office device's local matcher.
- *
- * The kiosk compares the camera frame in the browser, so it needs the enrolled
- * descriptors. They are served only to an authenticated device key, are
- * useless without the deployed model, and are never exposed through an
- * employee- or HR-session endpoint. The server recomputes every match at punch
- * time, so this payload is a convenience, not a trust anchor.
+ * Who is enrolled for face punches on this office device: names and codes
+ * only. Stored face templates are never sent to any client; the kiosk posts
+ * the descriptor it captured and the server matches it (POST /api/punch
+ * identify). A copied device key therefore yields no face data to replay.
  *
  * The list is bounded at KIOSK_ROSTER_LIMIT. When more faces are enrolled the
  * response carries `truncated: true` (and an `X-Roster-Truncated` header) and
@@ -26,8 +23,6 @@ export const GET = handle(async (req: Request) => {
     },
     select: {
       employeeId: true,
-      templateId: true,
-      vector: true,
       employee: { select: { employeeCode: true, firstName: true, lastName: true } },
     },
     // Stable order so the same faces are served on every refresh.
@@ -46,10 +41,8 @@ export const GET = handle(async (req: Request) => {
       limit: KIOSK_ROSTER_LIMIT,
       rows: served.map((t) => ({
         employeeId: t.employeeId,
-        templateId: t.templateId,
         code: t.employee.employeeCode,
         name: `${t.employee.firstName} ${t.employee.lastName}`,
-        vector: t.vector,
       })),
     },
     { headers: { "Cache-Control": "private, no-store", ...(truncated ? { "X-Roster-Truncated": "1" } : {}) } },

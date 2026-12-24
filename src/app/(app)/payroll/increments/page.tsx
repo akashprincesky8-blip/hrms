@@ -136,7 +136,7 @@ export default function IncrementsPage() {
           <Field label="Search">
             <div className="relative">
               <Search size={14} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
-              <input className="input pl-8" value={q} placeholder="Name or code" onChange={(e) => setQ(e.target.value)} />
+              <input className="input pl-8" aria-label="Search employees by name or code" value={q} placeholder="Name or code" onChange={(e) => setQ(e.target.value)} />
             </div>
           </Field>
           {view?.viewer.canPropose && <button className="btn-primary" onClick={openPropose}><Plus size={15} /> Propose</button>}

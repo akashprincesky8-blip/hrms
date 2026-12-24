@@ -2,6 +2,7 @@ import type { ApprovalRequest, Prisma } from "@prisma/client";
 import { ApiError } from "../errors";
 import { db } from "../db";
 import { registerApprovalHandler, type ApprovalHandler } from "../approval-handlers";
+import { companyToday } from "../approvals";
 import { getCompanySettings, isDateInLockedPayroll, PAYROLL_LOCKED_MESSAGE } from "../attendance";
 import { buildCalendar, type CalendarDay } from "../shift-rotation";
 import { writeAudit } from "../audit";
@@ -16,6 +17,12 @@ import { notifyEmployee, personName } from "../notify";
  *
  * Status: PENDING with no approvalRequestId = waiting for the colleague;
  * PENDING with one = waiting for approvers; then APPROVED/REJECTED/CANCELLED.
+ *
+ * The colleague is a party to the swap: they are removed from the approval
+ * chain when it starts (partiesOf) and refused if they try to decide it.
+ * A swap can be approved only before its date (company calendar); on or
+ * after the date it can only be rejected, and the shift-swap-expiry job
+ * cancels whatever is still pending (src/lib/jobs/shift-swap-expiry.ts).
  */
 
 type Tx = Prisma.TransactionClient;
@@ -84,6 +91,9 @@ export const shiftSwapHandler: ApprovalHandler = {
   async onApproved(tx, request) {
     const swap = await loadSwap(tx, request);
     if (swap.status !== "PENDING" || !swap.date || !swap.fromShiftTypeId || !swap.toShiftTypeId) throw new ApiError(409, "This shift swap is no longer pending");
+    if (swap.date.getTime() <= (await companyToday(tx, request.companyId)).getTime()) {
+      throw new ApiError(409, "The swap date has arrived or passed; it can no longer be approved. Reject it instead");
+    }
     // The colleague agreed to the swap; they must not also approve it.
     const byTarget = swap.target.userId
       ? await tx.approvalAction.count({ where: { requestId: request.id, actorUserId: swap.target.userId, decision: "APPROVED" } })
@@ -116,6 +126,11 @@ export const shiftSwapHandler: ApprovalHandler = {
   onRejected: (tx, request) => close(tx, request, "REJECTED"),
   onCancelled: (tx, request) => close(tx, request, "CANCELLED"),
   describe: (request) => request.title,
+  async partiesOf(tx, record) {
+    if (record.entityType !== SWAP_ENTITY) return [];
+    const swap = await tx.shiftSwapRequest.findFirst({ where: { id: record.entityId, companyId: record.companyId }, select: { target: { select: { userId: true } }, requester: { select: { userId: true } } } });
+    return [swap?.target.userId, swap?.requester.userId].filter((id): id is string => !!id);
+  },
 };
 
 registerApprovalHandler("SHIFT_SWAP", shiftSwapHandler);

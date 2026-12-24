@@ -3,6 +3,9 @@ import { db } from "@/lib/db";
 import { ApiError, handle, jsonError } from "@/lib/api";
 import { authenticateKiosk, buddySecret, KIOSK_ROLES } from "@/lib/kiosk";
 import { descriptorDistance, resolveBiometricPolicy } from "@/lib/biometrics";
+import { looksReplayed } from "@/lib/face-match";
+import { assertManagerTeam } from "@/lib/presence";
+import { readBodyOrNull } from "@/lib/kiosk-guard";
 
 /**
  * Buddy-punch helper for the shared office device.
@@ -27,7 +30,7 @@ const CLOCK_SKEW_MS = 3 * 60 * 1000;
 export const POST = handle(async (req: Request) => {
   const device = await authenticateKiosk(req);
   if (!device.allowBuddy) throw new ApiError(403, "Buddy punches are disabled on this device");
-  const parsed = schema.safeParse(await req.json().catch(() => null));
+  const parsed = schema.safeParse(await readBodyOrNull(req, 16 * 1024));
   if (!parsed.success) return jsonError("Invalid verification data");
   const d = parsed.data;
 
@@ -61,6 +64,8 @@ export const POST = handle(async (req: Request) => {
     throw new ApiError(403, "This supervisor is not on the verifier list for buddy punches");
   }
   if (user.employee.id === target.id) throw new ApiError(400, "A coworker cannot verify their own punch");
+  // Without an allowlist a manager verifies only their own team.
+  if (!policy.supervisorIds.length && user.role === "MANAGER") await assertManagerTeam(device.companyId, user.employee.id, target.id);
 
   const template = await db.faceTemplate.findFirst({
     where: { companyId: device.companyId, employeeId: user.employee.id, status: "ACTIVE" },
@@ -68,7 +73,7 @@ export const POST = handle(async (req: Request) => {
   if (!template?.vector?.length) throw new ApiError(403, "The verifying employee has no enrolled face. Ask HR to enroll it.");
   const distance = descriptorDistance(template.vector, d.descriptor);
   const similarity = Number((1 - distance).toFixed(4));
-  if (similarity < policy.matchThreshold) {
+  if (looksReplayed(distance) || similarity < policy.matchThreshold) {
     await db.faceAttempt.create({
       data: {
         companyId: device.companyId,
@@ -77,10 +82,11 @@ export const POST = handle(async (req: Request) => {
         similarity,
         distance,
         quality: d.quality,
-        outcome: "NO_MATCH",
+        outcome: looksReplayed(distance) ? "REPLAY_SUSPECTED" : "NO_MATCH",
         stationId: `verify:${device.code}`,
       },
     });
+    if (looksReplayed(distance)) throw new ApiError(403, "This scan is a copy of a stored face, not a live capture. Look at the camera again.");
     throw new ApiError(403, `The verifying employee's face did not match (${(similarity * 100).toFixed(1)}%)`);
   }
 

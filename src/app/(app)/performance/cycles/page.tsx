@@ -97,6 +97,7 @@ export default function CyclesPage() {
   }
 
   async function remove(cycle: Cycle) {
+    if (!window.confirm(`Delete the draft cycle "${cycle.name}"?`)) return;
     setBusy(true);
     try {
       await del(`/api/performance/cycles/${encodeURIComponent(cycle.id)}`);

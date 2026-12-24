@@ -6,6 +6,7 @@ import { ApiError } from "./errors";
 import { writeAudit } from "./audit";
 import { permissionScope, requirePermission } from "./permissions";
 import { approverUserIds, notifyUsers } from "./notify";
+import { plantIdsFor } from "./plant-scope";
 import { monthStart, parseDateOnly } from "./utils";
 
 /**
@@ -72,6 +73,23 @@ export async function requireComplianceStaff(session: PermissionSession, need: "
   if (session.role === "CONTRACTOR") throw new ApiError(403, "You do not have permission for this action");
   if (need === "view" && (await permissionScope(session, "contractors.manage")) !== "NONE") return;
   await requirePermission(session, "contractors.compliance");
+}
+
+/**
+ * Plant limits on licences: a user limited to some plants sees and changes
+ * company-wide licences (no plant) and licences of its own plants only.
+ * Returns the extra where-fragment ({} when unrestricted).
+ */
+export async function licencePlantWhere(session: PermissionSession): Promise<Prisma.ContractorLicenceWhereInput> {
+  const plants = await plantIdsFor(session);
+  return plants ? { OR: [{ locationId: null }, { locationId: { in: plants } }] } : {};
+}
+
+/** Refuse (404, like an unknown licence) a licence plant outside the session's plants. */
+export async function assertLicencePlant(session: PermissionSession, locationId: string | null | undefined, what = "Licence"): Promise<void> {
+  if (!locationId) return;
+  const plants = await plantIdsFor(session);
+  if (plants && !plants.includes(locationId)) throw new ApiError(404, `${what} not found`);
 }
 
 /** Provider side: the portal login's own provider id (contractors.portal OWN), never one from the request. */
@@ -277,7 +295,7 @@ export async function complianceOverview(client: Client, companyId: string, toda
         locationId: licence.locationId, plant: licence.locationId ? plantLabel(licence.locationId) : null,
         issuedOn: licence.issuedOn ? isoDay(licence.issuedOn) : null, validTo: licence.validTo ? isoDay(licence.validTo) : null,
         maxWorkers: licence.maxWorkers, verified: !!licence.verifiedAt, verifiedAt: licence.verifiedAt, verifiedById: licence.verifiedById,
-        status, daysLeft: daysUntil(licence.validTo, today), inForce: licenceInForce(licence, today),
+        status, daysLeft: daysUntil(licence.validTo, today), inForce: licenceInForce(licence, today), documentId: licence.documentId,
       };
     });
     for (const breach of head.breaches) {
@@ -480,5 +498,7 @@ export function challanView(challan: ContractorChallan, extra: { contractorName?
     challanRef: challan.challanRef, paidOn: isoDay(challan.paidOn), status: challan.status, remarks: challan.remarks,
     verifiedAt: challan.verifiedAt, submittedAt: challan.updatedAt, dueOn: isoDay(challanDueDate(challan.month)),
     late: challan.paidOn.getTime() > challanDueDate(challan.month).getTime(),
+    // Proof uploaded through /api/documents (ownerKind CONTRACTOR, challanId).
+    documentId: challan.documentId,
   };
 }

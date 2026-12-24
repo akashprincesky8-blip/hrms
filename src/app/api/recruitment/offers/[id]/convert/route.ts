@@ -6,6 +6,7 @@ import { handle, issueMessage, jsonError } from "@/lib/api";
 import { requirePermission } from "@/lib/permissions";
 import { assertManage } from "@/lib/recruitment";
 import { convertOffer } from "@/lib/handlers/offer";
+import { bankAccountSchema, ifscSchema, panSchema, skillCategorySchema, uanSchema } from "@/app/api/employees/_lib";
 import { dateOnly, optionalId, recruitmentSession } from "../../../_lib";
 
 type Ctx = { params: Promise<{ id: string }> };
@@ -22,6 +23,13 @@ const schema = z.object({
   defaultShiftId: optionalId,
   noticePeriodDays: z.number().int().min(0).max(365).nullable().optional(),
   probationEndsOn: dateOnly.nullable().optional(),
+  // Same rules as POST /api/employees; all optional.
+  skillCategory: skillCategorySchema.nullable().optional(),
+  panNumber: panSchema.optional(), uanNumber: uanSchema.optional(),
+  pfNumber: z.string().trim().max(30).optional(), esiNumber: z.string().trim().max(30).optional(),
+  bankName: z.string().trim().max(100).optional(), bankAccount: bankAccountSchema.optional(), bankIfsc: ifscSchema.optional(),
+  pfApplicable: z.boolean().optional(), epsEligible: z.boolean().optional(),
+  higherPensionOpted: z.boolean().optional(), ptExempt: z.boolean().optional(),
   createLogin: z.boolean().default(true),
 });
 
@@ -44,6 +52,7 @@ export const POST = handle<Ctx>(async (req, ctx) => {
   const passwordHash = temporaryPassword ? await bcrypt.hash(temporaryPassword, 12) : null;
   const { employee, offer } = await db.$transaction((tx) => convertOffer(tx, viewer, id, {
     ...input, phone: input.phone ?? null, dateOfJoining: input.dateOfJoining ?? null, noticePeriodDays: input.noticePeriodDays ?? null, probationEndsOn: input.probationEndsOn ?? null,
+    skillCategory: input.skillCategory ?? null,
   }, passwordHash));
   return Response.json({
     employee: { id: employee.id, employeeCode: employee.employeeCode, firstName: employee.firstName, lastName: employee.lastName, dateOfJoining: employee.dateOfJoining },

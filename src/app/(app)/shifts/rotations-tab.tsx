@@ -61,7 +61,7 @@ export default function RotationsTab({ shiftTypes, canManage }: { shiftTypes: Sh
   useEffect(() => {
     void load();
     void api<{ locations: Option[] }>("/api/locations").then((r) => setLocations(r.locations)).catch(() => undefined);
-    if (canManage) void api<{ employees: PersonOption[] }>("/api/employees?view=options").then((r) => setEmployees(r.employees)).catch(() => undefined);
+    if (canManage) void api<{ employees: PersonOption[] }>("/api/employees?view=options&for=shifts.manage").then((r) => setEmployees(r.employees)).catch(() => undefined);
   }, [load, canManage]);
 
   // Live preview of the rotation being assigned.
@@ -180,7 +180,7 @@ export default function RotationsTab({ shiftTypes, canManage }: { shiftTypes: Sh
 
       {canManage && employees.length > 0 && (
         <Card title="Preview an employee" subtitle="The next 14 days as attendance will see them (roster, rotation, holidays and leave)">
-          <select className="input max-w-sm" value={previewEmployee} onChange={(e) => setPreviewEmployee(e.target.value)}>
+          <select className="input max-w-sm" aria-label="Employee to preview" value={previewEmployee} onChange={(e) => setPreviewEmployee(e.target.value)}>
             <option value="">Select employee</option>
             {employees.map((e) => <option key={e.id} value={e.id}>{e.firstName} {e.lastName} ({e.employeeCode})</option>)}
           </select>
@@ -262,7 +262,7 @@ export default function RotationsTab({ shiftTypes, canManage }: { shiftTypes: Sh
               </div>
             )}
             <Field label={`Employees (${assign.employeeIds.length} selected)`}>
-              <input className="input mb-2" placeholder="Search" value={assign.search} onChange={(e) => setAssign({ ...assign, search: e.target.value })} />
+              <input className="input mb-2" placeholder="Search" aria-label="Search employees" value={assign.search} onChange={(e) => setAssign({ ...assign, search: e.target.value })} />
               <div className="max-h-56 space-y-1 overflow-y-auto rounded-lg border border-slate-100 p-2">
                 {visibleEmployees.map((e) => (
                   <label key={e.id} className="flex items-center gap-2 text-sm">

@@ -50,7 +50,7 @@ export type TaxRegimeValue = (typeof TAX_REGIMES)[number];
 export const TAX_SECTIONS = ["80C", "80CCD1B", "80CCD2", "80D", "80DD", "80DDB", "80E", "80EEA", "80G", "80GG", "80TTA", "80TTB", "80U", "24B", "HRA", "LTA"] as const;
 export type TaxSection = (typeof TAX_SECTIONS)[number];
 export const TAX_SECTION_LABELS: Record<TaxSection, string> = {
-  "80C": "80C (PF, PPF, life insurance, ELSS, tuition fees, home-loan principal…)",
+  "80C": "80C (PPF, life insurance, ELSS, tuition fees, home-loan principal…; the employee PF deducted by payroll is added automatically)",
   "80CCD1B": "80CCD(1B) additional own NPS contribution",
   "80CCD2": "80CCD(2) employer NPS contribution",
   "80D": "80D health insurance premium",
@@ -78,6 +78,14 @@ export const pfPayload = z.strictObject({
   adminChargesRate: rate,
   wageCeiling: positiveMoney,
   ceilingApplies: z.boolean({ error: "Choose yes or no" }),
+  /**
+   * Optional: EPS may be taken on contribution wages above the ceiling for
+   * members who opted for higher pension (payroll applies it only when
+   * contributions are not restricted to the ceiling). Absent = not allowed.
+   */
+  higherPensionAllowed: z.boolean({ error: "Choose yes or no" }).optional(),
+  /** Optional: minimum administrative charges per month for the establishment (ECR); absent = no minimum. */
+  adminChargesMinimum: money.optional(),
 }).superRefine((v, ctx) => {
   if (v.epsRate > v.employerRate) ctx.addIssue({ code: "custom", path: ["epsRate"], message: "The EPS share is part of the employer contribution and cannot exceed it" });
 });
@@ -237,6 +245,13 @@ export const tdsPayload = z.strictObject({
   cessRate: rate,
   surchargeSlabs: z.array(surchargeSlab).max(10).default([]),
   sectionCaps: z.preprocess(capsAsRows, z.array(sectionCap).max(TAX_SECTIONS.length)).default([]),
+  /**
+   * Optional: most professional tax deductible from salary in the year
+   * (section 16(iii)); null = not deductible under this regime. Absent: the
+   * old regime uses the documented company default of 2500 a year
+   * (DEFAULT_PT_DEDUCTION_CAP in income-tax.ts) and the new regime allows none.
+   */
+  professionalTaxCap: money.nullable().optional(),
 }).superRefine((v, ctx) => {
   v.slabs.forEach((s, i) => {
     const prev = v.slabs[i - 1];
@@ -300,6 +315,8 @@ export const KIND_META: Record<RuleKind, { label: string; short: string; stateMo
       { key: "adminChargesRate", label: "Administrative charges", type: "number", unit: "% of PF wages" },
       { key: "wageCeiling", label: "PF wage ceiling", type: "number", unit: "₹ per month" },
       { key: "ceilingApplies", label: "Restrict contributions to the ceiling?", type: "boolean", help: "Yes if contributions are calculated on wages up to the ceiling only." },
+      { key: "higherPensionAllowed", label: "Allow EPS above the ceiling for higher-pension members? (optional)", type: "boolean", help: "Yes only if the notification lets members who opted for higher pension contribute to EPS on wages above the ceiling. Applies only when contributions are not restricted to the ceiling. Leave blank if not applicable." },
+      { key: "adminChargesMinimum", label: "Minimum administrative charges (optional)", type: "number", unit: "₹ per month", help: "The minimum monthly administrative charges for the establishment, if notified. Leave blank for no minimum." },
     ],
   },
   ESI: {
@@ -406,6 +423,7 @@ export const KIND_META: Record<RuleKind, { label: string; short: string; stateMo
         { key: "above", label: "Taxable income above", type: "number", unit: "₹ per year" },
         { key: "rate", label: "Surcharge", type: "number", unit: "% of tax" },
       ] },
+      { key: "professionalTaxCap", label: "Professional tax deduction u/s 16(iii): most allowed in the year (optional)", type: "number", unit: "₹ per year", nullable: "Not deductible under this regime", help: "Leave blank to use the default: up to 2,500 a year under the old regime, none under the new regime." },
       { key: "sectionCaps", label: "Deductions and exemptions allowed", type: "table", rowLabel: "Section", help: "Only the sections listed here reduce taxable income under this regime. Leave the list empty when none are allowed.", columns: [
         { key: "section", label: "Section", type: "select", options: opt(TAX_SECTIONS, TAX_SECTION_LABELS) },
         { key: "limit", label: "Most allowed in the year", type: "number", unit: "₹", nullable: "No limit" },
@@ -718,24 +736,52 @@ function monthsBetween(from: string, to: string, limit: number): string[] {
 
 /**
  * Refuse a change to the dates [from, to] that would alter a payroll month
- * that is being processed, completed or locked. Recent months are locked with
- * the payroll period lock first, so a payroll run cannot start for them while
- * this transaction commits.
+ * that is being processed, completed or locked (`statuses`, default
+ * PROCESSING / COMPLETED / LOCKED). Recent months are held with the payroll
+ * period lock first, so a payroll run cannot start for them while this
+ * transaction commits.
+ *
+ * Callers write rows (rules, salary revisions, canteen rates, enrolments...),
+ * so the lock is taken SHARED (hrms_period_lock_shared, see migration
+ * 20261229010000_period_guard_concurrency): writers no longer queue behind
+ * each other, while a payroll run claiming the month (exclusive lock) still
+ * waits for them and they wait for it. Lock and unlock operations keep the
+ * exclusive hrms_period_lock (attendance-lock.ts).
  */
-export async function assertPayrollOpen(tx: PayrollDb, companyId: string, from: Date, to: Date | null, what: string, now = new Date()) {
+export async function assertPayrollOpen(
+  tx: PayrollDb, companyId: string, from: Date, to: Date | null, what: string, now = new Date(),
+  options: { statuses?: readonly (typeof BLOCKING)[number][] } = {},
+) {
   const fromMonth = ymd(from).slice(0, 7);
   const toMonth = to ? ymd(to).slice(0, 7) : "9999-12";
   const nextMonth = ymd(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1))).slice(0, 7);
   const lockUntil = toMonth < nextMonth ? toMonth : nextMonth;
   const recent = monthsBetween(fromMonth, lockUntil, 1200).slice(-24);
-  for (const month of recent) await tx.$executeRaw`SELECT hrms_period_lock(${companyId}, ${month})`;
+  // Ascending month order, like the row triggers, so multi-month writers never deadlock.
+  for (const month of recent) await tx.$executeRaw`SELECT hrms_period_lock_shared(${companyId}, ${month})`;
+  const statuses = options.statuses ?? BLOCKING;
   const runs = await tx.payrollRun.findMany({
-    where: { companyId, status: { in: [...BLOCKING] }, month: { gte: fromMonth, lte: toMonth } },
+    where: { companyId, status: { in: [...statuses] }, month: { gte: fromMonth, lte: toMonth } },
     select: { month: true, status: true }, orderBy: { month: "asc" }, take: 6,
   });
   if (!runs.length) return;
   const list = runs.map((r) => `${r.month} (${r.status.toLowerCase()})`).join(", ");
+  if (statuses.length === 1 && statuses[0] === "PROCESSING") {
+    throw new ApiError(409, `Payroll is being processed for ${list}. ${what} must wait until that run finishes; try again in a few minutes.`);
+  }
   throw new ApiError(409, `Payroll is already processed for ${list}. ${what} would change salaries for that period. Use an effective date after the last processed payroll month, or reopen that payroll first.`);
+}
+
+/**
+ * The period check a publish or retirement of `kind` needs. Income-tax (TDS)
+ * rules apply to a whole financial year and payroll computes TDS year to
+ * date: months already paid keep the tax deducted and the remaining months
+ * true up to the new rule, so a TDS rule may be published or ended mid-year.
+ * Only a run being processed right now blocks it (its TDS would mix rules).
+ * Every other kind changes the salary of each month it covers.
+ */
+export function payrollGuardFor(kind: string): { statuses?: readonly (typeof BLOCKING)[number][] } {
+  return kind === "TDS" ? { statuses: ["PROCESSING"] } : {};
 }
 
 /** Advisory-lock key serialising writes to one kind/state timeline (both TDS regimes share one lock). */

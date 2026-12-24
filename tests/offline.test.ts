@@ -217,3 +217,73 @@ describe("flushQueue", () => {
     expect(await off.listQueue()).toEqual([]);
   });
 });
+
+describe("retryable conflicts (audit D1)", () => {
+  async function queue(label: string) {
+    nav.onLine = false;
+    await off.submitOrQueue("/api/leave", { label }, label);
+    nav.onLine = true;
+  }
+
+  it("recognises retryable answers", async () => {
+    expect(await off.isRetryableResponse(json(409, { error: "changed", retryable: true }))).toBe(true);
+    expect(await off.isRetryableResponse(json(409, { error: "busy" }, { "retry-after": "5" }))).toBe(true);
+    expect(await off.isRetryableResponse(json(409, { error: "Not enough leave balance" }))).toBe(false);
+    expect(await off.isRetryableResponse(new Response("x", { status: 409 }))).toBe(false);
+    expect(await off.isRetryableResponse(json(503, {}))).toBe(true);
+    expect(await off.isRetryableResponse(json(422, {}))).toBe(false);
+  });
+
+  it("backs off exponentially, honours Retry-After and caps the wait", () => {
+    const none = () => 0;
+    expect(off.backoffMs(1, null, none)).toBe(2000);
+    expect(off.backoffMs(2, null, none)).toBe(4000);
+    expect(off.backoffMs(4, null, none)).toBe(16000);
+    expect(off.backoffMs(30, null, none)).toBe(5 * 60 * 1000);
+    expect(off.backoffMs(1, "7", none)).toBe(7000);
+    expect(off.backoffMs(1, "0", none)).toBe(2000);
+    expect(off.backoffMs(1, "soon", none)).toBe(2000);
+    expect(off.backoffMs(1, null, () => 1)).toBe(2400);
+  });
+
+  it("queues a send that hit a retryable conflict instead of reporting a refusal", async () => {
+    fetchMock.mockResolvedValueOnce(json(409, { error: "This record changed while you were editing; reload and try again", retryable: true }, { "retry-after": "1" }));
+    expect(await off.submitOrQueue("/api/leave", { n: 1 }, "Leave")).toEqual({ queued: true });
+    const [item] = await off.listQueue();
+    expect(item).toMatchObject({ state: "pending", attempts: 1 });
+    expect(item.nextAttemptAt).toBeGreaterThan(Date.now());
+  });
+
+  it("keeps a retryable 409 pending, waits out the backoff, then resends with the same key", async () => {
+    await queue("a");
+    await queue("b");
+    const [first] = await off.listQueue();
+    fetchMock.mockResolvedValueOnce(json(409, { error: "This request is still being processed", retryable: true }, { "retry-after": "5" }));
+    expect(await off.flushQueue()).toEqual({ sent: 0, failed: 0 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [waiting] = await off.listQueue();
+    expect(waiting).toMatchObject({ label: "a", state: "pending", attempts: 1 });
+    expect(waiting.nextAttemptAt! - Date.now()).toBeGreaterThan(4000);
+
+    // Inside the backoff window nothing is sent, not even the later item.
+    expect(await off.flushQueue()).toEqual({ sent: 0, failed: 0 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now + 10_000);
+    try {
+      fetchMock.mockResolvedValue(json(201, { ok: true }));
+      expect(await off.flushQueue()).toEqual({ sent: 2, failed: 0 });
+      expect(fetchMock.mock.calls[1][1].headers["Idempotency-Key"]).toBe(first.id);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("still treats a plain 409 as a refusal", async () => {
+    await queue("refused");
+    fetchMock.mockResolvedValueOnce(json(409, { error: "Not enough leave balance" }));
+    expect(await off.flushQueue()).toEqual({ sent: 0, failed: 1 });
+    expect((await off.listQueue())[0]).toMatchObject({ state: "failed", lastError: "Not enough leave balance" });
+  });
+});

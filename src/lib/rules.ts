@@ -17,6 +17,7 @@
  */
 
 import { minutesInTimeZone, weekdayInTimeZone } from "./utils";
+import { isDaLike } from "./payroll/codes";
 
 // ---------- Shared ----------
 
@@ -49,6 +50,23 @@ export interface PayrollRules {
   tdsRebateLimit: number;
   /** Health & education cess on income tax, percent (4) */
   tdsCessRate: number;
+  /**
+   * Company policy (not a statutory figure): total deductions of a month may
+   * be at most this percent of the month's wages (Payment of Wages Act s.7(3)
+   * convention). Optional deductions (benefit premiums, canteen, fines,
+   * advance recovery) beyond it are deferred with a warning; statutory
+   * deductions are never deferred. Default 50 (DEFAULT_MAX_DEDUCTION_PERCENT).
+   */
+  maxDeductionPercent?: number;
+}
+
+/** Default of PayrollRules.maxDeductionPercent. */
+export const DEFAULT_MAX_DEDUCTION_PERCENT = 50;
+
+/** The company's deduction limit in percent of wages (policy, default 50). */
+export function maxDeductionPercent(rules: Pick<PayrollRules, "maxDeductionPercent">): number {
+  const value = rules.maxDeductionPercent;
+  return typeof value === "number" && Number.isFinite(value) && value > 0 && value <= 100 ? value : DEFAULT_MAX_DEDUCTION_PERCENT;
 }
 
 export interface OvertimeRules {
@@ -411,6 +429,12 @@ export interface PayrollInput {
   presentDays: number;
   paidLeaveDays: number;
   lopDays: number;
+  /**
+   * Unpaid share of the month (unpaid days / expected working days). When
+   * given, loss of pay is costed as this share of gross directly instead of
+   * from the rounded `lopDays` (which is still reported on the payslip).
+   */
+  lopFraction?: number;
   /** total approved OT minutes for the month */
   otMinutes: number;
   otMultiplier: number;
@@ -446,8 +470,23 @@ export interface StatutoryInput {
   pf?: { employeeRate: number; employerRate: number; epsRate: number; edliRate: number; adminChargesRate: number; wageCeiling: number; ceilingApplies: boolean; source: StatutorySource };
   /** `continuing`: covered earlier in the same contribution period, so covered whatever this month's wage. */
   esi?: { employeeRate: number; employerRate: number; grossCeiling: number; continuing: boolean; source: StatutorySource };
+  /** Without a published ESI rule: covered earlier in the contribution period (settings/policy rates). */
+  esiContinuing?: boolean;
   /** Slabs already narrowed to the employee's gender and this month's amounts. */
   pt?: { slabs: { from: number; to: number | null; amount: number }[]; source: StatutorySource };
+  /**
+   * No PT this month (the plant's state has no published PT rule, or the
+   * employee is PT-exempt); `source` is recorded as the PT rate source.
+   */
+  ptOff?: { source: StatutorySource };
+  /**
+   * Employee PF membership (Employee.pfApplicable / epsEligible /
+   * higherPensionOpted, age 58). Omitted = member with EPS on wages up to the
+   * ceiling, as before. `eps`: STANDARD = EPS on wages up to the ceiling,
+   * NONE = no EPS (the whole employer share goes to EPF), HIGHER = EPS on
+   * the contribution wages above the ceiling (only when the PF rule allows it).
+   */
+  pfMember?: { pf: boolean; eps: "STANDARD" | "NONE" | "HIGHER" };
   /** A published LWF rule for the state; `due` = this month is a deduction month. Replaces any LWF component. */
   lwf?: { employeeAmount: number; employerAmount: number; wageCeiling: number | null; due: boolean; source: StatutorySource };
 }
@@ -519,10 +558,19 @@ function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
-/** Monthly PF wage base: basic plus any earning coded DA (dearness allowance). */
+/** Whole rupees, half away from zero (EPFO ECR and payslip PF amounts carry no paise). */
+export const rupees = (n: number) => Math.sign(n) * Math.round(Math.abs(n));
+/**
+ * ESI contribution share: rounded up to the next rupee, as ESIC does (after
+ * rounding to paise, so floating-point noise never adds a rupee). Same as the
+ * ESI return builder in statutory-files.ts.
+ */
+export const esiShare = (n: number) => Math.ceil(round2(n));
+
+/** Monthly PF wage base: basic plus the dearness-allowance earnings (codes DA and VDA, DA_LIKE_CODES). */
 export function pfWages(basic: number, components: SalaryComponent[]): number {
   const da = components
-    .filter((c) => c.type === "EARNING" && c.code.toUpperCase() === "DA")
+    .filter((c) => c.type === "EARNING" && isDaLike(c.code.trim()))
     .reduce((sum, c) => sum + (c.calcType === "FIXED" ? c.value : (basic * c.value) / 100), 0);
   return basic + da;
 }
@@ -546,9 +594,11 @@ export function paidHalfDayFraction(status?: string, workedMinutes = 0): number 
 export function computePayroll(input: PayrollInput): PayrollResult {
   const r = input.rules;
   const perDay = input.gross / r.workingDaysPerMonth;
+  const lopFraction = input.lopFraction !== undefined && Number.isFinite(input.lopFraction) ? Math.min(1, Math.max(0, input.lopFraction)) : null;
 
-  // 1. Loss of pay: one gross-rate deduction (earnings are not also prorated).
-  const lopAmount = round2(input.lopDays * perDay);
+  // 1. Loss of pay: one gross-rate deduction (earnings are not also prorated),
+  // from the unpaid share of the month when known (no rounding of days first).
+  const lopAmount = round2(lopFraction !== null ? lopFraction * input.gross : input.lopDays * perDay);
 
   // 2. Overtime pay — paid on top, at the applied multiplier
   // Ordinary rate of wages = gross/workingDays/hours (excludes OT itself, per standard practice)
@@ -594,45 +644,55 @@ export function computePayroll(input: PayrollInput): PayrollResult {
 
   // 4. Statutory deductions (country preset)
   const deductions: PayslipLine[] = [];
-  const earnedFraction = totalDays > 0 ? Math.max(0, totalDays - input.lopDays) / totalDays : 1;
+  const earnedFraction = lopFraction !== null ? 1 - lopFraction : totalDays > 0 ? Math.max(0, totalDays - input.lopDays) / totalDays : 1;
   // Wages for ESI/PT/LWF: earned gross after LOP, without non-wage earnings.
   const statutoryGross = Math.max(0, (nonWageGross ? grossEarnings - nonWageGross : grossEarnings) - lopAmount);
   const s = input.statutory;
   let summary: StatutorySummary | undefined;
   if (r.countryPreset === "IN") {
     // PF wages = basic + dearness allowance (EPF Act s.2(b)); DA is the
-    // salary component with code "DA".
+    // salary components coded DA or VDA. Contributions are whole rupees on
+    // wages rounded to whole rupees, exactly as the ECR file reports them.
+    const member = s?.pfMember ?? { pf: true, eps: "STANDARD" as const };
     const pfGross = pfWages(input.basic, input.components) * earnedFraction;
     const pfCeiling = s?.pf ? s.pf.wageCeiling : r.pfWageCeiling;
-    const pfWage = s?.pf && !s.pf.ceilingApplies ? pfGross : Math.min(pfGross, pfCeiling);
-    const pf = round2((pfWage * (s?.pf ? s.pf.employeeRate : r.pfEmployeeRate)) / 100);
+    const pfWage = !member.pf ? 0 : s?.pf && !s.pf.ceilingApplies ? pfGross : Math.min(pfGross, pfCeiling);
+    const pf = member.pf ? rupees((rupees(pfWage) * (s?.pf ? s.pf.employeeRate : r.pfEmployeeRate)) / 100) : 0;
     if (pf > 0) deductions.push({ code: "PF", name: "Provident Fund (Employee)", type: "DEDUCTION", amount: pf });
-    // Employer side (from a published rule only): EPS and EDLI are always on
-    // wages up to the ceiling; the rest of the employer share goes to EPF.
-    const cappedPf = Math.min(pfGross, pfCeiling);
+    // Employer side (from a published rule only): EPS and EDLI are on wages
+    // up to the ceiling (EPS on the contribution wages for a higher-pension
+    // member, none for a member outside EPS); the rest of the employer share
+    // goes to EPF. EPS = EPS wages x EPS rate and the employer total =
+    // EPF wages x employer rate, each in whole rupees (as in the ECR).
+    const cappedPf = member.pf ? Math.min(pfGross, pfCeiling) : 0;
+    const epsBase = member.eps === "NONE" ? 0 : member.eps === "HIGHER" ? pfWage : Math.min(cappedPf, pfWage);
     let pfEmployerShare: number | null = null, eps: number | null = null, edli: number | null = null, adminCharges: number | null = null;
     if (s?.pf) {
-      const employerTotal = round2((pfWage * s.pf.employerRate) / 100);
-      eps = Math.min(employerTotal, round2((cappedPf * s.pf.epsRate) / 100));
-      pfEmployerShare = round2(employerTotal - eps);
+      const employerTotal = rupees((rupees(pfWage) * s.pf.employerRate) / 100);
+      eps = Math.min(employerTotal, rupees((rupees(epsBase) * s.pf.epsRate) / 100));
+      pfEmployerShare = employerTotal - eps;
       edli = round2((cappedPf * s.pf.edliRate) / 100);
       adminCharges = round2((pfWage * s.pf.adminChargesRate) / 100);
     }
 
-    // ESI coverage is decided on wages without overtime; once covered, the
-    // contribution is on all wages paid including OT. A published rule's
-    // contribution period keeps an already-covered employee covered.
-    const esiCovered = (s?.esi?.continuing ?? false) || statutoryGross - otPay <= (s?.esi ? s.esi.grossCeiling : r.esiGrossCeiling);
+    // ESI coverage is decided on the contracted monthly gross without
+    // overtime (not on wages after loss of pay); once covered, the
+    // contribution is on all wages paid including OT. An employee covered
+    // earlier in the contribution period stays covered (published rule or
+    // settings/policy rates alike). Shares are rounded up to the rupee.
+    const esiContinuing = s?.esi ? s.esi.continuing : (s?.esiContinuing ?? false);
+    const esiCovered = esiContinuing || input.gross <= (s?.esi ? s.esi.grossCeiling : r.esiGrossCeiling);
     let esi = 0;
     if (esiCovered) {
-      esi = round2((statutoryGross * (s?.esi ? s.esi.employeeRate : r.esiEmployeeRate)) / 100);
+      esi = esiShare((statutoryGross * (s?.esi ? s.esi.employeeRate : r.esiEmployeeRate)) / 100);
       if (esi > 0) deductions.push({ code: "ESI", name: "ESI (Employee)", type: "DEDUCTION", amount: esi });
     }
-    const esiEmployer = s?.esi && esiCovered ? round2((statutoryGross * s.esi.employerRate) / 100) : null;
+    const esiEmployer = s?.esi && esiCovered ? esiShare((statutoryGross * s.esi.employerRate) / 100) : null;
 
     const monthlyGrossForPT = statutoryGross;
     let pt = 0;
-    if (s?.pt) pt = round2(ptFromSlabs(s.pt.slabs, monthlyGrossForPT));
+    if (s?.ptOff) pt = 0;
+    else if (s?.pt) pt = round2(ptFromSlabs(s.pt.slabs, monthlyGrossForPT));
     else {
       const ptSlab = r.ptAnnualSlabs.find((slab) => monthlyGrossForPT > slab.from && monthlyGrossForPT <= slab.to);
       pt = ptSlab && ptSlab.monthly > 0 ? ptSlab.monthly : 0;
@@ -659,13 +719,13 @@ export function computePayroll(input: PayrollInput): PayrollResult {
 
     if (s) {
       summary = {
-        pfGrossWages: round2(pfGross), pfWages: round2(pfWage), epsWages: round2(cappedPf), edliWages: round2(cappedPf),
+        pfGrossWages: round2(pfGross), pfWages: round2(pfWage), epsWages: round2(epsBase), edliWages: round2(cappedPf),
         pfEmployee: pf, pfEmployerShare, eps, edli, adminCharges,
         esiCovered, esiWages: esiCovered ? round2(statutoryGross) : 0, esiEmployee: esi, esiEmployer,
         ptGross: round2(monthlyGrossForPT), pt,
         lwfWages: round2(statutoryGross), lwfEmployee, lwfEmployer, tds,
         rateSource: {
-          pf: s.pf?.source ?? s.baseSource, esi: s.esi?.source ?? s.baseSource, pt: s.pt?.source ?? s.baseSource,
+          pf: s.pf?.source ?? s.baseSource, esi: s.esi?.source ?? s.baseSource, pt: s.ptOff?.source ?? s.pt?.source ?? s.baseSource,
           lwf: s.lwf?.source ?? s.baseSource, tds: external?.source ?? s.baseSource,
         },
       };

@@ -76,10 +76,12 @@ const evidence = (descriptor: number[], extra: Record<string, unknown> = {}) => 
   ...extra,
 });
 
-async function identify(employeeId = "e") {
-  const res = await call(kioskPunch, req("POST", "/api/punch", { action: "identify", employeeId, similarity: 0.99, quality: 90 }, DEVICE_KEY));
+/** Server-side identification of `close(seed)`; returns the identity and the single-use punch code. */
+async function identify(moment: "IN" | "OUT", seed = 1) {
+  const res = await call(kioskPunch, req("POST", "/api/punch", { action: "identify", descriptor: close(seed), quality: 90, capturedAt: new Date().toISOString(), moment }, DEVICE_KEY));
   expect(res.status).toBe(200);
-  return (await res.json()).identity as string;
+  const body = await res.json();
+  return { identity: body.identity as string, slip: body.slip as string };
 }
 
 describe("attendance audit fixes", () => {
@@ -112,6 +114,8 @@ describe("attendance audit fixes", () => {
     shared.role = "EMPLOYEE";
     shared.sub = "u";
     shared.employeeId = "e";
+    // Kiosk rate limits live in PostgreSQL and would otherwise leak between tests.
+    await shared.db.rateLimitBucket.deleteMany({});
     await shared.db.notification.deleteMany({});
     await shared.db.auditLog.deleteMany({});
     await shared.db.attendanceRecord.deleteMany({});
@@ -163,27 +167,27 @@ describe("attendance audit fixes", () => {
 
   it("turns only a genuine missing check-in into a missed-IN review, keeping the OUT time", async () => {
     // Invalid face data on OUT is an error for the kiosk, not "checkout noted".
-    const invalid = await call(kioskPunch, req("POST", "/api/punch", { action: "punch", identity: await identify(), moment: "OUT", evidence: { method: "FACE", descriptor: [1, 2] } }, DEVICE_KEY));
+    const invalid = await call(kioskPunch, req("POST", "/api/punch", { action: "punch", ...(await identify("OUT")), moment: "OUT", evidence: { method: "FACE", descriptor: [1, 2] } }, DEVICE_KEY));
     expect(invalid.status).toBe(400);
     expect((await invalid.json()).missedIn).toBeUndefined();
 
     // A stale scan likewise.
     const stale = await call(kioskPunch, req("POST", "/api/punch", {
-      action: "punch", identity: await identify(), moment: "OUT",
+      action: "punch", ...(await identify("OUT")), moment: "OUT",
       evidence: evidence(close(1), { capturedAt: new Date(Date.now() - 60 * 60_000).toISOString() }),
     }, DEVICE_KEY));
     expect(stale.status).toBeGreaterThanOrEqual(400);
     expect(stale.status).not.toBe(200);
 
     // Missing face evidence on a face-only device.
-    const noFace = await call(kioskPunch, req("POST", "/api/punch", { action: "punch", identity: await identify(), moment: "OUT" }, DEVICE_KEY));
+    const noFace = await call(kioskPunch, req("POST", "/api/punch", { action: "punch", ...(await identify("OUT")), moment: "OUT" }, DEVICE_KEY));
     expect(noFace.status).toBe(400);
     expect(await shared.db.notification.count()).toBe(0);
     expect(await shared.db.auditLog.count({ where: { action: "ATTENDANCE_MISSED_CHECK_IN" } })).toBe(0);
 
     // A verified face with nothing to close: the genuine missed-IN case.
     const before = Date.now();
-    const missed = await call(kioskPunch, req("POST", "/api/punch", { action: "punch", identity: await identify(), moment: "OUT", evidence: evidence(close(1)) }, DEVICE_KEY));
+    const missed = await call(kioskPunch, req("POST", "/api/punch", { action: "punch", ...(await identify("OUT")), moment: "OUT", evidence: evidence(close(1)) }, DEVICE_KEY));
     expect(missed.status).toBe(200);
     expect(await missed.json()).toMatchObject({ ok: true, moment: "OUT", missedIn: true });
     const audit = await shared.db.auditLog.findFirstOrThrow({ where: { action: "ATTENDANCE_MISSED_CHECK_IN" } });
@@ -203,7 +207,7 @@ describe("attendance audit fixes", () => {
     await shared.db.attendanceRecord.create({
       data: { companyId: "c", employeeId: "e", date: addCalendarDays(today, -1), shiftTypeId: dayShiftId, checkInAt: new Date(Date.now() - 40 * 3600_000), status: "PRESENT" },
     });
-    const res = await call(kioskPunch, req("POST", "/api/punch", { action: "punch", identity: await identify(), moment: "OUT", evidence: evidence(close(1)) }, DEVICE_KEY));
+    const res = await call(kioskPunch, req("POST", "/api/punch", { action: "punch", ...(await identify("OUT")), moment: "OUT", evidence: evidence(close(1)) }, DEVICE_KEY));
     expect(res.status).toBe(400);
     expect((await res.json()).error).toContain("too old");
     expect(await shared.db.notification.count()).toBe(0);
@@ -228,7 +232,7 @@ describe("attendance audit fixes", () => {
     const dated = await (await call(kioskStatus, req("GET", "/api/punch/status?date=2026-12-23", undefined, DEVICE_KEY))).json();
     expect(dated.rows).toEqual(body.rows);
 
-    const out = await call(kioskPunch, req("POST", "/api/punch", { action: "punch", identity: await identify(), moment: "OUT", evidence: evidence(close(1)) }, DEVICE_KEY));
+    const out = await call(kioskPunch, req("POST", "/api/punch", { action: "punch", ...(await identify("OUT")), moment: "OUT", evidence: evidence(close(1)) }, DEVICE_KEY));
     expect(out.status).toBe(200);
     const outBody = await out.json();
     expect(outBody.missedIn).toBe(false);
@@ -250,7 +254,7 @@ describe("attendance audit fixes", () => {
 
     const buddyPunch = async () =>
       call(kioskPunch, req("POST", "/api/punch", {
-        action: "punch", identity: await identify(), moment: "IN",
+        action: "punch", ...(await identify("IN")), moment: "IN",
         evidence: evidence(close(1), { operatorDescriptor: close(5) }),
         operator: { code: "B", secret: buddySecret(device.id, "boss-user", "e") },
       }, DEVICE_KEY));
@@ -277,7 +281,7 @@ describe("attendance audit fixes", () => {
   });
 
   it("tags a key-authenticated kiosk punch as FACE_KIOSK", async () => {
-    const res = await call(kioskPunch, req("POST", "/api/punch", { action: "punch", identity: await identify(), moment: "IN", evidence: evidence(close(1)) }, DEVICE_KEY));
+    const res = await call(kioskPunch, req("POST", "/api/punch", { action: "punch", ...(await identify("IN")), moment: "IN", evidence: evidence(close(1)) }, DEVICE_KEY));
     expect(res.status).toBe(200);
     expect((await shared.db.attendanceRecord.findFirstOrThrow({ where: { employeeId: "e" } })).source).toBe("FACE_KIOSK");
   });

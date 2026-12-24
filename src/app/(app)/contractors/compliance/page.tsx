@@ -6,11 +6,12 @@ import { AlertTriangle, BadgeCheck, CheckCircle2, FileCheck2, Pencil, Plus, Shie
 import { api, del, patch, post } from "@/lib/client";
 import { Badge, Card, EmptyState, Field, Modal, Spinner, StatCard, toast } from "@/components/ui";
 import { fmtMoney } from "@/lib/utils";
+import { ProofCell } from "../_parts/proof";
 
 type LicenceStatus = "VALID" | "EXPIRING" | "EXPIRED" | "NO_EXPIRY";
 interface Licence {
   id: string; kind: string; kindLabel: string; number: string; locationId: string | null; plant: string | null;
-  issuedOn: string | null; validTo: string | null; maxWorkers: number | null; verified: boolean; status: LicenceStatus; daysLeft: number | null; inForce: boolean;
+  issuedOn: string | null; validTo: string | null; maxWorkers: number | null; verified: boolean; status: LicenceStatus; daysLeft: number | null; inForce: boolean; documentId: string | null;
 }
 interface Warning { type: string; message: string }
 interface Row {
@@ -30,7 +31,7 @@ interface Overview {
 }
 interface Challan {
   id: string; contractorId: string; contractorName: string | null; kind: string; month: string; amount: number; workerCount: number; rosterSize: number | null;
-  challanRef: string; paidOn: string; status: string; remarks: string | null; dueOn: string; late: boolean;
+  challanRef: string; paidOn: string; status: string; remarks: string | null; dueOn: string; late: boolean; documentId: string | null;
 }
 type LicenceForm = { contractorId: string; kind: string; number: string; locationId: string; issuedOn: string; validTo: string; maxWorkers: string };
 type Pending =
@@ -125,7 +126,7 @@ export default function ContractorCompliancePage() {
           <p className="text-sm text-slate-500">CLRA licences and worker limits, PF/ESI challans of labour providers. <Link href="/contractors" className="font-medium text-brand-700 hover:underline">Rosters</Link></p>
         </div>
         <Field label="Expiring within">
-          <select className="input" value={days} onChange={(e) => setDays(Number(e.target.value))}>
+          <select className="input" aria-label="Expiring within" value={days} onChange={(e) => setDays(Number(e.target.value))}>
             {[15, 30, 60, 90].map((n) => <option key={n} value={n}>{n} days</option>)}
           </select>
         </Field>
@@ -145,7 +146,7 @@ export default function ContractorCompliancePage() {
             {challans.length === 0 ? <EmptyState title="Nothing to verify" /> : (
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-sm">
-                  <thead className="text-xs text-slate-500"><tr><th className="py-2 pr-3">Provider</th><th className="py-2 pr-3">Challan</th><th className="py-2 pr-3">Amount</th><th className="py-2 pr-3">Workers</th><th className="py-2 pr-3">Paid</th><th /></tr></thead>
+                  <thead className="text-xs text-slate-500"><tr><th className="py-2 pr-3">Provider</th><th className="py-2 pr-3">Challan</th><th className="py-2 pr-3">Amount</th><th className="py-2 pr-3">Workers</th><th className="py-2 pr-3">Paid</th><th className="py-2 pr-3">Proof</th><th /></tr></thead>
                   <tbody className="divide-y divide-slate-100">
                     {challans.map((c) => (
                       <tr key={c.id}>
@@ -154,6 +155,7 @@ export default function ContractorCompliancePage() {
                         <td className="py-2 pr-3">{fmtMoney(c.amount)}</td>
                         <td className="py-2 pr-3 text-xs">{c.workerCount}{c.rosterSize != null && c.rosterSize !== c.workerCount && <p className="text-amber-700">Roster: {c.rosterSize}</p>}</td>
                         <td className="py-2 pr-3 text-xs text-slate-600">{c.paidOn}{c.late && <p className="text-amber-700">After due date {c.dueOn}</p>}</td>
+                        <td className="py-2 pr-3"><ProofCell documentId={c.documentId} target={{ challanId: c.id }} contractorId={c.contractorId} canUpload label={`${c.kind} challan ${c.month}`} onUploaded={load} /></td>
                         <td className="py-2 text-right">
                           <div className="flex justify-end gap-1">
                             <button className="btn-primary" onClick={() => { setRemarks(""); setActionError(null); setPending({ kind: "review", challan: c, decision: "verify" }); }}><CheckCircle2 size={14} /> Verify</button>
@@ -180,7 +182,7 @@ export default function ContractorCompliancePage() {
               {row.licences.length === 0 ? <EmptyState title="No licences recorded" /> : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-sm">
-                    <thead className="text-xs text-slate-500"><tr><th className="py-2 pr-3">Licence</th><th className="py-2 pr-3">Number</th><th className="py-2 pr-3">Plant</th><th className="py-2 pr-3">Valid</th><th className="py-2 pr-3">Max workers</th><th className="py-2 pr-3">Status</th><th /></tr></thead>
+                    <thead className="text-xs text-slate-500"><tr><th className="py-2 pr-3">Licence</th><th className="py-2 pr-3">Number</th><th className="py-2 pr-3">Plant</th><th className="py-2 pr-3">Valid</th><th className="py-2 pr-3">Max workers</th><th className="py-2 pr-3">Status</th><th className="py-2 pr-3">Proof</th><th /></tr></thead>
                     <tbody className="divide-y divide-slate-100">
                       {row.licences.map((l) => (
                         <tr key={l.id}>
@@ -193,6 +195,7 @@ export default function ContractorCompliancePage() {
                             <Badge tone={LICENCE_TONE[l.status]}>{l.status === "EXPIRING" ? `${l.daysLeft} days left` : l.status === "NO_EXPIRY" ? "No expiry" : l.status === "VALID" ? "Valid" : "Expired"}</Badge>
                             <p className="mt-0.5 text-xs">{l.verified ? <span className="text-emerald-700">Verified</span> : <span className="text-slate-400">Not verified</span>}</p>
                           </td>
+                          <td className="py-2 pr-3"><ProofCell documentId={l.documentId} target={{ licenceId: l.id }} contractorId={row.contractor.id} expiry={l.validTo} canUpload label={`${l.kindLabel} ${l.number}`} onUploaded={load} /></td>
                           <td className="py-2 text-right">
                             <div className="flex justify-end gap-1">
                               {!l.verified && <button className="btn-secondary" aria-label="Verify licence" onClick={() => void verifyLicence(l)}><BadgeCheck size={14} /></button>}

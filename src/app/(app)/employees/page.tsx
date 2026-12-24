@@ -30,6 +30,11 @@ interface Employee {
   user?: { role: string; email: string } | null;
   /** Minimum-wage skill category (UNSKILLED, SEMI_SKILLED, ...); null = not classified. */
   skillCategory?: string | null;
+  /** Statutory applicability (sent to ADMIN/HR only). */
+  pfApplicable?: boolean;
+  epsEligible?: boolean;
+  higherPensionOpted?: boolean;
+  ptExempt?: boolean;
 }
 
 interface EmployeeDetail extends Employee {
@@ -61,7 +66,15 @@ const EMPTY = {
   firstName: "", lastName: "", email: "", phone: "", employeeCode: "", dateOfJoining: "",
   departmentId: "", designationId: "", locationId: "", defaultShiftId: "",
   employmentType: "PERMANENT", baseSalary: 0, skillCategory: "", createLogin: true,
+  // Statutory applicability: PF and EPS apply, no higher pension, PT applies.
+  pfApplicable: true, epsEligible: true, higherPensionOpted: false, ptExempt: false,
 };
+const STATUTORY_FLAGS = [
+  ["pfApplicable", "PF applies", "Uncheck only when PF does not apply to this employee"],
+  ["epsEligible", "EPS (pension) applies", "Uncheck only when this employee is not eligible for the pension scheme"],
+  ["higherPensionOpted", "Higher pension opted", "Tick when the employee has opted for higher pension"],
+  ["ptExempt", "Exempt from professional tax", "Tick only when professional tax does not apply to this employee"],
+] as const;
 // Edited only from the Edit dialog (the list does not carry them).
 const EMPTY_EXTRA = {
   managerId: "", gender: "", dateOfBirth: "",
@@ -163,6 +176,7 @@ export default function EmployeesPage() {
       departmentId: f.departmentId || null, designationId: f.designationId || null,
       locationId: f.locationId || null, defaultShiftId: f.defaultShiftId || null,
       employmentType: f.employmentType, baseSalary: Number(f.baseSalary), status, skillCategory: f.skillCategory || null,
+      pfApplicable: f.pfApplicable, epsEligible: f.epsEligible, higherPensionOpted: f.higherPensionOpted, ptExempt: f.ptExempt,
       managerId: x.managerId || null, gender: x.gender || undefined, dateOfBirth: x.dateOfBirth || undefined,
       bankName: x.bankName, bankAccount: x.bankAccount, bankIfsc: x.bankIfsc,
       panNumber: x.panNumber, uanNumber: x.uanNumber, pfNumber: x.pfNumber, esiNumber: x.esiNumber,
@@ -178,6 +192,7 @@ export default function EmployeesPage() {
       departmentId: e.department?.id ?? "", designationId: e.designation?.id ?? "",
       locationId: e.location?.id ?? "", defaultShiftId: e.defaultShift?.id ?? "",
       employmentType: e.employmentType, baseSalary: Number(e.baseSalary), skillCategory: e.skillCategory ?? "", createLogin: false,
+      pfApplicable: e.pfApplicable ?? true, epsEligible: e.epsEligible ?? true, higherPensionOpted: e.higherPensionOpted ?? false, ptExempt: e.ptExempt ?? false,
     };
     setForm(base);
     setEditStatus(e.status);
@@ -187,7 +202,7 @@ export default function EmployeesPage() {
       // Managers come from every current employee, not the filtered/paged table.
       const [{ employee: d }, all] = await Promise.all([
         api<{ employee: EmployeeDetail & { managerId?: string | null } }>(`/api/employees/${e.id}`),
-        api<{ employees: ManagerOption[] }>("/api/employees?view=options"),
+        api<{ employees: ManagerOption[] }>("/api/employees?view=options&for=employees.edit"),
       ]);
       setManagerOptions(all.employees.filter((m) => m.id !== e.id));
       x = {
@@ -347,6 +362,19 @@ export default function EmployeesPage() {
         </Field>
         <Field label="Monthly basic (from this month)"><input type="number" min={0} inputMode="numeric" placeholder="e.g. 25000" className="input" value={form.baseSalary || ""} onChange={(e) => setForm({ ...form, baseSalary: Number(e.target.value) })} /></Field>
       </div>
+      {canEdit && (
+        <fieldset className="rounded-lg border border-slate-100 bg-slate-50 p-3">
+          <legend className="px-1 text-xs font-semibold uppercase tracking-wide text-slate-400">Statutory applicability</legend>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            {STATUTORY_FLAGS.map(([key, label, hint]) => (
+              <label key={key} className="flex items-start gap-2 text-sm text-slate-600" title={hint}>
+                <input type="checkbox" className="mt-0.5" checked={form[key]} onChange={(e) => setForm({ ...form, [key]: e.target.checked })} />
+                <span>{label}<span className="block text-[11px] text-slate-400">{hint}</span></span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
+      )}
       {editEmp && (
         <div className="rounded-lg border border-slate-100 bg-slate-50 p-3">
           <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">Reporting, personal, bank & statutory</p>
@@ -397,9 +425,9 @@ export default function EmployeesPage() {
       <div className="flex flex-wrap gap-2">
         <div className="relative flex-1 min-w-[220px]">
           <Search size={15} className="absolute left-3 top-2.5 text-slate-400" />
-          <input placeholder="Search name, code, email..." className="input pl-9" value={q} onChange={(e) => setQ(e.target.value)} />
+          <input placeholder="Search name, code, email..." aria-label="Search employees" className="input pl-9" value={q} onChange={(e) => setQ(e.target.value)} />
         </div>
-        <select className="input w-48" value={deptFilter} onChange={(e) => setDeptFilter(e.target.value)}>
+        <select aria-label="Department" className="input w-48" value={deptFilter} onChange={(e) => setDeptFilter(e.target.value)}>
           <option value="">All departments</option>
           {departments.map((d) => <option key={d.id} value={d.id}>{d.name} ({d._count.employees})</option>)}
         </select>
@@ -559,6 +587,12 @@ export default function EmployeesPage() {
               <p className="text-slate-500">Notice period: <b className="text-slate-700">{detail.noticePeriodDays != null ? `${detail.noticePeriodDays} days` : "—"}</b></p>
               <p className="text-slate-500">Probation ends: <b className="text-slate-700">{fmtDate(detail.probationEndsOn)}</b></p>
               <p className="text-slate-500">Confirmed: <b className="text-slate-700">{fmtDate(detail.confirmedOn)}</b></p>
+              {canEdit && detail.pfApplicable !== undefined && (
+                <p className="text-slate-500 sm:col-span-2">Statutory: <b className="text-slate-700">{[
+                  detail.pfApplicable ? "PF" : "No PF", detail.epsEligible ? "EPS" : "No EPS",
+                  detail.higherPensionOpted ? "higher pension" : null, detail.ptExempt ? "PT exempt" : "PT applies",
+                ].filter(Boolean).join(" · ")}</b></p>
+              )}
             </div>
 
             <div className="rounded-lg border border-slate-100 bg-slate-50 p-3">

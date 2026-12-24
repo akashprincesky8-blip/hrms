@@ -11,9 +11,10 @@ import { AlertTriangle, ArrowLeft, FileUp } from "lucide-react";
 import { api, post } from "@/lib/client";
 import { Badge, Card, EmptyState, Field, Modal, Spinner, toast } from "@/components/ui";
 import { fmtMoney } from "@/lib/utils";
+import { PROOF_ACCEPT, ProofCell, uploadProof } from "../../contractors/_parts/proof";
 
-interface Licence { id: string; kindLabel: string; number: string; plant: string | null; validTo: string | null; maxWorkers: number | null; status: string; daysLeft: number | null; verified: boolean }
-interface Challan { id: string; kind: string; month: string; amount: number; workerCount: number; rosterSize: number | null; challanRef: string; paidOn: string; status: string; remarks: string | null; dueOn: string; late: boolean }
+interface Licence { id: string; kindLabel: string; number: string; plant: string | null; validTo: string | null; maxWorkers: number | null; status: string; daysLeft: number | null; verified: boolean; documentId: string | null }
+interface Challan { id: string; kind: string; month: string; amount: number; workerCount: number; rosterSize: number | null; challanRef: string; paidOn: string; status: string; remarks: string | null; dueOn: string; late: boolean; documentId: string | null }
 interface Payload {
   today: string; month: string; dueDay: number; kinds: string[];
   contractor: { id: string; name: string; isActive: boolean } | null;
@@ -37,6 +38,7 @@ export default function SupplierCompliance() {
   const [form, setForm] = useState({ kind: "PF", month: "", amount: "", workerCount: "", challanRef: "", paidOn: "" });
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [proof, setProof] = useState<File | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -51,6 +53,7 @@ export default function SupplierCompliance() {
   function start(kind = "PF", month?: string) {
     if (!data) return;
     setForm({ kind, month: month ?? lastMonth(data.month), amount: "", workerCount: "", challanRef: "", paidOn: data.today });
+    setProof(null);
     setActionError(null);
     setOpen(true);
   }
@@ -59,9 +62,17 @@ export default function SupplierCompliance() {
     setBusy(true);
     setActionError(null);
     try {
-      await post("/api/contractors/compliance/challans", {
+      const saved = await post<{ challan: { id: string } }>("/api/contractors/compliance/challans", {
         kind: form.kind, month: form.month, amount: Number(form.amount), workerCount: Number(form.workerCount), challanRef: form.challanRef.trim(), paidOn: form.paidOn,
       });
+      if (proof) {
+        try {
+          await uploadProof(proof, { challanId: saved.challan.id });
+        } catch (e) {
+          // The challan is saved; only the file failed. Say so and keep going.
+          toast.error(`Challan saved, but the proof did not upload: ${e instanceof Error ? e.message : "Upload failed"}. Upload it from the table.`);
+        }
+      }
       toast.success("Challan submitted for verification");
       setOpen(false);
       await load();
@@ -104,7 +115,7 @@ export default function SupplierCompliance() {
             {data.challans.length === 0 ? <EmptyState title="No challans submitted yet" /> : (
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-sm">
-                  <thead className="text-xs text-slate-500"><tr><th className="py-2 pr-3">Challan</th><th className="py-2 pr-3">Amount</th><th className="py-2 pr-3">Workers</th><th className="py-2 pr-3">Paid</th><th className="py-2 pr-3">Status</th><th /></tr></thead>
+                  <thead className="text-xs text-slate-500"><tr><th className="py-2 pr-3">Challan</th><th className="py-2 pr-3">Amount</th><th className="py-2 pr-3">Workers</th><th className="py-2 pr-3">Paid</th><th className="py-2 pr-3">Status</th><th className="py-2 pr-3">Proof</th><th /></tr></thead>
                   <tbody className="divide-y divide-slate-100">
                     {data.challans.map((c) => (
                       <tr key={c.id}>
@@ -114,6 +125,7 @@ export default function SupplierCompliance() {
                         <td className="py-2 pr-3 text-xs">{c.paidOn}{c.late && <p className="text-amber-700">After due date {c.dueOn}</p>}</td>
                         <td className="py-2 pr-3"><Badge tone={STATUS_TONE[c.status] ?? "slate"}>{c.status === "SUBMITTED" ? "Awaiting verification" : c.status === "VERIFIED" ? "Verified" : "Rejected"}</Badge>
                           {c.remarks && <p className="mt-0.5 max-w-xs text-xs text-slate-500">{c.remarks}</p>}</td>
+                        <td className="py-2 pr-3"><ProofCell documentId={c.documentId} target={{ challanId: c.id }} canUpload={c.status !== "VERIFIED" && !!data.contractor?.isActive} label={`${c.kind} challan ${c.month}`} onUploaded={load} /></td>
                         <td className="py-2 text-right">{c.status !== "VERIFIED" && data.contractor?.isActive && <button className="btn-secondary" onClick={() => start(c.kind, c.month)}>{c.status === "REJECTED" ? "Resubmit" : "Correct"}</button>}</td>
                       </tr>
                     ))}
@@ -132,6 +144,7 @@ export default function SupplierCompliance() {
                     <span className="flex items-center gap-2 text-xs">
                       {l.validTo && <span className="text-slate-500">valid to {l.validTo}</span>}
                       <Badge tone={STATUS_TONE[l.status] ?? "slate"}>{l.status === "EXPIRING" ? `${l.daysLeft} days left` : l.status === "EXPIRED" ? "Expired" : l.status === "VALID" ? "Valid" : "No expiry"}</Badge>
+                      <ProofCell documentId={l.documentId} target={{ licenceId: l.id }} expiry={l.validTo} canUpload={!l.verified && !!data.contractor?.isActive} label={`${l.kindLabel} ${l.number}`} onUploaded={load} />
                     </span>
                   </li>
                 ))}
@@ -154,6 +167,9 @@ export default function SupplierCompliance() {
             <Field label="Workers covered"><input className="input" type="number" min={0} step={1} value={form.workerCount} onChange={(e) => setForm({ ...form, workerCount: e.target.value })} /></Field>
             <Field label="Challan / TRRN reference"><input className="input" value={form.challanRef} maxLength={60} onChange={(e) => setForm({ ...form, challanRef: e.target.value })} /></Field>
             <Field label="Paid on"><input className="input" type="date" value={form.paidOn} max={data?.today} onChange={(e) => setForm({ ...form, paidOn: e.target.value })} /></Field>
+            <Field label="Challan copy (PDF, JPEG or PNG, up to 3 MB)" hint="Optional now; you can upload it from the table later">
+              <input className="input" type="file" accept={PROOF_ACCEPT} onChange={(e) => setProof(e.target.files?.[0] ?? null)} />
+            </Field>
           </div>
           <p className="text-xs text-slate-500">Submitting again for the same kind and month replaces an unverified or rejected challan.</p>
           {actionError && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{actionError}</p>}

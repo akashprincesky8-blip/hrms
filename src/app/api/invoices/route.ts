@@ -8,12 +8,19 @@ import { getBillingConfig } from "@/lib/billing-server";
 import { dateOnlySchema, paginationMeta, parsePagination } from "@/lib/validation";
 import { parseDateOnly } from "@/lib/utils";
 import { writeAudit } from "@/lib/audit";
+import { requirePermission } from "@/lib/permissions";
 
 const MAX_LINES = 100;
 const INVOICE_STATUSES = ["DRAFT", "ISSUED", "PARTIALLY_PAID", "PAID", "CANCELLED"] as const satisfies readonly InvoiceStatus[];
 
+/**
+ * Reading client invoices needs invoices.view (default ADMIN, HR and MANAGER);
+ * creating and editing them stays with ADMIN and HR, who also need the view
+ * grant so a company that hides invoices from a role hides them completely.
+ */
 export const GET = handle(async (req: Request) => {
-  const session = await requireAuth(["ADMIN", "HR", "MANAGER"]);
+  const session = await requireAuth();
+  await requirePermission(session, "invoices.view", "COMPANY");
   const url = new URL(req.url);
   const status = url.searchParams.get("status");
   const clientId = url.searchParams.get("clientId");
@@ -44,7 +51,8 @@ export const GET = handle(async (req: Request) => {
     }),
     db.invoice.count({ where }),
   ]);
-  return Response.json({ invoices, ...paginationMeta(total, page.page, page.pageSize) });
+  const canManage = session.role === "ADMIN" || session.role === "HR";
+  return Response.json({ invoices, ...paginationMeta(total, page.page, page.pageSize), access: { manage: canManage, tally: canManage, reconcile: session.role === "ADMIN" } });
 });
 
 const lineSchema = z.object({
@@ -60,6 +68,7 @@ const createSchema = z.object({
 
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR"]);
+  await requirePermission(session, "invoices.view", "COMPANY");
   const parsed = createSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid invoice data"));
   const input = parsed.data;

@@ -82,7 +82,7 @@ describe("approval engine (database)", () => {
     const employee = (id: string, userId: string | null, managerId: string | null = null, companyId = "c") => ({ id, companyId, employeeCode: id, firstName: id, lastName: "Person", email: `${id}@example.test`, dateOfJoining: new Date("2020-01-01"), userId, managerId });
     await db.employee.create({ data: employee("e-skip", "u-skip") });
     await db.employee.create({ data: employee("e-mgr", "u-mgr", "e-skip") });
-    await db.employee.createMany({ data: [employee("e-emp", "u-emp", "e-mgr"), employee("e-hr", "u-hr"), employee("e-del", "u-del"), employee("e-head", "u-head"), employee("e-lonely", null)] });
+    await db.employee.createMany({ data: [employee("e-emp", "u-emp", "e-mgr"), employee("e-hr", "u-hr"), employee("e-del", "u-del", "e-mgr"), employee("e-head", "u-head"), employee("e-lonely", null)] });
 
     await db.approvalPolicy.create({
       data: { companyId: "c", module: "TEST", name: "Three levels", priority: 10, steps: { create: [{ level: 1, approverType: "REPORTING_MANAGER", slaHours: 24 }, { level: 2, approverType: "SKIP_LEVEL_MANAGER" }, { level: 3, approverType: "ROLE", role: "HR" }] } },
@@ -208,7 +208,8 @@ describe("approval engine (database)", () => {
     const made = await createDelegation(json("POST", "/api/approvals/delegations", { toUserId: "u-del", startsOn: today, endsOn: later, reason: "On leave" }), undefined);
     expect(made.status).toBe(201);
     const delegationId = (await made.json()).delegation.id as string;
-    expect((await createDelegation(json("POST", "/api/approvals/delegations", { toUserId: "u-head", module: "OFFER", startsOn: later, endsOn: later }), undefined)).status).toBe(409);
+    // Overlap check (the delegate is the manager's own manager, an approver role).
+    expect((await createDelegation(json("POST", "/api/approvals/delegations", { toUserId: "u-skip", module: "OFFER", startsOn: later, endsOn: later }), undefined)).status).toBe(409);
     expect(await db.notification.count({ where: { userId: "u-del", title: "Approvals delegated to you" } })).toBe(1);
 
     const { id } = await start("delegated");

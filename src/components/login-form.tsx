@@ -1,9 +1,9 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { LogIn, Smartphone, Eye, EyeOff } from "lucide-react";
-import { post } from "@/lib/client";
+import { post, safeNextPath } from "@/lib/client";
 
 /** Branded sign-in card. Rendered on /login and on / for unauthenticated visitors. */
 export default function LoginForm() {
@@ -13,6 +13,12 @@ export default function LoginForm() {
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [expired, setExpired] = useState(false);
+
+  // Sent here by an API call that answered 401 (session expired or revoked).
+  useEffect(() => {
+    setExpired(new URLSearchParams(window.location.search).get("expired") === "1");
+  }, []);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -20,12 +26,10 @@ export default function LoginForm() {
     setError(null);
     try {
       const result = await post<{ user: { mustChangePassword?: boolean; role?: string } }>("/api/auth/login", { email, password });
-      // Honor the middleware's ?next= only for same-site absolute paths
-      // (never protocol-relative //evil.com or back to /login).
+      // Honor the middleware's ?next= only for a same-origin path (never
+      // //evil.com, /\\evil.com or back to /login).
       const nextParam = new URLSearchParams(window.location.search).get("next");
-      const safeNext = nextParam && nextParam.startsWith("/") && !nextParam.startsWith("//") && !nextParam.startsWith("/login")
-        ? nextParam
-        : "/dashboard";
+      const safeNext = safeNextPath(nextParam, window.location.origin) ?? "/dashboard";
       const home = result.user.role === "CONTRACTOR" ? "/supplier" : safeNext;
       router.replace(result.user.mustChangePassword ? "/change-password" : home);
       router.refresh();
@@ -99,7 +103,8 @@ export default function LoginForm() {
             </div>
           </div>
 
-          {error && <p className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-600">{error}</p>}
+          {expired && !error && <p role="status" className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-700">Your session ended. Sign in again to continue where you left off.</p>}
+          {error && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-600">{error}</p>}
 
           <button type="submit" disabled={busy} className="btn-primary w-full">
             <LogIn size={16} /> {busy ? "Signing in..." : "Sign in"}

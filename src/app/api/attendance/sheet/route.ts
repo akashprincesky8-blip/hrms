@@ -1,9 +1,11 @@
 import bcrypt from "bcryptjs";
+import { createHash } from "node:crypto";
 import { db } from "@/lib/db";
 import { ApiError, handle, jsonError, requireAuth } from "@/lib/api";
 import { writeAudit } from "@/lib/audit";
 import { trustedClientIp } from "@/lib/ratelimit";
 import { sharedRateLimit } from "@/lib/ratelimit-server";
+import { readBodyOrNull } from "@/lib/kiosk-guard";
 
 /**
  * "I forgot my PIN" without a phone.
@@ -20,11 +22,23 @@ import { sharedRateLimit } from "@/lib/ratelimit-server";
  *
  * No step can be skipped: a printed slip alone cannot change a PIN, and HR
  * confirming a token never sees or chooses the worker's new PIN.
+ *
+ * Slip tokens are stored only as `sha256(token):companyId` and looked up by
+ * exact match. Anonymous slips are rate-limited per employee code, and an
+ * employee has at most MAX_OPEN_SLIPS open slips at a time.
  */
 const WINDOW_MS = 30 * 60 * 1000;
+/** Slips one employee code may request per window, whether or not it exists. */
+const SLIPS_PER_CODE = 3;
+/** Open (unconfirmed, unexpired) slips kept per employee; older ones are expired. */
+const MAX_OPEN_SLIPS = 3;
+/** New PINs: 6 to 8 digits (older shorter PINs keep working until reset). */
+const NEW_PIN = /^\d{6,8}$/;
+const MAX_BODY_BYTES = 4 * 1024;
 
 export const POST = handle(async (req: Request) => {
-  const body = (await req.json().catch(() => ({}))) as { action?: string; token?: string; code?: string; pin?: string };
+  const raw = await readBodyOrNull(req, MAX_BODY_BYTES);
+  const body = (raw && typeof raw === "object" ? raw : {}) as { action?: string; token?: string; code?: string; pin?: string };
 
   if (body.action === "confirm" || body.action === "preview") {
     const session = await requireAuth(["ADMIN", "HR"]);
@@ -66,8 +80,10 @@ export const POST = handle(async (req: Request) => {
     const pin = String(body.pin ?? "");
     // No session is required: the HR-confirmed slip itself binds which employee
     // may reset, so a worker can do this from the code screen after a mistyped PIN.
-    if (!/^\d{4,8}$/.test(pin)) return jsonError("Choose a PIN of 4 to 8 digits");
+    if (!NEW_PIN.test(pin)) return jsonError("Choose a PIN of 6 to 8 digits");
     if (token.length < 6) return jsonError("Enter the slip token");
+    const code = normalize(body.code);
+    if (!code) return jsonError("Enter your employee code");
     const ip = trustedClientIp(req);
     if (ip) {
       const limit = await sharedRateLimit(`pin-reset:${ip}`, 20, WINDOW_MS);
@@ -75,10 +91,21 @@ export const POST = handle(async (req: Request) => {
     }
 
     // Slip tokens are 8 random characters (~40 bits) and must also have been
-    // confirmed by HR within 15 minutes, so guessing one is impractical.
-    const slip = await db.punchVerification.findFirst({
-      where: { tokenHash: { startsWith: `${token}:` }, purpose: "PIN_RESET_CONFIRMED", consumedAt: { gte: new Date(Date.now() - 15 * 60 * 1000) } },
+    // confirmed by HR within 15 minutes, so guessing one is impractical. The
+    // employee code names the companies to try; each key is an exact match.
+    const candidates = await db.employee.findMany({
+      where: { employeeCode: code, status: { in: ["ACTIVE", "ON_LEAVE"] } },
+      select: { id: true, companyId: true },
+      take: 5,
     });
+    const slip = candidates.length ? await db.punchVerification.findFirst({
+      where: {
+        tokenHash: { in: candidates.map((c) => slipKey(token, c.companyId)) },
+        employeeId: { in: candidates.map((c) => c.id) },
+        purpose: "PIN_RESET_CONFIRMED",
+        consumedAt: { gte: new Date(Date.now() - 15 * 60 * 1000) },
+      },
+    }) : null;
     if (!slip) throw new ApiError(409, "Ask HR to confirm your attendance slip first");
     const employee = await db.employee.findFirst({
       where: { id: slip.employeeId, companyId: slip.companyId, status: { in: ["ACTIVE", "ON_LEAVE"] } },
@@ -96,7 +123,7 @@ export const POST = handle(async (req: Request) => {
       await tx.user.update({
         where: { id: employee.userId! },
         // Bumps the token version: any forgotten-PIN session elsewhere ends now.
-        data: { pinHash, pinSetAt: new Date() },
+        data: { pinHash, pinSetAt: new Date(), tokenVersion: { increment: 1 } },
       });
       await writeAudit({
         companyId: employee.companyId,
@@ -119,6 +146,13 @@ export const POST = handle(async (req: Request) => {
   }
   const code = normalize(body.code);
   if (!code) return jsonError("Enter your employee code first");
+  if (code.length > 40) return jsonError("Employee code is too long");
+  // Per code, before any lookup, so the limit says nothing about whether the
+  // code exists.
+  const perCode = await sharedRateLimit(`pin-slip-code:${code}`, SLIPS_PER_CODE, WINDOW_MS);
+  if (!perCode.allowed) {
+    return Response.json({ error: "Too many slips for this employee code. Ask HR at the desk." }, { status: 429, headers: { "Retry-After": String(perCode.retryAfterSeconds ?? 60) } });
+  }
   const token = randomSlipToken();
   // Codes are unique per company, not globally: each company with this code
   // gets its own slip, and only that company's HR can confirm it.
@@ -128,6 +162,14 @@ export const POST = handle(async (req: Request) => {
     take: 5,
   });
   for (const employee of employees) {
+    // Cap open slips per employee: the oldest beyond the cap expire now.
+    const open = await db.punchVerification.findMany({
+      where: { companyId: employee.companyId, employeeId: employee.id, purpose: "PIN_RESET", consumedAt: null, expiresAt: { gt: new Date() } },
+      orderBy: { createdAt: "desc" },
+      select: { id: true },
+    });
+    const stale = open.slice(MAX_OPEN_SLIPS - 1).map((r) => r.id);
+    if (stale.length) await db.punchVerification.updateMany({ where: { id: { in: stale } }, data: { expiresAt: new Date() } });
     await db.punchVerification.create({
       data: {
         companyId: employee.companyId,
@@ -153,8 +195,11 @@ export const POST = handle(async (req: Request) => {
   });
 });
 
-/** Slip rows are stored per company so a shared code never crosses tenants. */
-const slipKey = (token: string, companyId: string) => `${token}:${companyId}`;
+/**
+ * Stored key of a slip: a hash of the token (never the token itself), per
+ * company so a shared code never crosses tenants. Looked up by exact match.
+ */
+const slipKey = (token: string, companyId: string) => `${createHash("sha256").update(token).digest("hex")}:${companyId}`;
 
 const normalize = (value?: string) => String(value ?? "").trim().toUpperCase();
 

@@ -2,12 +2,17 @@
  * Tally XML/HTTP client with SSRF guards.
  *
  * Posting to a user-supplied endpoint is a classic SSRF hole, so this module
- * only talks to loopback/RFC1918 targets: the endpoint must use http(s), must
- * not carry credentials, its port must match the configured Tally port
- * (default 9000), hostnames must resolve exclusively to private addresses,
- * and the socket is pinned to the first validated address so DNS cannot be
- * rebound between validation and connection. Redirects and environment
- * proxies are disabled; the response size is capped.
+ * only talks to RFC1918 / unique-local targets: the endpoint must use
+ * http(s), must not carry credentials, its port must match the configured
+ * Tally port (default 9000), hostnames must resolve exclusively to private
+ * addresses, and the socket is pinned to the first validated address so DNS
+ * cannot be rebound between validation and connection. Link-local addresses
+ * (169.254.0.0/16, fe80::/10 — where cloud metadata services live) are never
+ * allowed. Loopback (127.0.0.0/8, ::1, localhost) is allowed only when the
+ * configuration says so (see `loopbackAllowed`). Redirects are never followed
+ * (node:http does not follow them and a 3xx is not a success) and environment
+ * proxies are not used; the response size is capped. Network failures surface
+ * as one generic message so the endpoint cannot be used to probe the LAN.
  */
 
 import net from "node:net";
@@ -16,11 +21,13 @@ import http from "node:http";
 import https from "node:https";
 import type { LookupFunction } from "node:net";
 import { ApiError } from "./errors";
+import { logError } from "./logger";
 import { tallyReplyHasErrors } from "./tally-xml";
 
 export const DEFAULT_TALLY_ENDPOINT = "http://localhost:9000";
 export const MAX_TALLY_XML_BYTES = 5 * 1024 * 1024;
 export const MAX_TALLY_RESPONSE_BYTES = 256 * 1024;
+export const TALLY_UNREACHABLE = "Could not reach the Tally server. Check that Tally is running with its XML server enabled and that the endpoint in Settings is right";
 
 function stripIpBrackets(hostname: string): string {
   return String(hostname || "").replace(/^\[|\]$/g, "");
@@ -42,6 +49,57 @@ export function isPrivateLanAddress(address: string): boolean {
     return value.startsWith("fc") || value.startsWith("fd");
   }
   return false;
+}
+
+/** 127.0.0.0/8, ::1 and IPv4-mapped loopback. */
+export function isLoopbackAddress(address: string): boolean {
+  const value = stripIpBrackets(address).toLowerCase();
+  if (net.isIP(value) === 4) return value.split(".")[0] === "127";
+  if (net.isIP(value) === 6) return value === "::1" || /^::ffff:127\./.test(value) || value === "0:0:0:0:0:0:0:1";
+  return false;
+}
+
+/** 169.254.0.0/16 and fe80::/10: never a Tally server, often a metadata service. */
+export function isLinkLocalAddress(address: string): boolean {
+  const value = stripIpBrackets(address).toLowerCase();
+  if (net.isIP(value) === 4) {
+    const [a, b] = value.split(".").map(Number);
+    return a === 169 && b === 254;
+  }
+  if (net.isIP(value) === 6) return /^fe[89ab][0-9a-f]?:/.test(value) || /^::ffff:169\.254\./.test(value);
+  return false;
+}
+
+const isLoopbackName = (host: string) => host === "localhost" || host.endsWith(".localhost");
+
+/**
+ * Loopback targets are the server itself, so they are allowed only when the
+ * configuration asks for them:
+ *   TALLY_ALLOW_LOOPBACK="true"  allowed;  "false"  refused;
+ *   unset: allowed when the TALLY_ENDPOINT environment variable itself points
+ *   at loopback (Tally on the same machine) or outside production (local
+ *   development against the default http://localhost:9000).
+ */
+export function loopbackAllowed(): boolean {
+  const flag = process.env.TALLY_ALLOW_LOOPBACK?.trim().toLowerCase();
+  if (flag === "true") return true;
+  if (flag === "false") return false;
+  const raw = process.env.TALLY_ENDPOINT?.trim();
+  if (raw) {
+    try {
+      const host = stripIpBrackets(new URL(raw).hostname).toLowerCase();
+      if (isLoopbackName(host) || isLoopbackAddress(host)) return true;
+    } catch {
+      // an unparsable endpoint grants nothing
+    }
+  }
+  return process.env.NODE_ENV !== "production";
+}
+
+/** A resolved address Tally traffic may go to: private LAN, never link-local, loopback only when allowed. */
+export function isAllowedTallyAddress(address: string): boolean {
+  if (!isPrivateLanAddress(address) || isLinkLocalAddress(address)) return false;
+  return !isLoopbackAddress(address) || loopbackAllowed();
 }
 
 function configuredEndpoint(): URL | null {
@@ -79,8 +137,11 @@ export function assertAllowedTallyEndpoint(endpoint: string): URL {
   const isLocalName = host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local");
   const isConfigured = configured && host === configuredHost && parsed.protocol === configured.protocol;
 
-  if (isLiteral && !isPrivateLanAddress(host)) {
+  if (isLiteral && !isAllowedTallyAddress(host)) {
     throw new ApiError(400, "Tally sync is restricted to the local network or the configured Tally server");
+  }
+  if (!isLiteral && isLoopbackName(host) && !loopbackAllowed()) {
+    throw new ApiError(400, "Tally on this server (localhost) is not enabled; set TALLY_ALLOW_LOOPBACK=true or use the Tally machine's LAN address");
   }
   if (endpointPort !== allowedPort || (!isLiteral && !isLocalName && !isConfigured)) {
     throw new ApiError(400, `Tally sync must target the configured Tally port (${allowedPort})`);
@@ -104,7 +165,7 @@ export async function resolveAllowedTallyEndpoint(endpoint: string): Promise<Res
 
   let addresses: { address: string; family: number }[];
   if (net.isIP(hostname)) {
-    if (!isPrivateLanAddress(hostname)) {
+    if (!isAllowedTallyAddress(hostname)) {
       throw new ApiError(400, "Tally sync is restricted to the local network or the configured Tally server");
     }
     addresses = [{ address: hostname, family: net.isIP(hostname) }];
@@ -114,7 +175,7 @@ export async function resolveAllowedTallyEndpoint(endpoint: string): Promise<Res
     } catch {
       throw new ApiError(400, "Tally hostname could not be resolved");
     }
-    if (!addresses.length || addresses.some((a) => !isPrivateLanAddress(a.address))) {
+    if (!addresses.length || addresses.some((a) => !isAllowedTallyAddress(a.address))) {
       throw new ApiError(400, "Tally hostname must resolve only to private LAN addresses");
     }
   }
@@ -210,10 +271,14 @@ export async function postTallyXml(endpoint: string, data: string): Promise<{ ok
 
   try {
     const { status, text } = await rawPost(new URL(resolved.url), data, agent, 30_000);
+    // A redirect is never followed (it could point anywhere) and is not a reply from Tally.
+    if (status >= 300 && status < 400) return { ok: false, status, body: "" };
     return { ok: status >= 200 && status < 300 && !tallyReplyHasErrors(text), status, body: text };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    throw new ApiError(502, `Could not reach Tally at ${resolved.url}: ${message}`);
+    // The low-level reason (refused, reset, timeout, TLS) stays in the server
+    // log: echoing it would turn the endpoint into a LAN port scanner.
+    logError("tally", err);
+    throw new ApiError(502, TALLY_UNREACHABLE);
   } finally {
     resolved.httpAgent.destroy();
     resolved.httpsAgent.destroy();
@@ -237,12 +302,12 @@ export async function checkTallyPort(endpoint: string): Promise<{ reachable: boo
 
   let address: string;
   if (net.isIP(hostname)) {
-    if (!isPrivateLanAddress(hostname)) return { reachable: false, detail: "Only private LAN addresses are allowed" };
+    if (!isAllowedTallyAddress(hostname)) return { reachable: false, detail: "Only private LAN addresses are allowed" };
     address = hostname;
   } else {
     try {
       const all = await dns.lookup(hostname, { all: true, verbatim: true });
-      if (!all.length || all.some((a) => !isPrivateLanAddress(a.address))) {
+      if (!all.length || all.some((a) => !isAllowedTallyAddress(a.address))) {
         return { reachable: false, detail: "Hostname must resolve only to private LAN addresses" };
       }
       address = all[0].address;
@@ -263,7 +328,8 @@ export async function checkTallyPort(endpoint: string): Promise<{ reachable: boo
     });
     socket.on("error", (err) => {
       socket.destroy();
-      resolve({ reachable: false, address, detail: `Connection failed: ${err.message}` });
+      logError("tally", err);
+      resolve({ reachable: false, address, detail: `Connection to ${address}:${port} failed (is Tally running with its XML server enabled?)` });
     });
   });
 }

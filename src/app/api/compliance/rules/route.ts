@@ -5,10 +5,25 @@ import { writeAudit } from "@/lib/audit";
 import { ApiError, handle, jsonError, requireAuth } from "@/lib/api";
 import { dateOnlySchema } from "@/lib/validation";
 import { parseDateOnly } from "@/lib/utils";
+import { permissionScope, requirePermission, type Permission } from "@/lib/permissions";
+import { assertCompanyWide } from "@/lib/plant-scope";
 import {
-  RULE_KINDS, RULE_STATUSES, assertPayrollOpen, listRuleTimeline, normalizeRule, parsePayload,
+  RULE_KINDS, RULE_STATUSES, assertPayrollOpen, listRuleTimeline, normalizeRule, parsePayload, payrollGuardFor,
   planPublish, planRetire, scopeLabel, scopeLockKey, sourceRefSchema, ymd, type RuleKind,
 } from "@/lib/statutory-rules";
+
+/**
+ * Statutory rule master (maker-checker).
+ *
+ * Permissions (catalogue defaults equal the previous role checks):
+ *   GET                          compliance.rules.view    (ADMIN, HR)
+ *   POST, edit, discard, version compliance.rules.edit    (ADMIN, HR)
+ *   review, reopen               compliance.rules.review  (ADMIN, HR)
+ *   publish, retire              compliance.rules.publish (ADMIN)
+ * Rules apply to the whole company, so every write also needs access to
+ * every plant (assertCompanyWide). Discarding someone else's draft needs
+ * compliance.rules.publish.
+ */
 
 const ENTITY = "StatutoryRule";
 const TX = { maxWait: 10_000, timeout: 30_000 } as const;
@@ -56,8 +71,24 @@ function revalidate(rule: StatutoryRule) {
   if (!(RULE_KINDS as readonly string[]).includes(rule.kind)) throw new ApiError(409, "Unknown rule type");
 }
 
+type Session = Awaited<ReturnType<typeof requireAuth>>;
+
+const ACTION_PERMISSION: Record<string, Permission> = {
+  edit: "compliance.rules.edit", discard: "compliance.rules.edit", "new-version": "compliance.rules.edit",
+  review: "compliance.rules.review", reopen: "compliance.rules.review",
+  publish: "compliance.rules.publish", retire: "compliance.rules.publish",
+};
+
+/** A whole-company rule write: the permission and access to every plant. */
+async function writer(session: Session, permission: Permission) {
+  await requirePermission(session, permission, "COMPANY");
+  await assertCompanyWide(session, "Statutory rules");
+}
+
 export const GET = handle(async (req) => {
-  const { sub, role, companyId } = await requireAuth(["HR", "ADMIN"]);
+  const session = await requireAuth();
+  await requirePermission(session, "compliance.rules.view", "COMPANY");
+  const { sub, role, companyId } = session;
   const url = new URL(req.url);
   const kind = url.searchParams.get("kind") || undefined;
   const status = url.searchParams.get("status") || undefined;
@@ -77,12 +108,14 @@ export const GET = handle(async (req) => {
   return Response.json({
     groups,
     people: Object.fromEntries(users.map((u) => [u.id, u.employee ? `${u.employee.firstName} ${u.employee.lastName}`.trim() : u.email])),
-    me: { id: sub, role },
+    me: { id: sub, role, canPublish: (await permissionScope(session, "compliance.rules.publish")) !== "NONE" },
   });
 });
 
 export const POST = handle(async (req) => {
-  const { sub, companyId } = await requireAuth(["HR", "ADMIN"]);
+  const session = await requireAuth();
+  await writer(session, "compliance.rules.edit");
+  const { sub, companyId } = session;
   const input = normalizeRule(await req.json().catch(() => null));
   const rule = await db.$transaction(async (tx) => {
     await lockScope(tx, companyId, input.kind, input.state);
@@ -117,18 +150,21 @@ const actionSchema = z.discriminatedUnion("action", [
 ]);
 
 export const PATCH = handle(async (req) => {
-  const { sub, role, companyId } = await requireAuth(["HR", "ADMIN"]);
+  const session = await requireAuth();
+  const { sub, role, companyId } = session;
   const parsed = actionSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
     return jsonError(issue?.path[0] === "action" ? "Unknown action" : `${String(issue?.path.join(".") || "Request")}: ${issue?.message ?? "invalid"}`);
   }
   const d = parsed.data;
-  const adminOnly = d.action === "publish" || d.action === "retire";
-  if (adminOnly && role !== "ADMIN") {
+  const permission = ACTION_PERMISSION[d.action];
+  if (permission === "compliance.rules.publish" && (await permissionScope(session, permission)) === "NONE") {
     await writeAudit({ companyId, userId: sub, action: "STATUTORY_RULE_DENIED", entity: ENTITY, entityId: d.id, meta: { action: d.action, role } });
     return jsonError("Only an administrator can publish or retire statutory rules", 403);
   }
+  await writer(session, permission);
+  const canPublish = d.action === "discard" && (await permissionScope(session, "compliance.rules.publish")) !== "NONE";
 
   const result = await db.$transaction(async (tx) => {
     const rule = await lockedRule(tx, companyId, d.id);
@@ -163,7 +199,7 @@ export const PATCH = handle(async (req) => {
       }
       case "discard": {
         requireStatus(rule, "DRAFT", "discarded");
-        if (rule.createdById !== sub && role !== "ADMIN") throw new ApiError(403, "Only the author or an administrator can discard a draft");
+        if (rule.createdById !== sub && !canPublish) throw new ApiError(403, "Only the author or an administrator can discard a draft");
         const done = await tx.statutoryRule.deleteMany({ where: { id: rule.id, companyId, status: "DRAFT" } });
         if (done.count !== 1) throw new ApiError(409, "This rule changed while you were working; reload and try again");
         await audit("STATUTORY_RULE_DISCARDED", rule, null);
@@ -175,7 +211,8 @@ export const PATCH = handle(async (req) => {
         revalidate(rule);
         const published = await tx.statutoryRule.findMany({ where: { companyId, kind: rule.kind, state: rule.state, status: "PUBLISHED" }, orderBy: { effectiveFrom: "asc" } });
         const steps = planPublish(rule, published);
-        await assertPayrollOpen(tx, companyId, rule.effectiveFrom, rule.effectiveTo, `Publishing ${scopeLabel(rule.kind, rule.state)} from ${ymd(rule.effectiveFrom)}`);
+        // TDS: only a run in progress blocks (payroll trues up the rest of the year); other kinds: any processed month.
+        await assertPayrollOpen(tx, companyId, rule.effectiveFrom, rule.effectiveTo, `Publishing ${scopeLabel(rule.kind, rule.state)} from ${ymd(rule.effectiveFrom)}`, new Date(), payrollGuardFor(rule.kind));
         for (const step of steps) {
           const previous = published.find((p) => p.id === step.id)!;
           const changed = await transition(tx, previous, step.type === "close" ? { effectiveTo: step.effectiveTo } : { status: "RETIRED" });
@@ -188,7 +225,7 @@ export const PATCH = handle(async (req) => {
       case "retire": {
         requireStatus(rule, "PUBLISHED", "retired");
         const plan = planRetire(rule, d.lastDay ? parseDateOnly(d.lastDay) : null);
-        await assertPayrollOpen(tx, companyId, plan.changedFrom, plan.changedTo, plan.type === "end" ? `Ending this rule on ${ymd(plan.effectiveTo)}` : "Withdrawing this rule");
+        await assertPayrollOpen(tx, companyId, plan.changedFrom, plan.changedTo, plan.type === "end" ? `Ending this rule on ${ymd(plan.effectiveTo)}` : "Withdrawing this rule", new Date(), payrollGuardFor(rule.kind));
         const updated = await transition(tx, rule, plan.type === "end" ? { effectiveTo: plan.effectiveTo } : { status: "RETIRED" });
         await audit(plan.type === "end" ? "STATUTORY_RULE_ENDED" : "STATUTORY_RULE_RETIRED", rule, updated, { reason: d.reason });
         return updated;

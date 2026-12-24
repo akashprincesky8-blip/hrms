@@ -199,9 +199,10 @@ function ResignDialog({ noticeDays, onClose, onDone }: { noticeDays: number | nu
   );
 }
 
-function EmployeePicker({ value, onChange }: { value: string; onChange: (id: string) => void }) {
+/** Employees the action's permission covers for me (scope + plants), so the list matches what the API accepts. */
+function EmployeePicker({ value, onChange, permission }: { value: string; onChange: (id: string) => void; permission: "separations.initiate" | "separations.absconding" }) {
   const [options, setOptions] = useState<{ id: string; employeeCode: string; firstName: string; lastName: string }[]>([]);
-  useEffect(() => { api<{ employees: typeof options }>("/api/employees?view=options").then((r) => setOptions(r.employees)).catch(() => setOptions([])); }, []);
+  useEffect(() => { api<{ employees: typeof options }>(`/api/employees?view=options&for=${permission}`).then((r) => setOptions(r.employees)).catch(() => setOptions([])); }, [permission]);
   return (
     <Field label="Employee">
       <select className="input" value={value} onChange={(e) => onChange(e.target.value)}>
@@ -220,7 +221,7 @@ function InitiateDialog({ onClose, onDone }: { onClose: () => void; onDone: () =
   return (
     <Modal open onClose={onClose} title="Start a separation">
       <div className="space-y-3 text-sm">
-        <EmployeePicker value={form.employeeId} onChange={(employeeId) => setForm({ ...form, employeeId })} />
+        <EmployeePicker permission="separations.initiate" value={form.employeeId} onChange={(employeeId) => setForm({ ...form, employeeId })} />
         <Field label="Type">
           <select className="input" value={form.type} onChange={(e) => setForm({ ...form, type: e.target.value })}>{HR_TYPES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>
         </Field>
@@ -252,7 +253,7 @@ function AbscondingDialog({ onClose, onDone }: { onClose: () => void; onDone: ()
     <Modal open onClose={onClose} title="Open an absconding case">
       <div className="space-y-3 text-sm">
         <p className="rounded-lg bg-amber-50 p-2 text-xs text-amber-900">Nobody is marked absconding automatically. Send at least two notices (first and second) before declaring; the declaration needs approval.</p>
-        <EmployeePicker value={form.employeeId} onChange={(employeeId) => setForm({ ...form, employeeId })} />
+        <EmployeePicker permission="separations.absconding" value={form.employeeId} onChange={(employeeId) => setForm({ ...form, employeeId })} />
         <div className="grid gap-3 sm:grid-cols-2">
           <Field label="Absent since"><input type="date" className="input" max={todayISO()} value={form.absentSince} onChange={(e) => setForm({ ...form, absentSince: e.target.value })} /></Field>
           <Field label="Notice days" hint="Blank: the employee's notice period"><input type="number" min={0} max={365} className="input" value={form.noticeDays} onChange={(e) => setForm({ ...form, noticeDays: e.target.value })} /></Field>

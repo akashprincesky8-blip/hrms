@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { CalendarDays, Plus, Check, X } from "lucide-react";
+import { CalendarDays, Plus, Check, X, ChevronLeft, ChevronRight } from "lucide-react";
 import { api, patch } from "@/lib/client";
 import { Card, Badge, Spinner, Modal, Field, EmptyState, statusTone } from "@/components/ui";
 import { fmtDate, todayISO } from "@/lib/utils";
@@ -10,7 +10,9 @@ import { submitOrQueue, saveDraft, loadDraft, clearDraft, QUEUE_EVENT } from "@/
 const DRAFT = "leave-apply";
 const blankForm = () => ({ leaveTypeId: "", startDate: todayISO(), endDate: todayISO(), isHalfDay: false, reason: "" });
 
-interface LeaveType { id: string; name: string; code: string; annualQuota: string; isPaid: boolean; requiresDocument: boolean }
+interface LeaveType { id: string; name: string; code: string; annualQuota: string; accrualPerMonth?: string; isPaid: boolean; requiresDocument: boolean; sandwichRule?: boolean; accrualMode?: string }
+interface CompOffExpiry { leaveTypeId: string; earnedOn: string; expiresOn: string; days: number }
+const PAGE_SIZE = 50;
 interface Balance { id: string; year: number; entitled: string; used: string; pending: string; carriedForward: string; leaveType: LeaveType }
 interface Request {
   id: string;
@@ -31,6 +33,10 @@ export default function LeavePage() {
   const [balances, setBalances] = useState<Balance[]>([]);
   const [requests, setRequests] = useState<Request[]>([]);
   const [pending, setPending] = useState<Request[]>([]);
+  const [pendingCount, setPendingCount] = useState(0);
+  const [page, setPage] = useState(1);
+  const [total, setTotal] = useState(0);
+  const [expiring, setExpiring] = useState<CompOffExpiry[]>([]);
   const [isApprover, setIsApprover] = useState(false);
   const [canReverseApproved, setCanReverseApproved] = useState(false);
   const [viewerEmployeeId, setViewerEmployeeId] = useState<string | null>(null);
@@ -45,11 +51,14 @@ export default function LeavePage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await api<{ leaveTypes: LeaveType[]; balances: Balance[]; requests: Request[]; pending: Request[]; isApprover: boolean; canReverseApproved: boolean; viewerEmployeeId: string | null }>("/api/leave");
+      const data = await api<{ leaveTypes: LeaveType[]; balances: Balance[]; requests: Request[]; total: number; pending: Request[]; pendingCount: number; isApprover: boolean; canReverseApproved: boolean; viewerEmployeeId: string | null; compOffExpiring?: CompOffExpiry[] }>(`/api/leave?page=${page}&pageSize=${PAGE_SIZE}`);
       setTypes(data.leaveTypes);
       setBalances(data.balances);
       setRequests(data.requests);
+      setTotal(data.total ?? data.requests.length);
       setPending(data.pending);
+      setPendingCount(data.pendingCount ?? data.pending.length);
+      setExpiring(data.compOffExpiring ?? []);
       setIsApprover(data.isApprover);
       setCanReverseApproved(data.canReverseApproved);
       setViewerEmployeeId(data.viewerEmployeeId);
@@ -58,7 +67,8 @@ export default function LeavePage() {
       setError(e instanceof Error ? e.message : "Failed to load");
     }
     setLoading(false);
-  }, []);
+  }, [page]);
+  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
   useEffect(() => {
     load();
@@ -148,6 +158,10 @@ export default function LeavePage() {
               </div>
               <p className="mt-2 text-2xl font-bold">{available}<span className="text-sm font-normal text-slate-400"> / {entitled}</span></p>
               <p className="text-xs text-slate-500">{b.leaveType.name} · used {b.used} · pending {b.pending}</p>
+              {b.leaveType.accrualMode === "MONTHLY" && <p className="mt-1 text-[11px] text-slate-400">Accrues {b.leaveType.accrualPerMonth} a month (credited as each month completes)</p>}
+              {expiring.filter((c) => c.leaveTypeId === b.leaveType.id).slice(0, 2).map((c) => (
+                <p key={`${c.earnedOn}-${c.expiresOn}`} className="mt-1 text-[11px] text-amber-700">{c.days} day(s) expire after {fmtDate(c.expiresOn)}</p>
+              ))}
             </Card>
           );
         })}
@@ -156,7 +170,8 @@ export default function LeavePage() {
 
       {/* Approvals */}
       {isApprover && pending.length > 0 && (
-        <Card title={`Pending approvals (${pending.length})`}>
+        <Card title={`Pending approvals (${pendingCount})`}>
+          {pendingCount > pending.length && <p className="mb-2 text-xs text-slate-500">Showing the {pending.length} oldest; decide these to see the rest.</p>}
           <div className="divide-y divide-slate-100">
             {pending.map((p) => (
               <div key={p.id} className="flex flex-wrap items-center gap-3 py-2.5">
@@ -168,8 +183,8 @@ export default function LeavePage() {
                 </div>
                 <Badge tone={statusTone(p.status)}>{p.status}</Badge>
                 <div className="flex gap-2">
-                  <button className="btn-primary !px-3 !py-1.5" onClick={() => review(p.id, "APPROVED")}><Check size={14} /> Approve</button>
-                  <button className="btn-secondary !px-3 !py-1.5" onClick={() => review(p.id, "REJECTED")}><X size={14} /> Reject</button>
+                  <button className="btn-primary !px-3 !py-1.5" aria-label={`Approve ${p.leaveType.name} for ${p.employee?.firstName ?? ""} ${p.employee?.lastName ?? ""}`} onClick={() => review(p.id, "APPROVED")}><Check size={14} /> Approve</button>
+                  <button className="btn-secondary !px-3 !py-1.5" aria-label={`Reject ${p.leaveType.name} for ${p.employee?.firstName ?? ""} ${p.employee?.lastName ?? ""}`} onClick={() => review(p.id, "REJECTED")}><X size={14} /> Reject</button>
                 </div>
               </div>
             ))}
@@ -211,13 +226,20 @@ export default function LeavePage() {
                     <td className="td max-w-[180px] truncate text-xs text-slate-500">{r.reason}</td>
                     <td className="td">
                       {((r.status === "PENDING" && r.employeeId === viewerEmployeeId) || (r.status === "APPROVED" && canReverseApproved)) && (
-                        <button className="btn-secondary !px-2.5 !py-1.5" onClick={() => cancel(r.id)}>Cancel</button>
+                        <button className="btn-secondary !px-2.5 !py-1.5" aria-label={`Cancel ${r.leaveType.name} from ${fmtDate(r.startDate)}`} onClick={() => cancel(r.id)}>Cancel</button>
                       )}
                     </td>
                   </tr>
                 ))}
               </tbody>
             </table>
+            {pages > 1 && (
+              <nav aria-label="Leave request pages" className="flex items-center justify-end gap-2 pt-3 text-xs text-slate-500">
+                <span>Page {page} of {pages} · {total} requests</span>
+                <button className="btn-secondary !px-2 !py-1" aria-label="Previous page" disabled={page <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}><ChevronLeft size={14} /></button>
+                <button className="btn-secondary !px-2 !py-1" aria-label="Next page" disabled={page >= pages} onClick={() => setPage((p) => Math.min(pages, p + 1))}><ChevronRight size={14} /></button>
+              </nav>
+            )}
           </div>
         )}
       </Card>
@@ -226,24 +248,29 @@ export default function LeavePage() {
       <Modal open={open} onClose={() => setOpen(false)} title="Apply for leave">
         <div className="space-y-3">
           <Field label="Leave type">
-            <select className="input" value={form.leaveTypeId} onChange={(e) => setForm({ ...form, leaveTypeId: e.target.value })}>
+            <select className="input" aria-label="Leave type" value={form.leaveTypeId} onChange={(e) => setForm({ ...form, leaveTypeId: e.target.value })}>
               <option value="">Select leave type</option>
               {types.map((t) => <option key={t.id} value={t.id}>{t.name} ({t.code})</option>)}
             </select>
           </Field>
+          {types.find((t) => t.id === form.leaveTypeId)?.sandwichRule && (
+            <p className="rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-600">
+              Sandwich rule: week-offs and holidays that fall between two of your leave days in this request are counted as leave days too.
+            </p>
+          )}
           {types.find((t) => t.id === form.leaveTypeId)?.requiresDocument && (
             <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
               This leave type needs a supporting document (e.g. a medical certificate). Submit the document to HR; it is verified before approval.
             </p>
           )}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <Field label="From"><input type="date" className="input" value={form.startDate} onChange={(e) => setForm({ ...form, startDate: e.target.value, endDate: e.target.value > form.endDate ? e.target.value : form.endDate })} /></Field>
-            <Field label="To"><input type="date" className="input" value={form.endDate} onChange={(e) => setForm({ ...form, endDate: e.target.value })} /></Field>
+            <Field label="From"><input type="date" className="input" aria-label="Leave from" value={form.startDate} onChange={(e) => setForm({ ...form, startDate: e.target.value, endDate: e.target.value > form.endDate ? e.target.value : form.endDate })} /></Field>
+            <Field label="To"><input type="date" className="input" aria-label="Leave to" value={form.endDate} onChange={(e) => setForm({ ...form, endDate: e.target.value })} /></Field>
           </div>
           <label className="flex items-center gap-2 text-sm text-slate-600">
-            <input type="checkbox" checked={form.isHalfDay} onChange={(e) => setForm({ ...form, isHalfDay: e.target.checked })} /> Half day
+            <input type="checkbox" aria-label="Half day" checked={form.isHalfDay} onChange={(e) => setForm({ ...form, isHalfDay: e.target.checked })} /> Half day
           </label>
-          <Field label="Reason"><textarea className="input" rows={3} value={form.reason} onChange={(e) => setForm({ ...form, reason: e.target.value })} /></Field>
+          <Field label="Reason"><textarea className="input" rows={3} aria-label="Reason" value={form.reason} onChange={(e) => setForm({ ...form, reason: e.target.value })} /></Field>
           {msg && <p className="text-xs text-red-600">{msg}</p>}
           <div className="flex justify-end gap-2">
             <button className="btn-secondary" onClick={() => setOpen(false)}>Cancel</button>

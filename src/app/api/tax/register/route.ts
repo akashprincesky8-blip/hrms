@@ -6,16 +6,19 @@ import { requirePermission } from "@/lib/permissions";
 import { allOf, scopedEmployeeWhere } from "@/lib/plant-scope";
 import { CSV_BOM, toCsv } from "@/lib/client";
 import {
-  TAX_RUN_STATUSES, countedItems, fyMonths, fyRange, payslipTaxableGross, payslipTds, readPreviousEmployer, type TaxRegimeName,
+  TAX_RUN_STATUSES, declarationBasis, fyMonths, fyRange, lastCountedRegimes, payslipTaxableGross, payslipTds,
 } from "@/lib/income-tax";
-import { bothRegimes, maskPan, projectRegime, projectedGross, resolveFy } from "../_shared";
+import { bothRegimes, maskPan, projectRegime, projectedGrossBatch, resolveFy } from "../_shared";
 
 /**
  * TDS register for a financial year (tax.verify): per employee and month the
- * gross, taxable gross (gross less loss of pay) and TDS deducted, from
- * payslips of completed or approved payroll runs; the regime; the projected
- * annual tax (paid salary plus the monthly baseline for unpaid months, with
- * the counted declaration) and the balance still to deduct.
+ * gross, taxable gross (gross less loss of pay, late and gate-pass deductions
+ * and fine refunds) and TDS deducted, from payslips of completed or approved
+ * payroll runs; the paid full and final settlement of the year (taxable
+ * amount and TDS); the regime (declarationBasis); the projected annual tax
+ * (paid salary plus the contracted monthly gross for unpaid months, with the
+ * counted declaration, PF and professional tax) and the balance still to
+ * deduct. A fixed number of queries whatever the number of employees.
  * ?format=csv downloads it (UTF-8 with BOM, like other exports).
  */
 
@@ -36,25 +39,34 @@ export const GET = handle(async (req) => {
       { companyId: session.companyId },
       await scopedEmployeeWhere(session, scope),
       locationId ? { locationId } : {},
-      { payslips: { some: { payrollRun: { companyId: session.companyId, status: { in: [...TAX_RUN_STATUSES] }, month: { gte: startMonth, lte: endMonth } } } } },
+      {
+        OR: [
+          { payslips: { some: { payrollRun: { companyId: session.companyId, status: { in: [...TAX_RUN_STATUSES] }, month: { gte: startMonth, lte: endMonth } } } } },
+          { settlements: { some: { status: "CLOSED", lastDay: { gte: fyRange(fy).startDate, lte: fyRange(fy).endDate } } } },
+        ],
+      },
     ),
     select: {
       id: true, employeeCode: true, firstName: true, lastName: true, panNumber: true, baseSalary: true, dateOfJoining: true, dateOfLeaving: true,
       location: { select: { name: true } },
-      taxDeclarations: { where: { fy }, select: { regime: true, status: true, itemsJson: true, previousEmployerJson: true } },
+      taxDeclarations: { where: { fy }, select: { id: true, regime: true, status: true, itemsJson: true, previousEmployerJson: true } },
     },
     orderBy: { employeeCode: "asc" },
     take: 5000,
   });
-  const rules = await bothRegimes(db, session.companyId, fy);
+  const [rules, projections, lastCounted] = await Promise.all([
+    bothRegimes(db, session.companyId, fy),
+    projectedGrossBatch(db, session.companyId, employees, fy, today),
+    lastCountedRegimes(db, session.companyId, employees.flatMap((e) => e.taxDeclarations)),
+  ]);
 
   const rows = [];
   for (const e of employees) {
     const declaration = e.taxDeclarations[0] ?? null;
-    const counts = !!declaration && (declaration.status === "SUBMITTED" || declaration.status === "VERIFIED");
-    const regime: TaxRegimeName = counts ? declaration.regime : "NEW";
-    const previous = counts ? readPreviousEmployer(declaration.previousEmployerJson) : null;
-    const gross = await projectedGross(db, session.companyId, e, fy, today);
+    const basis = declarationBasis(declaration, declaration ? lastCounted.get(declaration.id) ?? null : null);
+    const regime = basis.regime;
+    const previous = basis.previous;
+    const gross = projections.get(e.id)!;
     const byMonth = new Map(gross.slips.map((s) => [s.payrollRun.month, s]));
     const monthly = months.map((month) => {
       const slip = byMonth.get(month);
@@ -63,15 +75,17 @@ export const GET = handle(async (req) => {
         : { month, gross: null, taxable: null, tds: null, status: null };
     });
     const projection = projectRegime(rules[regime], regime, fy, {
-      projectedAnnualGross: gross.projectedAnnualGross, items: countedItems(declaration), previousEmployerIncome: previous?.income ?? 0,
-      previousEmployerTds: previous?.tds ?? 0, tdsSoFar: gross.ytdTds,
+      projectedAnnualGross: gross.projectedAnnualGross, items: basis.items, previousEmployerIncome: previous?.income ?? 0,
+      previousEmployerTds: previous?.tds ?? 0, tdsSoFar: gross.ytdTds, employeePf: gross.projectedPf, professionalTax: gross.projectedPt,
     });
     rows.push({
       employee: { id: e.id, employeeCode: e.employeeCode, name: personName(e), pan: maskPan(e.panNumber), location: e.location?.name ?? null },
       regime, declarationStatus: declaration?.status ?? null,
       months: monthly,
+      // Paid full and final settlement of the year (taxable after the exemptions HR entered, TDS deducted).
+      settlement: gross.settlement.gross ? gross.settlement : null,
       totals: {
-        gross: Math.round(monthly.reduce((s, m) => s + (m.gross ?? 0), 0) * 100) / 100,
+        gross: Math.round((monthly.reduce((s, m) => s + (m.gross ?? 0), 0) + gross.settlement.gross) * 100) / 100,
         taxable: Math.round(gross.ytdGross * 100) / 100,
         tds: Math.round(gross.ytdTds * 100) / 100,
       },
@@ -94,6 +108,7 @@ export const GET = handle(async (req) => {
       "Employee code": r.employee.employeeCode, Name: r.employee.name, PAN: r.employee.pan ?? "", Plant: r.employee.location ?? "",
       Regime: r.regime, Declaration: r.declarationStatus ?? "None",
       ...Object.fromEntries(r.months.flatMap((m) => [[`${label(m.month)} taxable`, m.taxable ?? ""], [`${label(m.month)} TDS`, m.tds ?? ""]])),
+      "Settlement taxable": r.settlement?.taxable ?? "", "Settlement TDS": r.settlement?.tds ?? "",
       "Gross (FY)": r.totals.gross, "Taxable gross (FY)": r.totals.taxable, "TDS deducted (FY)": r.totals.tds,
       "Previous employer income": r.previousEmployer?.income ?? 0, "Previous employer TDS": r.previousEmployer?.tds ?? 0,
       "Projected annual gross (estimate)": r.projectedAnnualGross, "Projected annual tax (estimate)": r.projectedTax ?? "Not computed",
@@ -110,5 +125,5 @@ export const GET = handle(async (req) => {
     });
   }
 
-  return Response.json({ fy, current, months, rows, sources, note: "Projected tax and balance are estimates: unpaid months use each employee's current monthly gross baseline." }, { headers: { "Cache-Control": "private, no-store" } });
+  return Response.json({ fy, current, months, rows, sources, note: "Projected tax and balance are estimates: unpaid months use each employee's current monthly gross salary. Totals include the paid full and final settlement." }, { headers: { "Cache-Control": "private, no-store" } });
 });

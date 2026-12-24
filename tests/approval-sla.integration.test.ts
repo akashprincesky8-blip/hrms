@@ -161,4 +161,22 @@ describe("approval SLA job", () => {
     expect(Object.values(mine.result!).every((v) => typeof v === "number")).toBe(true);
     expect((await request(id)).remindedAt).not.toBeNull();
   });
+  it("L4: a backlog of reminded requests waiting for escalation never starves new reminders", async () => {
+    const now = new Date();
+    // 520 requests already reminded, escalation not due yet (24 h SLA, due an hour ago): more than one batch.
+    await db.approvalRequest.createMany({ data: Array.from({ length: 520 }, (_, i) => ({
+      companyId: "c", module: "SLA_TEST", entityType: "Backlog", entityId: `b${i}`, title: `Backlog ${i}`, requesterUserId: "u-emp",
+      stepsJson: [{ level: 1, approverType: "ROLE", role: "HR", userId: null, userIds: ["u-hr"], slaHours: 24 }],
+      dueAt: new Date(now.getTime() - 2 * HOUR - i * 1000), remindedAt: new Date(now.getTime() - HOUR),
+    })) });
+    const { id } = await start("fresh", { amount: 10 });
+    await db.approvalRequest.update({ where: { id }, data: { dueAt: new Date(now.getTime() - 60_000) } });
+    const result = await runApprovalSla(db, "c", now);
+    expect(result).toMatchObject({ reminded: 1, escalated: 0 });
+    expect((await request(id)).remindedAt).not.toBeNull();
+    // Escalations are read by their own due time: the 20 oldest (b500..b519) are due 500 s before the others.
+    const later = await runApprovalSla(db, "c", new Date(now.getTime() + 22 * HOUR - 499_500));
+    expect(later).toMatchObject({ reminded: 0, escalated: 20 });
+    expect(await db.approvalRequest.count({ where: { entityType: "Backlog", escalatedAt: { not: null } } })).toBe(20);
+  });
 });

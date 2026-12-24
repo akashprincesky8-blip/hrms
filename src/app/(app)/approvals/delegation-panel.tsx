@@ -10,18 +10,22 @@ interface Delegation { id: string; fromUserId: string; toUserId: string; module:
 interface Person { name: string; role: string }
 interface Option { id: string; name: string; role: string }
 interface Payload {
-  viewer: { userId: string; role: string };
+  viewer: { userId: string; role: string; canDelegate: boolean; manageAll: boolean };
   today: string;
   delegations: Delegation[];
   people: Record<string, Person>;
+  /** Who can be picked as a delegate: approvers (administrator, HR, manager) within my scope. */
   users: Option[];
+  /** Whose approvals can be delegated (whole-company right only). */
+  fromUsers: Option[];
   modules: { value: string; label: string }[];
 }
 
 const blank = (today: string) => ({ fromUserId: "", toUserId: "", module: "", startsOn: today, endsOn: today, reason: "" });
 
 /**
- * Hand my approvals to a colleague for a date range (leave, travel). An
+ * Hand my approvals to a colleague for a date range (leave, travel). The
+ * delegate must be an administrator, HR user or manager I work with. An
  * administrator sees and manages every delegation of the company.
  */
 export default function DelegationPanel({ adminView = false }: { adminView?: boolean }) {
@@ -43,7 +47,7 @@ export default function DelegationPanel({ adminView = false }: { adminView?: boo
   useEffect(() => { void load(); }, [load]);
 
   if (!data) return error ? <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600">{error}</p> : <Spinner label="Loading delegations…" />;
-  const isAdmin = data.viewer.role === "ADMIN";
+  const isAdmin = data.viewer.manageAll;
   const name = (id: string) => (id === data.viewer.userId ? "You" : data.people[id]?.name ?? "Former user");
   const rows = adminView ? data.delegations : data.delegations.filter((d) => d.fromUserId === data.viewer.userId || d.toUserId === data.viewer.userId);
   const status = (d: Delegation) => (d.endsOn.slice(0, 10) < data.today ? "ENDED" : d.startsOn.slice(0, 10) > data.today ? "UPCOMING" : "ACTIVE");
@@ -82,7 +86,7 @@ export default function DelegationPanel({ adminView = false }: { adminView?: boo
     <Card
       title={adminView ? "Delegations (all users)" : "My delegations"}
       subtitle="While a delegation is active, the delegate can decide the approvals waiting for the person who delegated."
-      action={<button type="button" className="btn-secondary min-h-[44px]" onClick={() => { setForm(blank(data.today)); setFormError(null); setOpen(true); }}><Plus size={15} /> Delegate</button>}
+      action={data.viewer.canDelegate ? <button type="button" className="btn-secondary min-h-[44px]" onClick={() => { setForm(blank(data.today)); setFormError(null); setOpen(true); }}><Plus size={15} /> Delegate</button> : undefined}
     >
       {error && <p className="mb-3 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600">{error}</p>}
       {rows.length === 0 ? (
@@ -112,11 +116,11 @@ export default function DelegationPanel({ adminView = false }: { adminView?: boo
             <Field label="Approvals of">
               <select className="input min-h-[44px]" value={form.fromUserId} onChange={(e) => setForm({ ...form, fromUserId: e.target.value })}>
                 <option value="">Me</option>
-                {data.users.filter((u) => u.id !== data.viewer.userId).map((u) => <option key={u.id} value={u.id}>{u.name} ({u.role})</option>)}
+                {data.fromUsers.filter((u) => u.id !== data.viewer.userId).map((u) => <option key={u.id} value={u.id}>{u.name} ({u.role})</option>)}
               </select>
             </Field>
           )}
-          <Field label="Delegate to">
+          <Field label="Delegate to" hint="Administrators, HR users and managers you work with">
             <select className="input min-h-[44px]" value={form.toUserId} onChange={(e) => setForm({ ...form, toUserId: e.target.value })}>
               <option value="">Select a person</option>
               {data.users.filter((u) => u.id !== fromId).map((u) => <option key={u.id} value={u.id}>{u.name} ({u.role})</option>)}

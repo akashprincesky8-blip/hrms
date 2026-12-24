@@ -8,6 +8,9 @@ import "./device-health";
 import "./expiry-alerts";
 import "./approval-sla";
 import "./scheduled-reports";
+import "./leave-year-end";
+import "./comp-off-expiry";
+import "./shift-swap-expiry";
 
 export { getJob, listJobs, runAll, runJob } from "../scheduler";
 export type { JobContext, JobDefinition, JobResult, JobRunSummary, CompanyRun } from "../scheduler";
