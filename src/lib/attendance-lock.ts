@@ -8,6 +8,7 @@ import { permissionScope } from "./permissions";
 import { plantIdsFor } from "./plant-scope";
 import { currentMonth, monthEnd, monthStart } from "./utils";
 import { attendanceSuspensions } from "./attendance-suspension";
+import { lockKey, periodLockKey } from "./db-lock";
 
 /**
  * Monthly attendance lock.
@@ -25,11 +26,10 @@ import { attendanceSuspensions } from "./attendance-suspension";
  * calculated, approved or paid; an approved unlock goes back to HR_PREPARED
  * with the sign-offs cleared.
  *
- * While LOCKED the database (migration 20261224010000_attendance_lock_guard)
- * refuses changes to AttendanceRecord, RegularizationRequest, LateAdjustment
- * and AttendanceCorrection rows of that month, and (migration
- * 20261229020000_attendance_ops) OvertimeLog and HourExtensionRequest rows,
- * except payroll's own writes. Routes check `lockedAttendanceMonth` first to
+ * While LOCKED the database (lock-guard triggers, MySQL migration
+ * 20270101000001_mysql_guards) refuses changes to AttendanceRecord,
+ * RegularizationRequest, LateAdjustment, AttendanceCorrection, OvertimeLog and
+ * HourExtensionRequest rows of that month, except payroll's own writes. Routes check `lockedAttendanceMonth` first to
  * answer with a plain 409 before doing any work.
  *
  * Plant vs company rule: a month is locked EITHER company-wide OR plant by
@@ -154,8 +154,16 @@ export function rosterWhere(companyId: string, month: string, locationId: string
 
 /** Serialise workflow transitions of one company/month (company and plant periods alike). */
 async function serializeMonth(tx: Tx, companyId: string, month: string) {
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`hrms-attendance-period:${companyId}:${month}`}, 0))`;
+  await lockKey(tx, `hrms-attendance-period:${companyId}:${month}`);
 }
+
+/**
+ * The attendance-lock key of a company/month. The lock-guard triggers (the
+ * tables listed at the top of this file) take it SHARED (`SELECT ... FROM HrmsLock ... FOR
+ * SHARE`) before checking for a LOCKED period; locking or unlocking a month
+ * takes it EXCLUSIVE, so it waits for in-flight writes of that month.
+ */
+export const attendanceLockKey = (companyId: string, month: string) => `attlock:${companyId}:${month}`;
 
 export type ExceptionKind = "REGULARIZATION" | "LATE_ADJUSTMENT" | "LEAVE" | "OVERTIME" | "HOUR_EXTENSION" | "GATE_PASS" | "INCOMPLETE_PUNCH" | "SUSPENSION";
 
@@ -228,7 +236,7 @@ export async function collectExceptions(client: Client, companyId: string, month
   const punchWhere: Prisma.AttendanceRecordWhereInput = { companyId, date: days, employee, OR: [{ checkInAt: { not: null }, checkOutAt: null }, { checkInAt: null, checkOutAt: { not: null } }] };
 
   // Sequential on purpose: inside an interactive transaction these share one
-  // connection, and concurrent queries on one pg client are deprecated.
+  // connection, and concurrent queries on one connection are not supported.
   const regularizations = await client.regularizationRequest.findMany({ where: regularizationWhere, select: { id: true, date: true, reason: true, employee: { select: employeeSelect } }, orderBy: { date: "asc" }, take: LIST_LIMIT });
   const lates = await client.lateAdjustment.findMany({ where: lateWhere, select: { id: true, date: true, requestedMinutes: true, attendance: { select: { employee: { select: employeeSelect } } } }, orderBy: { date: "asc" }, take: LIST_LIMIT });
   const leaves = await client.leaveRequest.findMany({ where: leaveWhere, select: { id: true, startDate: true, endDate: true, days: true, employee: { select: employeeSelect } }, orderBy: { startDate: "asc" }, take: LIST_LIMIT });
@@ -520,7 +528,7 @@ async function periodOfRequest(tx: Tx, request: ApprovalRequest): Promise<Attend
   const found = await tx.attendancePeriod.findFirst({ where: { id: request.entityId, companyId: request.companyId }, select: { id: true, month: true } });
   if (!found) return null;
   await serializeMonth(tx, request.companyId, found.month);
-  await tx.$queryRaw`SELECT id FROM "AttendancePeriod" WHERE id = ${found.id} FOR UPDATE`;
+  await tx.$queryRaw`SELECT id FROM AttendancePeriod WHERE id = ${found.id} FOR UPDATE`;
   return tx.attendancePeriod.findUniqueOrThrow({ where: { id: found.id } });
 }
 
@@ -544,7 +552,7 @@ export async function applyLockOutcome(tx: Tx, request: ApprovalRequest, outcome
     return;
   }
   // Wait for in-flight attendance writes of the month; later ones see LOCKED.
-  await tx.$executeRaw`SELECT hrms_attendance_lock_exclusive(${period.companyId}, ${period.month})`;
+  await lockKey(tx, attendanceLockKey(period.companyId, period.month));
   const exceptions = await collectExceptions(tx, period.companyId, period.month, period.locationId);
   if (exceptions.total) throw new ApiError(409, `New attendance exceptions appeared after the lock was requested (${summarizeExceptions(exceptions.counts)}); reject this request so HR can resolve them`);
   const updated = await moveFrom(tx, period, "LOCK_REQUESTED", { status: "LOCKED", lockedById: actor.userId, lockedAt: new Date() });
@@ -565,8 +573,8 @@ export async function applyUnlockOutcome(tx: Tx, request: ApprovalRequest, outco
     return;
   }
   // Serialise with payroll claiming the month, then re-check it.
-  await tx.$executeRaw`SELECT hrms_period_lock(${period.companyId}, ${period.month})`;
-  await tx.$executeRaw`SELECT hrms_attendance_lock_exclusive(${period.companyId}, ${period.month})`;
+  await lockKey(tx, periodLockKey(period.companyId, period.month));
+  await lockKey(tx, attendanceLockKey(period.companyId, period.month));
   const blocked = payrollUnlockBlock(await tx.payrollRun.findUnique({ where: { companyId_month: { companyId: period.companyId, month: period.month } }, select: { status: true, approvedAt: true, paidAt: true } }), period.month);
   if (blocked) throw new ApiError(409, blocked);
   const updated = await moveFrom(tx, period, "LOCKED", {

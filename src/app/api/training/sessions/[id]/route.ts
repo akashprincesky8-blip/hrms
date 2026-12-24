@@ -68,7 +68,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   const tz = (await getCompanySettings(session.companyId)).timezone;
 
   const updated = await db.$transaction(async (tx) => {
-    await tx.$queryRaw`SELECT id FROM "TrainingSession" WHERE id = ${id} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM TrainingSession WHERE id = ${id} FOR UPDATE`;
     if (d.action === "edit") {
       const startsAt = d.startsAt ? toInstant(d.startsAt, tz) : existing.startsAt;
       const endsAt = d.endsAt ? toInstant(d.endsAt, tz) : existing.endsAt;

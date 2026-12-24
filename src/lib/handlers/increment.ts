@@ -231,7 +231,7 @@ export async function applyDueIncrements(tx: Tx, companyId: string, today?: Date
  * CANCELLED. Pending ones are cancelled through their approval instead.
  */
 export async function withdrawApprovedIncrement(tx: Tx, actor: Actor, incrementId: string, reason: string) {
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "SalaryIncrement" WHERE id = ${incrementId} AND "companyId" = ${actor.companyId} FOR UPDATE`;
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM SalaryIncrement WHERE id = ${incrementId} AND companyId = ${actor.companyId} FOR UPDATE`;
   if (!rows.length) throw new ApiError(404, "Increment not found");
   const increment = await tx.salaryIncrement.findUniqueOrThrow({ where: { id: incrementId } });
   if (increment.status !== "APPROVED") throw new ApiError(409, "Only an approved increment that has not taken effect can be withdrawn here");

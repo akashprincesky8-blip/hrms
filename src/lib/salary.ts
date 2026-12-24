@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { Prisma, SalaryStructure } from "@prisma/client";
 import { ApiError } from "./errors";
+import { lockKey } from "./db-lock";
 import { writeAudit } from "./audit";
 import { companyDay } from "./lifecycle";
 import { assertPayrollOpen } from "./statutory-rules";
@@ -25,6 +26,7 @@ import type { SalaryComponent } from "./rules";
  */
 
 type Tx = Prisma.TransactionClient;
+type LockTx = Parameters<typeof lockKey>[0];
 
 /** Codes the payroll engine adds itself; a structure may not reuse them (see compensation()). */
 export const RESERVED_COMPONENT_CODES = ["GATE", "ADVANCE", "LWF", "OT_PAY", "LOP", "LATE", "PF", "ESI", "PT", "TDS", "CANTEEN", "LEAVE_ENC"] as const;
@@ -68,7 +70,7 @@ export const isMonthStart = (date: Date) => date.getUTCDate() === 1;
 
 /** Lock the employee row for a pay change and load what the helpers need. */
 export async function lockEmployeeForPay(tx: Tx, companyId: string, employeeId: string) {
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "Employee" WHERE id = ${employeeId} AND "companyId" = ${companyId} FOR UPDATE`;
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM Employee WHERE id = ${employeeId} AND companyId = ${companyId} FOR UPDATE`;
   if (!rows.length) throw new ApiError(404, "Employee not found");
   return tx.employee.findUniqueOrThrow({
     where: { id: employeeId },
@@ -145,8 +147,8 @@ export async function usableStructure(tx: Pick<Tx, "salaryStructure">, companyId
 }
 
 /** Serialise structure master writes per company (one default at a time). */
-export function lockStructures(tx: Pick<Tx, "$executeRaw">, companyId: string) {
-  return tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`salary-structures:${companyId}`}))`;
+export function lockStructures(tx: LockTx, companyId: string) {
+  return lockKey(tx, `salary-structures:${companyId}`);
 }
 
 /**

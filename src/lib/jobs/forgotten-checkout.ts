@@ -5,6 +5,7 @@ import { approverUserIds, notifyEmployee, notifyUsers, personName } from "../not
 import { canCloseOpenCheckIn } from "../punch-window";
 import { minutesSinceMidnight } from "../rules";
 import { addCalendarDays, dateOnlyInTimeZone, isValidTimeZone } from "../utils";
+import { lockKey } from "../db-lock";
 
 /** Open check-ins older than this many days are history, not a reminder. */
 export const FORGOTTEN_CHECKOUT_LOOKBACK_DAYS = 7;
@@ -124,7 +125,7 @@ async function flagRecords(db: JobDb, companyId: string, open: OpenRecord[], clo
 function flagOne(db: JobDb, companyId: string, record: OpenRecord): Promise<number | null> {
   const day = record.date.toISOString().slice(0, 10);
   return db.$transaction(async (tx) => {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`forgotten-checkout:${record.id}`}))`;
+    await lockKey(tx, `forgotten-checkout:${record.id}`);
     const flaggedBefore = await tx.auditLog.count({ where: { companyId, entity: "AttendanceRecord", entityId: record.id, action: FORGOTTEN_CHECKOUT_ACTION } });
     if (flaggedBefore) return null;
     // Re-read: a regularization may have closed it since the page was read.

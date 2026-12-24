@@ -1,12 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
-import { PrismaPg } from "@prisma/adapter-pg";
-import EmbeddedPostgres from "embedded-postgres";
-import { createRequire } from "node:module";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:net";
+import { startTestDb, type TestDb } from "./helpers/test-db";
 
 /**
  * Control tower "returns" tile under a plant filter (or a plant-limited
@@ -48,8 +42,7 @@ const PF_B = "MHNSK0000002";
 const PF_S = "MHSHR0000003";
 
 describe("control tower returns under a plant filter", () => {
-  let pg: EmbeddedPostgres;
-  let dir: string;
+  let t: TestDb;
   let db: PrismaClient;
   let last: string;
   let runId: string;
@@ -58,20 +51,8 @@ describe("control tower returns under a plant filter", () => {
     db.statutoryFiling.create({ data: { companyId: "c", kind: "PF_ECR", period: last, state, fileName: "f.txt", content: "x", fileSha256: "x", rowCount: 1, totalsJson: {}, status, generatedById: "u-admin", payrollRunId: runId } });
 
   beforeAll(async () => {
-    const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as { port: number }).port;
-    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-    dir = await mkdtemp(join(tmpdir(), "hrms-tower-plant-test-"));
-    pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: true, autoRehydrateSymlinks: true, initdbFlags: ["--encoding=UTF8", "--locale=C"], onLog: () => {}, onError: () => {} });
-    await pg.initialise(); await pg.start();
-    const client = pg.getPgClient(); await client.connect();
-    const root = join(process.cwd(), "prisma/migrations");
-    for (const name of (await readdir(root)).filter((n) => /^\d/.test(n)).sort()) await client.query(await readFile(join(root, name, "migration.sql"), "utf8"));
-    await client.end();
-    const require = createRequire(import.meta.url);
-    const generated = require(join(process.cwd(), "node_modules/.prisma/route-test-client")) as { PrismaClient: new (options: unknown) => PrismaClient };
-    db = new generated.PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:test@localhost:${port}/postgres` }) });
+    t = await startTestDb("control-tower-plant-filter");
+    db = t.db;
     shared.db = db;
 
     last = shiftMonth(dateOnlyInTimeZone(new Date(), "Asia/Kolkata").toISOString().slice(0, 7), -1);
@@ -100,8 +81,7 @@ describe("control tower returns under a plant filter", () => {
   }, 180_000);
 
   afterAll(async () => {
-    await shared.db?.$disconnect(); await pg?.stop();
-    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }).catch(() => {});
+    await t?.stop();
   }, 120_000);
 
   it("works out which establishments are wholly in view", () => {

@@ -148,7 +148,7 @@ export const POST = handle(async (req: Request) => {
   const assignment = await db.$transaction(async (tx) => {
     // Serialize assignments for one employee so concurrent requests cannot
     // both create overlapping roster entries.
-    await tx.$queryRaw`SELECT id FROM "Employee" WHERE id = ${d.employeeId} AND "companyId" = ${session.companyId} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM Employee WHERE id = ${d.employeeId} AND companyId = ${session.companyId} FOR UPDATE`;
     const rows = await tx.shiftAssignment.findMany({
       where: { employeeId: d.employeeId, employee: { companyId: session.companyId }, OR: [{ endDate: null }, { endDate: { gte: startDate } }] },
       orderBy: { startDate: "asc" },
@@ -244,7 +244,7 @@ async function changeAssignment(session: Session, d: z.infer<typeof editAssignme
   const result = await db.$transaction(async (tx) => {
     const row = await tx.shiftAssignment.findFirst({ where: { id: d.id, employee: manageable } });
     if (!row) throw new ApiError(404, "Assignment not found");
-    await tx.$queryRaw`SELECT id FROM "Employee" WHERE id = ${row.employeeId} AND "companyId" = ${session.companyId} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM Employee WHERE id = ${row.employeeId} AND companyId = ${session.companyId} FOR UPDATE`;
     if (row.startDate < today) throw new ApiError(409, "This assignment has already started; assign a new shift from a future date instead");
     if (await isRangeInLockedPayroll(session.companyId, row.startDate, row.endDate ?? row.startDate)) throw new ApiError(409, PAYROLL_LOCKED_MESSAGE);
     // The entry just before this one ends the day before it starts.

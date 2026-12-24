@@ -5,7 +5,7 @@ import { dispatchPendingPush } from "./push";
 import type { Role } from "@prisma/client";
 
 export { ApiError } from "./errors";
-import { ApiError } from "./errors";
+import { ApiError, MYSQL, mysqlErrorNumber, mysqlServerMessage } from "./errors";
 
 /**
  * Authenticate against the database so deactivation and role changes take effect
@@ -166,9 +166,9 @@ async function once(req: Request, key: string, userId: string, run: () => Promis
   return response;
 }
 
-type DbErrorShape = { code?: unknown; message?: unknown; meta?: { code?: unknown; message?: unknown; target?: unknown }; cause?: { code?: unknown; originalCode?: unknown } };
+type DbErrorShape = { code?: unknown; message?: unknown; meta?: { code?: unknown; message?: unknown; target?: unknown; modelName?: unknown } };
 
-/** Fixed RAISE EXCEPTION texts from the database triggers, with the message shown for each. */
+/** Fixed SIGNAL texts from the database triggers, with the message shown for each. */
 const TRIGGER_MESSAGES: [pattern: RegExp, message: string][] = [
   [/Raw punch logs are append-only|Raw punch logs cannot be deleted/, "Raw punch logs cannot be changed or deleted; record a correction instead"],
   [/Reviewed policies are immutable/, "This compensation schedule was already reviewed and cannot be changed"],
@@ -180,38 +180,101 @@ const TRIGGER_MESSAGES: [pattern: RegExp, message: string][] = [
 ];
 
 /**
+ * Columns of the unique indexes whose names do not follow Prisma's
+ * `<Model>_<field>_<field>_key` pattern: the functional unique indexes in
+ * prisma/migrations/*_mysql_guards (PostgreSQL's partial unique indexes).
+ */
+const UNIQUE_INDEX_FIELDS: Record<string, string[]> = {
+  late_pending_day: ["employeeId", "date"],
+  active_worker_month: ["employeeId", "date"],
+  single_open_pass: ["employeeId"],
+  exit_case_once: ["employeeId", "lastDay"],
+  one_policy_start: ["employeeId", "date"],
+  face_one_active: ["employeeId"],
+  ApprovalRequest_one_pending: ["companyId", "entityType", "entityId"],
+  Separation_one_open: ["employeeId"],
+  AttendancePeriod_company_month: ["companyId", "month"],
+  AttendancePeriod_plant_month: ["companyId", "month", "locationId"],
+  SalaryIncrement_one_open: ["employeeId", "effectiveFrom"],
+  SalaryHold_one_live: ["employeeId", "month"],
+  BenefitEnrolment_one_live: ["planId", "employeeId"],
+  StatutoryFiling_one_current: ["companyId", "kind", "period", "state"],
+  Appraisal_one_per_cycle: ["cycleId", "employeeId"],
+  Offer_one_live: ["applicationId"],
+  TrainingCertificate_one_current: ["employeeId", "programId"],
+  AssetRecovery_one_open: ["assignmentId"],
+  DisciplinaryAppeal_one_pending: ["caseId"],
+  ScheduledJobRun_one_running: ["job", "companyId"],
+  FineRecovery_case_exit_key: ["caseId", "exitCaseId"],
+};
+
+/**
+ * Fields of the unique index a duplicate hit. Prisma model queries report
+ * `meta.target` as the index name on MySQL ("Employee_companyId_email_key"),
+ * raw queries only have the server text ("Duplicate entry '...' for key
+ * 'Employee.Employee_companyId_email_key'"); an array target is used as is.
+ */
+function duplicateFields(e: DbErrorShape, message: string): string[] {
+  const target = e.meta?.target;
+  if (Array.isArray(target)) return target.map(String);
+  const index = typeof target === "string" ? target : /for key '(?:[^'.]+\.)?([^']+)'/.exec(message)?.[1];
+  if (!index) return [];
+  const known = UNIQUE_INDEX_FIELDS[index];
+  if (known) return known;
+  const generated = /^[A-Za-z0-9]+_(.+)_key$/.exec(index);
+  return generated ? generated[1].split("_").filter(Boolean) : [];
+}
+
+/**
  * Turn known database failures into safe, actionable answers. Unknown errors
  * return null and become a generic 500 (logged, never echoed).
+ *
+ * MySQL reaches us in several shapes (see mysqlErrorNumber): Prisma's own
+ * codes for the failures it classifies (P2002 duplicate, P2003 foreign key,
+ * P2034 deadlock, ...), a raw-query P2010 with the MySQL number in
+ * `meta.code`, or an unclassified error whose message carries
+ * "MysqlError { code: 1644, message: ... }". Guard triggers SIGNAL
+ * SQLSTATE 45000 (errno 1644) with fixed texts, matched on the message.
  */
 export function databaseErrorResponse(err: unknown): Response | null {
   if (typeof err !== "object" || err === null) return null;
   const e = err as DbErrorShape;
-  const message = [e.message, e.meta?.message].filter((m) => typeof m === "string").join("\n");
-  if (message.includes("HRMS_PAYROLL_PERIOD_LOCKED")) return Response.json({ error: "This payroll period is processing or completed" }, { status: 409 });
-  // Raised by the attendance lock trigger (prisma/migrations/*_attendance_lock_guard).
-  const lockedMonth = /Attendance for (\d{4}-\d{2}) is locked/.exec(message)?.[1];
-  if (lockedMonth) return Response.json({ error: `Attendance for ${lockedMonth} is locked. Ask HR to request an unlock first.` }, { status: 409 });
-  const trigger = TRIGGER_MESSAGES.find(([pattern]) => pattern.test(message));
-  if (trigger) return Response.json({ error: trigger[1] }, { status: 409 });
-
   const code = e.code === undefined ? undefined : String(e.code);
-  const sqlState = [e.meta?.code, e.cause?.originalCode, e.cause?.code, code].map((v) => (v === undefined ? "" : String(v))).find((v) => /^[0-9A-Z]{5}$/.test(v) && !v.startsWith("P"));
-  if (code === "P2002" || sqlState === "23505") {
+  const errno = mysqlErrorNumber(err);
+  // The server's own text when there is one; Prisma's full message also
+  // carries a source code frame of the failing call.
+  const message = mysqlServerMessage(err) ?? [e.message, e.meta?.message].filter((m) => typeof m === "string").join("\n");
+  // Guard trigger texts: a SIGNAL (1644), or an error without a MySQL number
+  // that Prisma did not classify otherwise (plain errors, raw P2010).
+  const fromTrigger = errno === MYSQL.SIGNAL || (errno === undefined && !(code && /^P\d{4}$/.test(code) && code !== "P2010"));
+  if (fromTrigger) {
+    if (message.includes("HRMS_PAYROLL_PERIOD_LOCKED")) return Response.json({ error: "This payroll period is processing or completed" }, { status: 409 });
+    // Raised by the attendance lock guard (prisma/migrations/*_mysql_guards).
+    const lockedMonth = /Attendance for (\d{4}-\d{2}) is locked/.exec(message)?.[1];
+    if (lockedMonth) return Response.json({ error: `Attendance for ${lockedMonth} is locked. Ask HR to request an unlock first.` }, { status: 409 });
+    const trigger = TRIGGER_MESSAGES.find(([pattern]) => pattern.test(message));
+    if (trigger) return Response.json({ error: trigger[1] }, { status: 409 });
+  }
+
+  if (code === "P2002" || errno === MYSQL.DUPLICATE_KEY) {
     // Name the clashing field(s), e.g. "code" or "title", minus the tenant key.
-    const target = e.meta?.target;
-    const fields = (Array.isArray(target) ? target.map(String) : typeof target === "string" ? [target] : []).filter((f) => f !== "companyId");
+    const fields = duplicateFields(e, message).filter((f) => f !== "companyId");
     return Response.json({ error: fields.length ? `That ${fields.join(" / ")} already exists` : "That value already exists" }, { status: 409 });
   }
-  if (code === "P2003" || sqlState === "23503" || /violates foreign key constraint/.test(message)) {
+  if (code === "P2003" || errno === MYSQL.ROW_IS_REFERENCED || errno === MYSQL.NO_REFERENCED_ROW) {
     return Response.json({ error: "This record is still in use" }, { status: 409 });
   }
-  if (code === "P2004" || sqlState === "23514" || /violates check constraint/.test(message)) {
+  // Native CHECK constraints and the ones the guard triggers emulate (same errno and text).
+  if (code === "P2004" || errno === MYSQL.CHECK_VIOLATED || /Check constraint '[^']+' is violated/.test(message)) {
     return Response.json({ error: "Some values are not allowed for this record; check them and try again" }, { status: 400 });
   }
-  if (code === "P2034" || sqlState === "40001" || sqlState === "40P01") {
+  if (code === "P2000" || errno === MYSQL.DATA_TOO_LONG) {
+    return Response.json({ error: "A value is too long for this field; shorten it and try again" }, { status: 400 });
+  }
+  if (code === "P2034" || errno === MYSQL.DEADLOCK) {
     return Response.json({ error: "This record changed while you were editing; reload and try again", retryable: true }, { status: 409, headers: { "Retry-After": "1" } });
   }
-  if (code === "P2028") {
+  if (code === "P2028" || errno === MYSQL.LOCK_WAIT_TIMEOUT) {
     return Response.json({ error: "The server is busy; try again in a moment", retryable: true }, { status: 503, headers: { "Retry-After": "2" } });
   }
   if (code === "P2025") return Response.json({ error: "Record not found" }, { status: 404 });

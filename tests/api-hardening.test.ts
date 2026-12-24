@@ -60,10 +60,10 @@ beforeEach(() => {
 describe("handle() database error mapping (audit D10)", () => {
   const cases: [label: string, error: unknown, status: number, text: RegExp][] = [
     ["foreign key P2003", { code: "P2003", meta: { field_name: "employeeId" } }, 409, /still in use/],
-    ["raw foreign key 23503", { code: "P2010", meta: { code: "23503", message: "violates foreign key constraint" } }, 409, /still in use/],
+    ["raw foreign key 1451", { code: "P2010", meta: { code: "1451", message: "Cannot delete or update a parent row: a foreign key constraint fails" } }, 409, /still in use/],
     ["check constraint P2004", { code: "P2004" }, 400, /not allowed/],
-    ["check violation SQLSTATE 23514", { code: "23514", message: "new row violates check constraint" }, 400, /not allowed/],
-    ["check violation in an unknown Prisma error", new Error('ERROR: new row for relation "CompOffCredit" violates check constraint "used_le_days"'), 400, /not allowed/],
+    ["check violation errno 3819", { code: "P2010", meta: { code: "3819", message: "Check constraint 'CompOffCredit_amounts' is violated." } }, 400, /not allowed/],
+    ["check violation in an unknown Prisma error", new Error('Error occurred during query execution:\nConnectorError(ConnectorError { user_facing_error: None, kind: QueryError(Server(MysqlError { code: 3819, message: "Check constraint \'CompOffCredit_amounts\' is violated.", state: "HY000" })), transient: false })'), 400, /not allowed/],
     ["transaction start timeout P2028", { code: "P2028" }, 503, /busy/],
     ["serialization failure P2034", { code: "P2034" }, 409, /changed while you were editing/],
     ["unique P2002", { code: "P2002", meta: { target: ["companyId", "code"] } }, 409, /That code already exists/],

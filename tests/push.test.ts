@@ -1,11 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const webpush = vi.hoisted(() => ({ setVapidDetails: vi.fn(), sendNotification: vi.fn() }));
-const db = vi.hoisted(() => ({
-  $queryRaw: vi.fn(),
-  pushSubscription: { findMany: vi.fn(), update: vi.fn(), deleteMany: vi.fn() },
-  notification: { groupBy: vi.fn() },
-}));
+const db = vi.hoisted(() => {
+  const mock = {
+    $queryRaw: vi.fn(),
+    // The claim (SELECT ... FOR UPDATE SKIP LOCKED + stamp) runs in one transaction on this same mock.
+    $transaction: vi.fn(),
+    pushSubscription: { findMany: vi.fn(), update: vi.fn(), deleteMany: vi.fn() },
+    notification: { groupBy: vi.fn(), updateMany: vi.fn() },
+  };
+  mock.$transaction.mockImplementation(async (fn: (tx: typeof mock) => unknown) => fn(mock));
+  return mock;
+});
 const logError = vi.hoisted(() => vi.fn());
 vi.mock("web-push", () => ({ default: webpush }));
 vi.mock("@/lib/db", () => ({ db }));
@@ -90,6 +96,7 @@ describe("dispatchPendingPush", () => {
     db.$queryRaw.mockResolvedValue([row("n1", "u1")]);
     await dispatchPendingPush();
     expect(db.$queryRaw).toHaveBeenCalledTimes(1);
+    expect(db.notification.updateMany).toHaveBeenCalledWith({ where: { id: { in: ["n1"] }, pushedAt: null }, data: { pushedAt: expect.any(Date) } });
     expect(webpush.sendNotification).not.toHaveBeenCalled();
   });
 

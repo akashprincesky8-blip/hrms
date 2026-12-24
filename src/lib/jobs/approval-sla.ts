@@ -67,13 +67,13 @@ export async function runApprovalSla(db: JobDb, companyId: string, now: Date): P
   });
   // Escalation is due at dueAt + the current step's own SLA; only steps with an SLA escalate.
   const escalationIds = await db.$queryRaw<{ id: string }[]>`
-    SELECT r.id FROM "ApprovalRequest" r
-    CROSS JOIN LATERAL jsonb_array_elements(r."stepsJson") s
-    WHERE r."companyId" = ${companyId} AND r.status = 'PENDING' AND r."escalatedAt" IS NULL AND r."dueAt" IS NOT NULL
-      AND (s->>'level')::int = r."currentLevel" AND COALESCE((s->>'skipped')::boolean, false) = false
-      AND COALESCE((s->>'slaHours')::numeric, 0) > 0
-      AND r."dueAt" + make_interval(hours => (s->>'slaHours')::int) <= (to_timestamp(${now.getTime()}::float8 / 1000) AT TIME ZONE 'UTC')
-    ORDER BY r."dueAt" ASC
+    SELECT r.id, r.dueAt FROM ApprovalRequest r,
+      JSON_TABLE(r.stepsJson, '$[*]' COLUMNS (lvl INT PATH '$.level', skipped VARCHAR(10) PATH '$.skipped', sla DECIMAL(20,6) PATH '$.slaHours')) s
+    WHERE r.companyId = ${companyId} AND r.status = 'PENDING' AND r.escalatedAt IS NULL AND r.dueAt IS NOT NULL
+      AND s.lvl = r.currentLevel AND COALESCE(s.skipped, 'false') <> 'true'
+      AND COALESCE(s.sla, 0) > 0
+      AND TIMESTAMPADD(MICROSECOND, ROUND(s.sla * 3600000000), r.dueAt) <= ${now}
+    ORDER BY r.dueAt ASC
     LIMIT ${LIMIT}`;
   const toEscalate = escalationIds.length
     ? await db.approvalRequest.findMany({ where: { id: { in: escalationIds.map((r) => r.id) }, companyId, status: "PENDING", escalatedAt: null }, select: requestSelect, orderBy: { dueAt: "asc" } })

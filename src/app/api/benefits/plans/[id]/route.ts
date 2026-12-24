@@ -12,7 +12,7 @@ type Ctx = { params: Promise<{ id: string }> };
 type Tx = Prisma.TransactionClient;
 
 async function lockPlan(tx: Tx, id: string, companyId: string) {
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "BenefitPlan" WHERE id = ${id} AND "companyId" = ${companyId} FOR UPDATE`;
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM BenefitPlan WHERE id = ${id} AND companyId = ${companyId} FOR UPDATE`;
   if (!rows.length) throw new ApiError(404, "Benefit plan not found");
   return tx.benefitPlan.findUniqueOrThrow({ where: { id } });
 }

@@ -12,6 +12,7 @@ import "./leave-year-end";
 import "./comp-off-expiry";
 import "./shift-swap-expiry";
 import "./forgotten-checkout";
+import "./lock-keys";
 
 export { getJob, listJobs, runAll, runJob } from "../scheduler";
 export type { JobContext, JobDefinition, JobResult, JobRunSummary, CompanyRun } from "../scheduler";

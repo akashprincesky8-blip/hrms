@@ -1,12 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
-import { PrismaPg } from "@prisma/adapter-pg";
-import EmbeddedPostgres from "embedded-postgres";
-import { createRequire } from "node:module";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:net";
+import { startTestDb, type TestDb, type SqlClient } from "./helpers/test-db";
 
 const shared = vi.hoisted(() => ({ db: null as unknown as PrismaClient, role: "ADMIN", sub: "u", employeeId: "e", loginMethod: undefined as undefined | string }));
 vi.mock("@/lib/db", () => ({ get db() { return shared.db; } }));
@@ -50,28 +44,17 @@ const send = (method: string, path: string, data?: unknown) => new Request(`http
 const call = (handler: (req: Request, context: unknown) => Promise<Response>, req: Request) => handler(req, undefined);
 
 describe("database-backed route workflows", () => {
-  let pg: EmbeddedPostgres;
-  let dir: string;
-  let client: ReturnType<EmbeddedPostgres["getPgClient"]>;
+  let t: TestDb;
+  let client: SqlClient;
 
   beforeAll(async () => {
-    const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as { port: number }).port;
-    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-    dir = await mkdtemp(join(tmpdir(), "hrms-route-test-"));
-    pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: true /* we delete the temp dir ourselves, with retries */, autoRehydrateSymlinks: true, onLog: () => {}, onError: () => {} });
-    await pg.initialise(); await pg.start();
-    client = pg.getPgClient(); await client.connect();
-    const root = join(process.cwd(), "prisma/migrations");
-    for (const name of (await readdir(root)).filter((n) => /^\d/.test(n)).sort()) await client.query(await readFile(join(root, name, "migration.sql"), "utf8"));
-    await client.query(`INSERT INTO "Company" (id,name,code,"updatedAt","modulesJson") VALUES ('c','Company','C',now(),'{"contractors":true}'::jsonb);
-      INSERT INTO "Employee" (id,"companyId","employeeCode","firstName","lastName",email,"dateOfJoining","updatedAt") VALUES ('e','c','E','First','Last','e@example.test','2020-01-01',now());
-      INSERT INTO "LeaveType" (id,"companyId",name,code,"annualQuota") VALUES ('lt','c','Annual','AL',30);
-      INSERT INTO "LeaveBalance" (id,"employeeId","leaveTypeId",year,entitled) VALUES ('lb','e','lt',2030,30);`);
-    const require = createRequire(import.meta.url);
-    const generated = require(join(process.cwd(), "node_modules/.prisma/route-test-client")) as { PrismaClient: new (options: unknown) => PrismaClient };
-    shared.db = new generated.PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:test@localhost:${port}/postgres` }) });
+    t = await startTestDb("routes");
+    client = await t.connect();
+    await client.query(`INSERT INTO Company (id,name,code,updatedAt,modulesJson) VALUES ('c','Company','C',now(),'{"contractors":true}');
+      INSERT INTO Employee (id,companyId,employeeCode,firstName,lastName,email,dateOfJoining,updatedAt) VALUES ('e','c','E','First','Last','e@example.test','2020-01-01',now());
+      INSERT INTO LeaveType (id,companyId,name,code,annualQuota) VALUES ('lt','c','Annual','AL',30);
+      INSERT INTO LeaveBalance (id,employeeId,leaveTypeId,year,entitled) VALUES ('lb','e','lt',2030,30);`);
+    shared.db = t.db;
   }, 120_000);
 
   beforeEach(async () => {
@@ -82,9 +65,7 @@ describe("database-backed route workflows", () => {
     clearModuleCache();
   });
   afterAll(async () => {
-    await shared.db?.$disconnect(); await client?.end(); await pg?.stop();
-    // Windows can hold the data directory briefly after postgres exits.
-    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }).catch(() => {});
+    await t?.stop();
   }, 120_000);
 
   it("creates designations without department codes but still requires codes for departments", async () => {
@@ -199,13 +180,12 @@ describe("database-backed route workflows", () => {
   });
 
   it("rolls back the client creation when its audit insertion fails", async () => {
-    await client.query(`CREATE FUNCTION reject_client_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.action='CLIENT_CREATED' THEN RAISE EXCEPTION 'audit unavailable'; END IF; RETURN NEW; END $$;
-      CREATE TRIGGER reject_client_audit BEFORE INSERT ON "AuditLog" FOR EACH ROW EXECUTE FUNCTION reject_client_audit()`);
+    await client.query(`CREATE TRIGGER reject_client_audit BEFORE INSERT ON AuditLog FOR EACH ROW BEGIN IF NEW.action='CLIENT_CREATED' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'audit unavailable'; END IF; END`);
     try {
       const response = await call(createClient, post("/api/clients", { code: "C1", name: "Test" }));
       expect(response.status).toBe(500);
       expect(await shared.db.client.count({ where: { companyId: "c", code: "C1" } })).toBe(0);
-    } finally { await client.query('DROP TRIGGER reject_client_audit ON "AuditLog"; DROP FUNCTION reject_client_audit()'); }
+    } finally { await client.query('DROP TRIGGER IF EXISTS reject_client_audit'); }
   });
 
   it("allows only one of two concurrent overlapping leave requests", async () => {
@@ -238,8 +218,7 @@ describe("database-backed route workflows", () => {
 
   it("rolls payroll back if its completion audit fails", async () => {
     await shared.db.employee.update({where:{id:"e"},data:{baseSalary:25000}});
-    await client.query(`CREATE FUNCTION reject_payroll_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.action='PAYROLL_COMPLETED' THEN RAISE EXCEPTION 'audit unavailable'; END IF; RETURN NEW; END $$;
-      CREATE TRIGGER reject_payroll_audit BEFORE INSERT ON "AuditLog" FOR EACH ROW EXECUTE FUNCTION reject_payroll_audit()`);
+    await client.query(`CREATE TRIGGER reject_payroll_audit BEFORE INSERT ON AuditLog FOR EACH ROW BEGIN IF NEW.action='PAYROLL_COMPLETED' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'audit unavailable'; END IF; END`);
     try {
       const response = await call(runPayroll, post("/api/payroll/run", { month: "2025-01" }));
       expect(response.status).toBe(500);
@@ -247,12 +226,12 @@ describe("database-backed route workflows", () => {
       expect(run.status).toBe("FAILED");
       expect(await shared.db.payslip.count({ where: { payrollRunId: run.id } })).toBe(0);
       expect(await shared.db.attendanceRecord.count({ where: { companyId: "c", date: { gte: new Date("2025-01-01"), lt: new Date("2025-02-01") } } })).toBe(0);
-    } finally { await client.query('DROP TRIGGER reject_payroll_audit ON "AuditLog"; DROP FUNCTION reject_payroll_audit()'); }
+    } finally { await client.query('DROP TRIGGER IF EXISTS reject_payroll_audit'); }
   });
 
   it("refuses to pay a period using a salary that became effective later", async () => {
-    await client.query(`INSERT INTO "SalaryStructure" (id,"companyId",name,"componentsJson") VALUES ('structure','c','Test','[]');
-      INSERT INTO "EmployeeSalary" (id,"employeeId","structureId","basicAmount","effectiveFrom") VALUES ('salary','e','structure',10000,'2025-02-15')`);
+    await client.query(`INSERT INTO SalaryStructure (id,companyId,name,componentsJson) VALUES ('structure','c','Test','[]');
+      INSERT INTO EmployeeSalary (id,employeeId,structureId,basicAmount,effectiveFrom) VALUES ('salary','e','structure',10000,'2025-02-15')`);
     try {
       const response = await call(runPayroll, post("/api/payroll/run", { month: "2025-02" }));
       expect(response.status).toBe(409);
@@ -260,7 +239,7 @@ describe("database-backed route workflows", () => {
       const run = await shared.db.payrollRun.findUniqueOrThrow({ where: { companyId_month: { companyId: "c", month: "2025-02" } } });
       expect(run.status).toBe("FAILED");
       expect(await shared.db.payslip.count({ where: { payrollRunId: run.id } })).toBe(0);
-    } finally { await client.query(`DELETE FROM "EmployeeSalary" WHERE id='salary'; DELETE FROM "SalaryStructure" WHERE id='structure'`); }
+    } finally { await client.query(`DELETE FROM EmployeeSalary WHERE id='salary'; DELETE FROM SalaryStructure WHERE id='structure'`); }
   });
 
   it("manages locations with paired coordinates, tenant scoping and an in-use delete guard", async () => {
@@ -281,11 +260,11 @@ describe("database-backed route workflows", () => {
     expect((await call(deleteLocation, send("DELETE", `/api/locations?id=${location.id}`))).status).toBe(403);
     shared.role = "ADMIN";
 
-    await client.query(`INSERT INTO "Company" (id,name,code,"updatedAt") VALUES ('other','Other','O',now()); INSERT INTO "Location" (id,"companyId",name) VALUES ('foreign-loc','other','Theirs')`);
+    await client.query(`INSERT INTO Company (id,name,code,updatedAt) VALUES ('other','Other','O',now()); INSERT INTO Location (id,companyId,name) VALUES ('foreign-loc','other','Theirs')`);
     try {
       expect((await call(updateLocation, send("PATCH", "/api/locations?id=foreign-loc", { name: "Mine" }))).status).toBe(404);
       expect((await call(deleteLocation, send("DELETE", "/api/locations?id=foreign-loc"))).status).toBe(404);
-    } finally { await client.query(`DELETE FROM "Location" WHERE id='foreign-loc'; DELETE FROM "Company" WHERE id='other'`); }
+    } finally { await client.query(`DELETE FROM Location WHERE id='foreign-loc'; DELETE FROM Company WHERE id='other'`); }
 
     await shared.db.employee.update({ where: { id: "e" }, data: { locationId: location.id } });
     try {

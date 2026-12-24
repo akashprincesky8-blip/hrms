@@ -183,7 +183,7 @@ export function releaseBlockers(form: { partADocumentId: string | null; certific
 }
 
 async function lockForm(tx: Tx, request: ApprovalRequest) {
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "Form16" WHERE id = ${request.entityId} AND "companyId" = ${request.companyId} FOR UPDATE`;
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM Form16 WHERE id = ${request.entityId} AND companyId = ${request.companyId} FOR UPDATE`;
   if (!rows.length) throw new ApiError(404, "Form 16 not found");
   return tx.form16.findUniqueOrThrow({ where: { id: request.entityId } });
 }

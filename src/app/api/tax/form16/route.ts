@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
+import { lockKey } from "@/lib/db-lock";
 import { ApiError, handle, jsonError, requireAuth } from "@/lib/api";
 import { writeAudit } from "@/lib/audit";
 import { personName } from "@/lib/notify";
@@ -92,7 +93,7 @@ export const POST = handle(async (req) => {
     if (!allowed.has(employeeId)) { results.push({ employeeId, ok: false, error: "Employee not found" }); continue; }
     try {
       const form = await db.$transaction(async (tx) => {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`form16:${employeeId}:${fy}`}))`;
+        await lockKey(tx, `form16:${employeeId}:${fy}`);
         const before = await tx.form16.findUnique({ where: { employeeId_fy: { employeeId, fy } } });
         if (before?.status === "RELEASED") throw new ApiError(409, "Already released: withdraw it before preparing Part B again");
         if (before?.approvalRequestId) throw new ApiError(409, "Release approval is in progress: cancel it before preparing Part B again");

@@ -1,13 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
-import { PrismaPg } from "@prisma/adapter-pg";
-import EmbeddedPostgres from "embedded-postgres";
-import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:net";
+import { startTestDb, type TestDb } from "./helpers/test-db";
 
 /**
  * Attendance audit fixes for the office kiosk and the phone punch, end to end
@@ -85,29 +79,12 @@ async function identify(moment: "IN" | "OUT", seed = 1) {
 }
 
 describe("attendance audit fixes", () => {
-  let pg: EmbeddedPostgres;
-  let dir: string;
-  let client: ReturnType<EmbeddedPostgres["getPgClient"]>;
+  let t: TestDb;
   let dayShiftId = "";
 
   beforeAll(async () => {
-    const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as { port: number }).port;
-    await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
-    dir = await mkdtemp(join(tmpdir(), "hrms-attendance-fixes-"));
-    pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: true, autoRehydrateSymlinks: true, onLog: () => {}, onError: () => {} });
-    await pg.initialise();
-    await pg.start();
-    client = pg.getPgClient();
-    await client.connect();
-    const root = join(process.cwd(), "prisma/migrations");
-    for (const name of (await readdir(root)).filter((n) => /^\d/.test(n)).sort()) {
-      await client.query(await readFile(join(root, name, "migration.sql"), "utf8"));
-    }
-    const require = createRequire(import.meta.url);
-    const generated = require(join(process.cwd(), "node_modules/.prisma/route-test-client")) as { PrismaClient: new (o: unknown) => PrismaClient };
-    shared.db = new generated.PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:test@localhost:${port}/postgres` }) });
+    t = await startTestDb("attendance-fixes");
+    shared.db = t.db;
   }, 180_000);
 
   beforeEach(async () => {
@@ -160,9 +137,7 @@ describe("attendance audit fixes", () => {
 
   afterAll(async () => {
     await shared.db?.$disconnect();
-    await client?.end();
-    await pg?.stop();
-    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }).catch(() => {});
+    await t?.stop();
   }, 180_000);
 
   it("turns only a genuine missing check-in into a missed-IN review, keeping the OUT time", async () => {

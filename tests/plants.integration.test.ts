@@ -1,12 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
-import { PrismaPg } from "@prisma/adapter-pg";
-import EmbeddedPostgres from "embedded-postgres";
-import { createRequire } from "node:module";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:net";
+import { startTestDb, type TestDb, type SqlClient } from "./helpers/test-db";
 
 /**
  * Plant scoping, the plant master, per-user plant access and role permission
@@ -49,9 +43,8 @@ const USERS: Record<Who, { sub: string; role: string; employeeId?: string; compa
 const as = (who: Who) => Object.assign(shared, { employeeId: undefined }, USERS[who]);
 
 describe("plants and permissions", () => {
-  let pg: EmbeddedPostgres;
-  let dir: string;
-  let client: ReturnType<EmbeddedPostgres["getPgClient"]>;
+  let t: TestDb;
+  let client: SqlClient;
   const codes = async (res: Response) => ((await res.json()).employees as { employeeCode: string }[]).map((e) => e.employeeCode).sort();
   const limit = async (userId: string, locationIds: string[]) => {
     await shared.db.userPlantAccess.deleteMany({ where: { userId } });
@@ -59,33 +52,23 @@ describe("plants and permissions", () => {
   };
 
   beforeAll(async () => {
-    const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as { port: number }).port;
-    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-    dir = await mkdtemp(join(tmpdir(), "hrms-plants-test-"));
-    pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: true, autoRehydrateSymlinks: true, onLog: () => {}, onError: () => {} });
-    await pg.initialise(); await pg.start();
-    client = pg.getPgClient(); await client.connect();
-    const root = join(process.cwd(), "prisma/migrations");
-    for (const name of (await readdir(root)).filter((n) => /^\d/.test(n)).sort()) await client.query(await readFile(join(root, name, "migration.sql"), "utf8"));
+    t = await startTestDb("plants");
+    client = await t.connect();
     await client.query(`
-      INSERT INTO "Company" (id,name,code,"updatedAt") VALUES ('c','Company','C',now()),('c2','Other Co','C2',now());
-      INSERT INTO "Location" (id,"companyId",name,code) VALUES ('L1','c','Plant A','PA'),('L2','c','Plant B','PB'),('X1','c2','Other Plant','PA');
-      INSERT INTO "User" (id,email,"passwordHash",role,"companyId","updatedAt") VALUES
+      INSERT INTO Company (id,name,code,updatedAt) VALUES ('c','Company','C',now()),('c2','Other Co','C2',now());
+      INSERT INTO Location (id,companyId,name,code) VALUES ('L1','c','Plant A','PA'),('L2','c','Plant B','PB'),('X1','c2','Other Plant','PA');
+      INSERT INTO User (id,email,passwordHash,role,companyId,updatedAt) VALUES
         ('u-admin','admin@example.test','x','ADMIN','c',now()),('u-hr','hr@example.test','x','HR','c',now()),
         ('u-mgr','mgr@example.test','x','MANAGER','c',now()),('u-emp','emp@example.test','x','EMPLOYEE','c',now()),
         ('u-con','con@example.test','x','CONTRACTOR','c',now()),('u-admin2','admin2@example.test','x','ADMIN','c2',now());
-      INSERT INTO "Employee" (id,"companyId","employeeCode","firstName","lastName",email,"dateOfJoining","updatedAt","locationId","managerId","userId",status) VALUES
+      INSERT INTO Employee (id,companyId,employeeCode,firstName,lastName,email,dateOfJoining,updatedAt,locationId,managerId,userId,status) VALUES
         ('mgr','c','M','Mona','Manager','m@example.test','2020-01-01',now(),'L1',NULL,'u-mgr','ACTIVE'),
         ('a1','c','A1','Asha','PlantA','a1@example.test','2020-01-01',now(),'L1','mgr','u-emp','ACTIVE'),
         ('b1','c','B1','Bala','PlantB','b1@example.test','2020-01-01',now(),'L2','mgr',NULL,'ACTIVE'),
         ('n1','c','N1','Nina','NoPlant','n1@example.test','2020-01-01',now(),NULL,NULL,NULL,'ACTIVE'),
         ('gone','c','X9','Ex','Employee','x9@example.test','2020-01-01',now(),'L1',NULL,NULL,'EXITED'),
         ('z1','c2','Z1','Zed','Other','z1@example.test','2020-01-01',now(),'X1',NULL,NULL,'ACTIVE');`);
-    const require = createRequire(import.meta.url);
-    const generated = require(join(process.cwd(), "node_modules/.prisma/route-test-client")) as { PrismaClient: new (options: unknown) => PrismaClient };
-    shared.db = new generated.PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:test@localhost:${port}/postgres` }) });
+    shared.db = t.db;
   }, 120_000);
 
   beforeEach(async () => {
@@ -94,8 +77,7 @@ describe("plants and permissions", () => {
   });
 
   afterAll(async () => {
-    await shared.db?.$disconnect(); await client?.end(); await pg?.stop();
-    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }).catch(() => {});
+    await t?.stop();
   }, 120_000);
 
   describe("plant scoping", () => {

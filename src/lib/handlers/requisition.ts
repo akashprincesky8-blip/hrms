@@ -10,6 +10,7 @@ import {
   LIVE_OFFER, LIVE_REQUISITION, REASON_LABELS, REQUISITION_ENTITY, RECRUITMENT_LINK, allowedPlants, assertManage, iso, lockRow, num,
   openingWhere, remainingHeadcount, requisitionAmount, requisitionWhere, round2, validateOrg, type RecruitSession, type RecruitViewer,
 } from "../recruitment";
+import { lockKey } from "../db-lock";
 
 /**
  * Manpower requisitions.
@@ -64,7 +65,7 @@ export function requisitionProblem(input: Pick<RequisitionInput, "reason" | "rea
 
 /** Employee being replaced: in scope, exited / leaving / separating, not already replaced. */
 async function replacedEmployee(tx: Tx, session: RecruitSession, scope: PermissionScope, employeeId: string, exceptRequisitionId?: string) {
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`requisition-replaces:${employeeId}`}))`;
+  await lockKey(tx, `requisition-replaces:${employeeId}`);
   const employee = await tx.employee.findFirst({
     where: { AND: [{ id: employeeId, companyId: session.companyId }, await scopedEmployeeWhere({ ...session, employeeId: session.employeeId ?? null }, scope)] },
     select: { id: true, employeeCode: true, firstName: true, lastName: true, status: true, dateOfLeaving: true, departmentId: true, designationId: true, locationId: true,

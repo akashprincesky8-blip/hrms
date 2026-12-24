@@ -387,7 +387,7 @@ export async function allowedLocationIds(session: ScopeSession, scope: Permissio
 export async function lockAsset(tx: Tx, where: Prisma.AssetWhereInput, id: string) {
   const asset = await tx.asset.findFirst({ where: { AND: [where, { id }] }, select: { id: true } });
   if (!asset) throw new ApiError(404, "Asset not found");
-  await tx.$queryRaw`SELECT id FROM "Asset" WHERE id = ${id} FOR UPDATE`;
+  await tx.$queryRaw`SELECT id FROM Asset WHERE id = ${id} FOR UPDATE`;
   return tx.asset.findUniqueOrThrow({ where: { id } });
 }
 

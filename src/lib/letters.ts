@@ -1,5 +1,6 @@
 import type { IssuedLetter, Prisma } from "@prisma/client";
 import { ApiError } from "./errors";
+import { lockKey } from "./db-lock";
 
 /**
  * Company letters (offer, appointment, show-cause, warning, relieving...).
@@ -51,7 +52,7 @@ export function renderTemplate(text: string, vars: LetterVars, options: { strict
 export async function nextLetterRef(tx: Tx, companyId: string, kind: string, on: Date): Promise<string> {
   const prefix = `${kind}/${on.getUTCFullYear()}/`;
   // Serialise numbering per company and prefix.
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`letter:${companyId}:${prefix}`}))`;
+  await lockKey(tx, `letter:${companyId}:${prefix}`);
   const count = await tx.issuedLetter.count({ where: { companyId, refNo: { startsWith: prefix } } });
   return `${prefix}${String(count + 1).padStart(4, "0")}`;
 }

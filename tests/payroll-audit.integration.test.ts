@@ -1,12 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
-import { PrismaPg } from "@prisma/adapter-pg";
-import EmbeddedPostgres from "embedded-postgres";
-import { createRequire } from "node:module";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:net";
+import { startTestDb, type TestDb, type SqlClient } from "./helpers/test-db";
 
 const shared = vi.hoisted(() => ({ db: null as unknown as PrismaClient, role: "HR", sub: "hr1", employeeId: null as string | null }));
 vi.mock("@/lib/db", () => ({ get db() { return shared.db; } }));
@@ -46,33 +40,22 @@ function workedDays(employeeId: string, month: string) {
 // sequence (L2), payment lock (M16), plant scope and permissions (security
 // M1/M2) and the slimmer payslip list (D6).
 describe("payroll run audit fixes", () => {
-  let pg: EmbeddedPostgres;
-  let dir: string;
-  let client: ReturnType<EmbeddedPostgres["getPgClient"]>;
+  let t: TestDb;
+  let client: SqlClient;
   let aprilRun = "";
 
   beforeAll(async () => {
-    const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as { port: number }).port;
-    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-    dir = await mkdtemp(join(tmpdir(), "hrms-payroll-audit-"));
-    pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: true, autoRehydrateSymlinks: true, onLog: () => {}, onError: () => {} });
-    await pg.initialise(); await pg.start();
-    client = pg.getPgClient(); await client.connect();
-    const root = join(process.cwd(), "prisma/migrations");
-    for (const name of (await readdir(root)).filter((n) => /^\d/.test(n)).sort()) await client.query(await readFile(join(root, name, "migration.sql"), "utf8"));
-    await client.query(`INSERT INTO "Company" (id,name,code,"updatedAt") VALUES ('c','Company','C',now());
-      INSERT INTO "Location" (id,"companyId",name,state) VALUES ('l1','c','Pune','MH'), ('l2','c','Mysuru','KA');
-      INSERT INTO "User" (id,email,"passwordHash",role,"companyId","updatedAt") VALUES ('hrp','hrp@example.test','x','HR','c',now());
-      INSERT INTO "UserPlantAccess" (id,"userId","locationId") VALUES ('upa','hrp','l1');
-      INSERT INTO "Employee" (id,"companyId","employeeCode","firstName","lastName",email,"dateOfJoining","dateOfBirth","baseSalary",status,"locationId","epsEligible","updatedAt") VALUES
+    t = await startTestDb("payroll-audit");
+    client = await t.connect();
+    await client.query(`INSERT INTO Company (id,name,code,updatedAt) VALUES ('c','Company','C',now());
+      INSERT INTO Location (id,companyId,name,state) VALUES ('l1','c','Pune','MH'), ('l2','c','Mysuru','KA');
+      INSERT INTO User (id,email,passwordHash,role,companyId,updatedAt) VALUES ('hrp','hrp@example.test','x','HR','c',now());
+      INSERT INTO UserPlantAccess (id,userId,locationId) VALUES ('upa','hrp','l1');
+      INSERT INTO Employee (id,companyId,employeeCode,firstName,lastName,email,dateOfJoining,dateOfBirth,baseSalary,status,locationId,epsEligible,updatedAt) VALUES
         ('a','c','A','Ajay','One','a@example.test','2020-01-01','1990-01-01',20000,'ACTIVE','l1',false,now()),
         ('b','c','B','Bina','Two','b@example.test','2020-01-01','1990-01-01',10000,'ACTIVE','l2',true,now()),
         ('n','c','N','Nila','Three','n@example.test','2020-01-01','1990-01-01',14000,'ACTIVE',NULL,true,now());`);
-    const require = createRequire(import.meta.url);
-    const generated = require(join(process.cwd(), "node_modules/.prisma/route-test-client")) as { PrismaClient: new (options: unknown) => PrismaClient };
-    shared.db = new generated.PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:test@localhost:${port}/postgres` }) });
+    shared.db = t.db;
     const db = shared.db;
     for (const month of ["2025-04", "2025-06"]) for (const id of ["a", "b", "n"]) await db.attendanceRecord.createMany({ data: workedDays(id, month) });
     // B owes two April instalments: 3,000 fits under the 50% limit, 1,000 more does not.
@@ -84,8 +67,7 @@ describe("payroll run audit fixes", () => {
   }, 240_000);
 
   afterAll(async () => {
-    await shared.db?.$disconnect(); await client?.end(); await pg?.stop();
-    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }).catch(() => {});
+    await t?.stop();
   }, 120_000);
 
   const slips = async (runId: string) => Object.fromEntries((await shared.db.payslip.findMany({ where: { payrollRunId: runId } })).map((s) => [s.employeeId, s as unknown as Slip]));
@@ -164,7 +146,10 @@ describe("payroll run audit fixes", () => {
   it("record-payment waits for the salary-hold lock before reading held payslips", async () => {
     as("ADMIN", "admin1");
     expect((await call(decidePayroll, send("PATCH", "/api/payroll/run", { id: aprilRun, action: "approve" }))).status).toBe(200);
-    await client.query(`SELECT pg_advisory_lock(hashtext('salary-hold:c:2025-04'))`);
+    // Hold the salary-hold lock (its HrmsLock row) from another connection.
+    await client.query("BEGIN");
+    await client.query(`INSERT IGNORE INTO HrmsLock (lockKey) VALUES ('salary-hold:c:2025-04')`);
+    await client.query(`SELECT lockKey FROM HrmsLock WHERE lockKey = 'salary-hold:c:2025-04' FOR UPDATE`);
     let settled = false;
     const paying = call(decidePayroll, send("PATCH", "/api/payroll/run", { id: aprilRun, action: "record-payment", reference: "APR-BANK" })).then((r) => { settled = true; return r; });
     await new Promise((resolve) => setTimeout(resolve, 1500));
@@ -172,7 +157,7 @@ describe("payroll run audit fixes", () => {
     // A hold that commits while payment waits on the lock is held out of the batch.
     const slipA = await shared.db.payslip.findFirstOrThrow({ where: { payrollRunId: aprilRun, employeeId: "a" } });
     await shared.db.salaryHold.create({ data: { companyId: "c", employeeId: "a", month: "2025-04", reason: "Pending documents", status: "HELD", requestedById: "hr1", payslipId: slipA.id } });
-    await client.query(`SELECT pg_advisory_unlock(hashtext('salary-hold:c:2025-04'))`);
+    await client.query("COMMIT");
     const response = await paying;
     expect(response.status, await response.clone().text()).toBe(200);
     expect((await response.json()).heldPayslipIds).toEqual([slipA.id]);

@@ -89,7 +89,7 @@ export const POST = handle(async (req) => {
   const scope = await calibratableWhere(session);
 
   const result = await db.$transaction(async (tx) => {
-    const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "AppraisalCycle" WHERE id = ${cycleId} AND "companyId" = ${session.companyId} FOR UPDATE`;
+    const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM AppraisalCycle WHERE id = ${cycleId} AND companyId = ${session.companyId} FOR UPDATE`;
     if (!rows.length) throw new ApiError(404, "Appraisal cycle not found");
     const cycle = await tx.appraisalCycle.findUniqueOrThrow({ where: { id: cycleId } });
     if (!["DRAFT", "OPEN", "REVIEW"].includes(cycle.status)) throw new ApiError(409, "Appraisals can be launched until the cycle reaches calibration");

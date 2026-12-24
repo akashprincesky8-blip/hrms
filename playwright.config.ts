@@ -1,6 +1,11 @@
 import { defineConfig, devices } from "@playwright/test";
 
-const DEMO_DATABASE_URL = "postgresql://nupurhrms:nupurhrms@localhost:55432/nupurhrms?schema=public";
+/**
+ * The suite runs against its own MySQL database (hrms_e2e by default), so a
+ * developer's `npm run demo` data in hrms_demo is never wiped. Override with
+ * E2E_DATABASE_URL (CI points it at its MySQL service).
+ */
+const DEMO_DATABASE_URL = process.env.E2E_DATABASE_URL || "mysql://root:root@127.0.0.1:3306/hrms_e2e";
 process.env.DATABASE_URL ||= DEMO_DATABASE_URL;
 /**
  * The suite creates organizations, invoices and changes passwords, so it runs
@@ -12,8 +17,8 @@ const BASE_URL = `http://localhost:${PORT}`;
 
 /**
  * Playwright E2E config. The webServer block boots the zero-setup demo
- * (embedded PostgreSQL + migrations + seed + Next.js), so a
- * plain `npx playwright test` works from a clean checkout.
+ * (creates the MySQL database if missing + migrations + seed + Next.js), so a
+ * plain `npx playwright test` works from a clean checkout with a local MySQL.
  *
  * Sessions: an auth setup project signs in once per role and saves storage
  * state, so specs don't re-login and trip the sign-in rate limiter.

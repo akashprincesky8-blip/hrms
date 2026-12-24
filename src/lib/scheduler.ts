@@ -100,8 +100,9 @@ function errorText(error: unknown): string {
 function isUniqueViolation(error: unknown): boolean {
   const e = error as { code?: unknown; message?: unknown; meta?: { code?: unknown } } | null;
   if (!e) return false;
-  if (e.code === "P2002" || e.code === "23505" || e.meta?.code === "23505") return true;
-  return typeof e.message === "string" && (e.message.includes("ScheduledJobRun_one_running") || e.message.includes("Unique constraint"));
+  // P2002 from the ORM; a raw or functional-index violation surfaces as MySQL 1062 (ER_DUP_ENTRY).
+  if (e.code === "P2002" || e.code === "1062" || e.meta?.code === "1062") return true;
+  return typeof e.message === "string" && (e.message.includes("ScheduledJobRun_one_running") || e.message.includes("Unique constraint") || e.message.includes("Duplicate entry"));
 }
 
 /** Run one job for one company (or the platform, companyId null) under the lock. */

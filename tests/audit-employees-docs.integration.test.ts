@@ -1,12 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
-import { PrismaPg } from "@prisma/adapter-pg";
-import EmbeddedPostgres from "embedded-postgres";
-import { createRequire } from "node:module";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:net";
+import { startTestDb, type TestDb } from "./helpers/test-db";
 
 /**
  * Audit fixes for employees, recruitment conversion, documents, letters,
@@ -73,27 +67,14 @@ const listDocs = async (query = "") => {
 };
 
 describe("audit fixes: employees, documents, letters, settings", () => {
-  let pg: EmbeddedPostgres;
-  let dir: string;
+  let t: TestDb;
   let db: PrismaClient;
   const grant = (role: string, permission: string, scope: string) =>
     db.rolePermission.create({ data: { companyId: "c", role: role as never, permission, scope: scope as never } });
 
   beforeAll(async () => {
-    const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as { port: number }).port;
-    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-    dir = await mkdtemp(join(tmpdir(), "hrms-audit-emp-"));
-    pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: true, autoRehydrateSymlinks: true, initdbFlags: ["--encoding=UTF8", "--locale=C"], onLog: () => {}, onError: () => {} });
-    await pg.initialise(); await pg.start();
-    const client = pg.getPgClient(); await client.connect();
-    const root = join(process.cwd(), "prisma/migrations");
-    for (const name of (await readdir(root)).filter((n) => /^\d/.test(n)).sort()) await client.query(await readFile(join(root, name, "migration.sql"), "utf8"));
-    await client.end();
-    const require = createRequire(import.meta.url);
-    const generated = require(join(process.cwd(), "node_modules/.prisma/route-test-client")) as { PrismaClient: new (options: unknown) => PrismaClient };
-    db = new generated.PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:test@localhost:${port}/postgres` }) });
+    t = await startTestDb("audit-employees-docs");
+    db = t.db;
     shared.db = db;
 
     await db.company.create({ data: { id: "c", name: "Company", code: "C", modulesJson: { contractors: true }, trialEndsAt: new Date("2031-01-01"), paidUntil: new Date("2031-06-30") } });
@@ -133,8 +114,7 @@ describe("audit fixes: employees, documents, letters, settings", () => {
 
   afterAll(async () => {
     vi.unstubAllEnvs();
-    await db?.$disconnect(); await pg?.stop();
-    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }).catch(() => {});
+    await t?.stop();
   }, 120_000);
 
   const base = { firstName: "New", lastName: "Hire", dateOfJoining: "2026-01-05", createLogin: false };

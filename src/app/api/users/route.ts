@@ -97,7 +97,7 @@ export const PATCH = handle(async (req: Request) => {
   const user = await db.$transaction(async (tx) => {
     // Serialize membership changes per tenant. READ COMMITTED gives the next
     // holder a fresh snapshot after waiting for the previous update to commit.
-    await tx.$queryRaw`SELECT id FROM "Company" WHERE id = ${session.companyId} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM Company WHERE id = ${session.companyId} FOR UPDATE`;
     const target = await tx.user.findFirst({
       where: { id: input.userId, companyId: session.companyId },
     });

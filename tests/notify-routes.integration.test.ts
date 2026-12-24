@@ -1,12 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
-import { PrismaPg } from "@prisma/adapter-pg";
-import EmbeddedPostgres from "embedded-postgres";
-import { createRequire } from "node:module";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:net";
+import { startTestDb, type TestDb } from "./helpers/test-db";
 
 /**
  * Notifications for requests and decisions, approver targeting (own manager
@@ -63,27 +57,14 @@ const notes = (where: Record<string, unknown>) =>
   shared.db.notification.findMany({ where, orderBy: { userId: "asc" }, select: { userId: true, title: true, body: true, type: true, link: true, pushedAt: true } });
 const recipients = async (where: Record<string, unknown>) => (await notes(where)).map((n) => n.userId).sort();
 
-let pg: EmbeddedPostgres;
-let dir: string;
+let t: TestDb;
 
 beforeAll(async () => {
-  const server = createServer();
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const port = (server.address() as { port: number }).port;
-  await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
-  dir = await mkdtemp(join(tmpdir(), "hrms-notify-test-"));
-  pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: true, autoRehydrateSymlinks: true, onLog: () => {}, onError: () => {} });
-  await pg.initialise();
-  await pg.start();
-  const client = pg.getPgClient();
-  await client.connect();
-  const migrations = join(process.cwd(), "prisma", "migrations");
-  for (const name of (await readdir(migrations)).filter((n) => /^\d/.test(n)).sort()) {
-    await client.query(await readFile(join(migrations, name, "migration.sql"), "utf8"));
-  }
-  await client.query(`INSERT INTO "Company" (id,name,code,"updatedAt","modulesJson") VALUES ('c','Company','C',now(),'{}');
-    INSERT INTO "Department" (id,"companyId",name,code) VALUES ('d1','c','Production','PROD'),('d2','c','Stores','STR');
-    INSERT INTO "User" (id,email,"passwordHash","companyId",role,"updatedAt","mustChangePassword") VALUES
+  t = await startTestDb("notify-routes");
+  const client = await t.connect();
+  await client.query(`INSERT INTO Company (id,name,code,updatedAt,modulesJson) VALUES ('c','Company','C',now(),'{}');
+    INSERT INTO Department (id,companyId,name,code) VALUES ('d1','c','Production','PROD'),('d2','c','Stores','STR');
+    INSERT INTO User (id,email,passwordHash,companyId,role,updatedAt,mustChangePassword) VALUES
       ('u-admin','admin@example.test','x','c','ADMIN',now(),false),
       ('u-hr','hr@example.test','x','c','HR',now(),false),
       ('u-mgr','mgr@example.test','x','c','MANAGER',now(),false),
@@ -91,26 +72,22 @@ beforeAll(async () => {
       ('u-emp','emp@example.test','x','c','EMPLOYEE',now(),false),
       ('u-emp2','emp2@example.test','x','c','EMPLOYEE',now(),false),
       ('u-off','off@example.test','x','c','HR',now(),false);
-    UPDATE "User" SET "isActive"=false WHERE id='u-off';
-    INSERT INTO "Employee" (id,"companyId","employeeCode","firstName","lastName",email,"dateOfJoining","updatedAt","userId","departmentId") VALUES
+    UPDATE User SET isActive=false WHERE id='u-off';
+    INSERT INTO Employee (id,companyId,employeeCode,firstName,lastName,email,dateOfJoining,updatedAt,userId,departmentId) VALUES
       ('h1','c','H1','Hema','Shah','h1@example.test','2020-01-01',now(),'u-hr',NULL),
       ('m1','c','M1','Meera','Iyer','m1@example.test','2020-01-01',now(),'u-mgr','d1'),
       ('m2','c','M2','Nikhil','Joshi','m2@example.test','2020-01-01',now(),'u-mgr2','d2');
-    INSERT INTO "Employee" (id,"companyId","employeeCode","firstName","lastName",email,"dateOfJoining","updatedAt","userId","departmentId","managerId") VALUES
+    INSERT INTO Employee (id,companyId,employeeCode,firstName,lastName,email,dateOfJoining,updatedAt,userId,departmentId,managerId) VALUES
       ('e1','c','E1','Asha','Rao','e1@example.test','2020-01-01',now(),'u-emp','d1','m1'),
       ('e2','c','E2','Bilal','Khan','e2@example.test','2020-01-01',now(),'u-emp2','d2','m2');
-    INSERT INTO "LeaveType" (id,"companyId",name,code,"annualQuota") VALUES ('lt','c','Annual Leave','AL',30);
-    INSERT INTO "LeaveBalance" (id,"employeeId","leaveTypeId",year,entitled) VALUES ('lb1','e1','lt',2030,30),('lbm','m1','lt',2030,30),('lb2','e2','lt',2030,30);`);
-  await client.end();
-  const require = createRequire(import.meta.url);
-  const generated = require(join(process.cwd(), "node_modules/.prisma/route-test-client")) as { PrismaClient: new (options: unknown) => PrismaClient };
-  shared.db = new generated.PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:test@localhost:${port}/postgres` }) });
+    INSERT INTO LeaveType (id,companyId,name,code,annualQuota) VALUES ('lt','c','Annual Leave','AL',30);
+    INSERT INTO LeaveBalance (id,employeeId,leaveTypeId,year,entitled) VALUES ('lb1','e1','lt',2030,30),('lbm','m1','lt',2030,30),('lb2','e2','lt',2030,30);`);
+  shared.db = t.db;
 }, 180_000);
 
 afterAll(async () => {
   await shared.db?.$disconnect();
-  await pg?.stop();
-  if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }).catch(() => undefined);
+  await t?.stop();
 }, 120_000);
 
 beforeEach(async () => {

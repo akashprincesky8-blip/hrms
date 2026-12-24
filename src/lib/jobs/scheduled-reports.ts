@@ -4,7 +4,7 @@ import { getCompanySettings } from "../attendance";
 import { writeAudit } from "../audit";
 import { logError } from "../logger";
 import { notifyUsers } from "../notify";
-import { datasetAccess, deniedFields, reportCsv, reportSessions, ROW_CAP, runReport, storedConfig } from "../report-builder";
+import { datasetAccess, deniedFields, jsonStringList, reportCsv, reportSessions, ROW_CAP, runReport, storedConfig } from "../report-builder";
 import { addCalendarDays, parseDateOnly, todayISO } from "../utils";
 
 /**
@@ -93,9 +93,10 @@ export async function runScheduledReports(db: JobDb, companyId: string, now: Dat
       continue;
     }
     result.ran++;
-    const sessions = await reportSessions(db, companyId, report.recipientIds);
+    const recipientIds = jsonStringList(report.recipientIds);
+    const sessions = await reportSessions(db, companyId, recipientIds);
     let made = 0, skipped = 0, failed = 0;
-    for (const recipientId of report.recipientIds) {
+    for (const recipientId of recipientIds) {
       const session = sessions.get(recipientId);
       try {
         const access = session ? await datasetAccess(session, config.dataset, "reports.view") : null;

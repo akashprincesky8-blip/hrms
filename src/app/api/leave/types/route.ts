@@ -144,7 +144,7 @@ export const DELETE = handle(async (req: Request) => {
   // (NO ACTION), so a request filed meanwhile fails the delete instead of
   // being lost.
   await db.$transaction(async (tx) => {
-    await tx.$queryRaw`SELECT id FROM "LeaveType" WHERE id = ${existing.id} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM LeaveType WHERE id = ${existing.id} FOR UPDATE`;
     const [requests, balances, encashments, credits] = await Promise.all([
       tx.leaveRequest.count({ where: { leaveTypeId: existing.id } }),
       tx.leaveBalance.count({ where: { leaveTypeId: existing.id } }),

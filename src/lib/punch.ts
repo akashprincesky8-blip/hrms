@@ -180,7 +180,7 @@ export async function performCheckIn(actor: Actor, targetEmployeeId: string, bod
 
   const minuteNow = minutesSinceMidnight(now, settings.timezone);
   const record = await withTxRetry(() => db.$transaction(async (tx) => {
-    await tx.$queryRaw`SELECT id FROM "Employee" WHERE id=${targetEmployeeId} AND "companyId"=${actor.companyId} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM Employee WHERE id=${targetEmployeeId} AND companyId=${actor.companyId} FOR UPDATE`;
     const slip = await consumePunchSlip(tx, { companyId: actor.companyId, employeeId: targetEmployeeId, moment: "IN", token: body.slip });
     if (device && slip?.purpose !== "KIOSK") throw new ApiError(400, "This punch code was not issued to an office device. Scan again.");
     const current = await tx.siteAssignment.findUnique({ where: { employeeId_date: { employeeId: targetEmployeeId, date: dateOnly } } });

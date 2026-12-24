@@ -46,7 +46,7 @@ export const GET = handle(async (req) => {
     type ? { type: type as IncidentType } : {},
     locationId ? { locationId } : {},
     periodWhere(from, to),
-    q ? { OR: [{ incidentNo: { contains: q, mode: "insensitive" } }, { area: { contains: q, mode: "insensitive" } }] } : {},
+    q ? { OR: [{ incidentNo: { contains: q } }, { area: { contains: q } }] } : {},
   ];
   const where = { AND: filters };
   const [total, rows, plants, today] = await Promise.all([

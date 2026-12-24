@@ -49,3 +49,6 @@ playwright-report/
 
 # Deploy credentials (never commit)
 deploy_config*.json
+
+# Local deploy script (reads deploy_config.json)
+deploy.py

@@ -8,6 +8,7 @@ import { notifyEmployee, notifyUsers, personName } from "./notify";
 import { permissionScope } from "./permissions";
 import { plantIdsFor } from "./plant-scope";
 import { isValidTimeZone, todayISO, zonedDateTimeToUtc } from "./utils";
+import { lockKey } from "./db-lock";
 
 /**
  * Gate: visitor passes and vehicle passes of a plant.
@@ -202,7 +203,7 @@ export async function companyClock(companyId: string, client: Pick<Tx, "company"
 /** Next pass number like "VIS/2026/000007", unique per company. */
 export async function nextPassNo(tx: Tx, companyId: string, kind: "VIS" | "VEH", year: number): Promise<string> {
   const prefix = `${kind}/${year}/`;
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`gate-pass:${companyId}:${prefix}`}))`;
+  await lockKey(tx, `gate-pass:${companyId}:${prefix}`);
   const where = { companyId, passNo: { startsWith: prefix } };
   const last = kind === "VIS"
     ? await tx.visitorPass.findFirst({ where, orderBy: { passNo: "desc" }, select: { passNo: true } })
@@ -242,7 +243,7 @@ export interface VisitorPassInput {
 }
 
 async function lockVisitorPass(tx: Tx, companyId: string, passId: string): Promise<VisitorPass> {
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "VisitorPass" WHERE id = ${passId} AND "companyId" = ${companyId} FOR UPDATE`;
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM VisitorPass WHERE id = ${passId} AND companyId = ${companyId} FOR UPDATE`;
   if (!rows.length) throw new ApiError(404, "Visitor pass not found");
   return tx.visitorPass.findUniqueOrThrow({ where: { id: passId } });
 }
@@ -269,7 +270,7 @@ export async function createVisitorPass(tx: Tx, actor: GateActor, input: Visitor
   if (!host) throw new ApiError(404, "Host employee not found");
 
   // One visitor per phone number within the company, serialised so two desks cannot create twins.
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`visitor:${actor.companyId}:${phone}`}))`;
+  await lockKey(tx, `visitor:${actor.companyId}:${phone}`);
   const last4 = idLast4(input.visitor.idNumber);
   if (input.visitor.idNumber && !last4) throw new ApiError(400, "The ID number looks too short");
   let visitor: Visitor | null = await tx.visitor.findFirst({ where: { companyId: actor.companyId, phone }, orderBy: { createdAt: "asc" } });
@@ -327,7 +328,7 @@ export async function createVisitorPass(tx: Tx, actor: GateActor, input: Visitor
 /** VISITOR_PASS approval outcome (see src/lib/handlers/visitor-pass.ts). */
 export async function applyVisitorDecision(tx: Tx, request: ApprovalRequest, outcome: "APPROVED" | "REJECTED" | "CANCELLED", now = new Date()) {
   if (request.entityType !== VISITOR_PASS_ENTITY) return;
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "VisitorPass" WHERE id = ${request.entityId} AND "companyId" = ${request.companyId} FOR UPDATE`;
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM VisitorPass WHERE id = ${request.entityId} AND companyId = ${request.companyId} FOR UPDATE`;
   if (!rows.length) return;
   const pass = await tx.visitorPass.findUniqueOrThrow({ where: { id: request.entityId } });
   // Already expired or withdrawn: the decision no longer changes the pass.
@@ -466,7 +467,7 @@ export interface VehiclePassInput {
 }
 
 async function lockVehiclePass(tx: Tx, companyId: string, passId: string): Promise<VehiclePass> {
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "VehiclePass" WHERE id = ${passId} AND "companyId" = ${companyId} FOR UPDATE`;
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM VehiclePass WHERE id = ${passId} AND companyId = ${companyId} FOR UPDATE`;
   if (!rows.length) throw new ApiError(404, "Vehicle pass not found");
   return tx.vehiclePass.findUniqueOrThrow({ where: { id: passId } });
 }
@@ -511,7 +512,7 @@ export async function createVehiclePass(tx: Tx, actor: GateActor, input: Vehicle
 /** VEHICLE_PASS approval outcome (see src/lib/handlers/vehicle-pass.ts). */
 export async function applyVehicleDecision(tx: Tx, request: ApprovalRequest, outcome: "APPROVED" | "REJECTED" | "CANCELLED", now = new Date()) {
   if (request.entityType !== VEHICLE_PASS_ENTITY) return;
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "VehiclePass" WHERE id = ${request.entityId} AND "companyId" = ${request.companyId} FOR UPDATE`;
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM VehiclePass WHERE id = ${request.entityId} AND companyId = ${request.companyId} FOR UPDATE`;
   if (!rows.length) return;
   const pass = await tx.vehiclePass.findUniqueOrThrow({ where: { id: request.entityId } });
   if (pass.status !== "PENDING" || (pass.approvalRequestId && pass.approvalRequestId !== request.id)) return;

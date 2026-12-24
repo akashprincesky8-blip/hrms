@@ -1,5 +1,6 @@
 import type { ApprovalRequest, Prisma, SalaryHold, SalaryHoldStatus } from "@prisma/client";
 import { ApiError } from "./errors";
+import { lockKey } from "./db-lock";
 import { startApproval } from "./approvals";
 import { writeAudit } from "./audit";
 import { notifyEmployee, personName } from "./notify";
@@ -22,6 +23,7 @@ import { companyDay } from "./lifecycle";
  */
 
 type Tx = Prisma.TransactionClient;
+type LockTx = Parameters<typeof lockKey>[0];
 type Actor = { sub: string; companyId: string; role?: string; employeeId?: string | null };
 
 export const HOLD_ENTITY = "SalaryHold";
@@ -40,7 +42,7 @@ function nextMonth(month: string) {
 }
 
 async function lockHold(tx: Tx, companyId: string, holdId: string): Promise<SalaryHold> {
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "SalaryHold" WHERE id = ${holdId} AND "companyId" = ${companyId} FOR UPDATE`;
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM SalaryHold WHERE id = ${holdId} AND companyId = ${companyId} FOR UPDATE`;
   if (!rows.length) throw new ApiError(404, "Salary hold not found");
   return tx.salaryHold.findUniqueOrThrow({ where: { id: holdId } });
 }
@@ -51,8 +53,8 @@ async function lockHold(tx: Tx, companyId: string, holdId: string): Promise<Sala
  * heldPayslipIds, so a hold requested at the same moment either lands before
  * (and is held out of the bank batch) or sees the month as paid.
  */
-export function lockMonth(tx: Pick<Tx, "$executeRaw">, companyId: string, month: string) {
-  return tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`salary-hold:${companyId}:${month}`}))`;
+export function lockMonth(tx: LockTx, companyId: string, month: string) {
+  return lockKey(tx, `salary-hold:${companyId}:${month}`);
 }
 
 async function paidRun(tx: Tx, companyId: string, month: string) {
@@ -67,7 +69,7 @@ function liveClash(error: unknown): never {
 
 /** Request a hold. The caller has checked the employee is within the actor's scope. */
 export async function requestHold(tx: Tx, actor: Actor, input: { employeeId: string; month: string; reason: string }): Promise<SalaryHold> {
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "Employee" WHERE id = ${input.employeeId} AND "companyId" = ${actor.companyId} FOR UPDATE`;
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM Employee WHERE id = ${input.employeeId} AND companyId = ${actor.companyId} FOR UPDATE`;
   if (!rows.length) throw new ApiError(404, "Employee not found");
   const employee = await tx.employee.findUniqueOrThrow({ where: { id: input.employeeId }, select: { id: true, employeeCode: true, firstName: true, lastName: true, dateOfJoining: true, dateOfLeaving: true } });
   if (actor.employeeId && actor.employeeId === employee.id) throw new ApiError(403, "You cannot hold your own salary");

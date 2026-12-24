@@ -8,6 +8,7 @@ import { permissionScope, requirePermission } from "./permissions";
 import { approverUserIds, notifyUsers } from "./notify";
 import { plantIdsFor } from "./plant-scope";
 import { monthStart, parseDateOnly } from "./utils";
+import { lockKey } from "./db-lock";
 
 /**
  * Contract-labour compliance of labour providers (Contractor).
@@ -386,7 +387,7 @@ export async function createLicence(tx: Tx, actor: Actor, contractorId: string, 
 }
 
 async function lockLicence(tx: Tx, companyId: string, id: string): Promise<ContractorLicence> {
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "ContractorLicence" WHERE id = ${id} AND "companyId" = ${companyId} FOR UPDATE`;
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM ContractorLicence WHERE id = ${id} AND companyId = ${companyId} FOR UPDATE`;
   if (!rows.length) throw new ApiError(404, "Licence not found");
   return tx.contractorLicence.findUniqueOrThrow({ where: { id } });
 }
@@ -451,7 +452,7 @@ export async function submitChallan(tx: Tx, actor: Actor, contractorId: string, 
   if (input.paidOn.getTime() > today.getTime()) throw new ApiError(400, "The payment date cannot be in the future");
   if (input.paidOn.getTime() < monthStart(input.month).getTime()) throw new ApiError(400, "The payment date cannot be before the month it pays for");
 
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`contractor-challan:${contractor.id}:${input.kind}:${input.month}`}))`;
+  await lockKey(tx, `contractor-challan:${contractor.id}:${input.kind}:${input.month}`);
   const existing = await tx.contractorChallan.findUnique({ where: { contractorId_kind_month: { contractorId: contractor.id, kind: input.kind, month: input.month } } });
   if (existing?.status === "VERIFIED") throw new ApiError(409, `The ${input.kind} challan for ${input.month} is already verified`);
   const data = { amount: input.amount, workerCount: input.workerCount, challanRef: input.challanRef, paidOn: input.paidOn, status: "SUBMITTED", verifiedById: null, verifiedAt: null, remarks: null, createdById: actor.sub };
@@ -470,7 +471,7 @@ export async function submitChallan(tx: Tx, actor: Actor, contractorId: string, 
 
 /** HR verifies or rejects a submitted challan; the provider's login is told. */
 export async function reviewChallan(tx: Tx, actor: Actor, id: string, decision: "VERIFY" | "REJECT", remarks?: string | null) {
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "ContractorChallan" WHERE id = ${id} AND "companyId" = ${actor.companyId} FOR UPDATE`;
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM ContractorChallan WHERE id = ${id} AND companyId = ${actor.companyId} FOR UPDATE`;
   if (!rows.length) throw new ApiError(404, "Challan not found");
   const challan = await tx.contractorChallan.findUniqueOrThrow({ where: { id } });
   if (challan.status !== "SUBMITTED") throw new ApiError(409, `This challan is already ${challan.status.toLowerCase()}`);

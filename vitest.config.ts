@@ -8,6 +8,9 @@ export default defineConfig({
     include: ["tests/**/*.test.ts"],
     exclude: ["tests/e2e/**", "node_modules/**"],
     environment: "node",
+    // Database-backed suites each create their own `hrms_t_*` MySQL database
+    // (tests/helpers/test-db.ts); this sweeps ones left by crashed runs.
+    globalSetup: ["tests/helpers/global-setup.ts"],
     coverage: {
       provider: "v8",
       reporter: ["text-summary", "text"],

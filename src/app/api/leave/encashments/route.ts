@@ -132,7 +132,7 @@ export const POST = handle(async (req) => {
   }
 
   const created = await withTxRetry(() => db.$transaction(async (tx) => {
-    await tx.$queryRaw`SELECT id FROM "Employee" WHERE id = ${employeeId} AND "companyId" = ${session.companyId} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM Employee WHERE id = ${employeeId} AND companyId = ${session.companyId} FOR UPDATE`;
     const employee = await tx.employee.findFirstOrThrow({ where: { id: employeeId, companyId: session.companyId } });
     if (employee.status === "EXITED") throw new ApiError(409, "This employee has exited: leave is encashed in the full and final settlement");
     const type = await tx.leaveType.findFirst({ where: { id: input.leaveTypeId, companyId: session.companyId } });
@@ -144,7 +144,7 @@ export const POST = handle(async (req) => {
     const available = (await encashableBalance(tx, employeeId, type.id, on)).available;
     const policies = await loadPolicies(tx, session.companyId);
     const earlier = await tx.leaveEncashment.aggregate({
-      where: { employeeId, leaveTypeId: type.id, context: "IN_SERVICE", status: { in: ["PENDING", "APPROVED", "APPLIED"] }, basisJson: { path: ["leaveYear"], equals: year } },
+      where: { employeeId, leaveTypeId: type.id, context: "IN_SERVICE", status: { in: ["PENDING", "APPROVED", "APPLIED"] }, basisJson: { path: "$.leaveYear", equals: year } },
       _sum: { days: true },
     });
     const limit = encashmentLimitError({ days: input.days, available, policy: policies.encashment, encashedThisYear: Number(earlier._sum.days ?? 0) });

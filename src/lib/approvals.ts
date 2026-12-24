@@ -495,7 +495,7 @@ export async function startApproval(tx: Tx, input: StartApprovalInput): Promise<
 }
 
 async function lockRequest(tx: Tx, requestId: string, companyId: string): Promise<ApprovalRequest> {
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "ApprovalRequest" WHERE id = ${requestId} AND "companyId" = ${companyId} FOR UPDATE`;
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM ApprovalRequest WHERE id = ${requestId} AND companyId = ${companyId} FOR UPDATE`;
   if (!rows.length) throw new ApiError(404, "Approval request not found");
   return tx.approvalRequest.findUniqueOrThrow({ where: { id: requestId } });
 }
@@ -696,33 +696,37 @@ export async function pendingApprovalsFor(session: ApprovalSession, client: Clie
   const usable = delegations.filter((d) => activeFrom.has(d.fromUserId));
   const ids = [...new Set([session.sub, ...usable.map((d) => d.fromUserId)])];
 
-  const rows = await client.$queryRaw<{ id: string }[]>`
-    SELECT r.id FROM "ApprovalRequest" r
-    WHERE r."companyId" = ${session.companyId} AND r.status = 'PENDING'
-      AND EXISTS (
-        SELECT 1 FROM jsonb_array_elements(r."stepsJson") s
-        WHERE (s->>'level')::int = r."currentLevel"
-          AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(s->'userIds') u WHERE u = ANY(${ids}::text[]))
-      )
-    ORDER BY r."createdAt" ASC
+  // Steps are expanded with JSON_TABLE; user ids compare byte-exact (utf8mb4_bin), as in the JSON.
+  const rows = await client.$queryRaw<{ id: string; createdAt: Date }[]>`
+    SELECT DISTINCT r.id, r.createdAt FROM ApprovalRequest r,
+      JSON_TABLE(r.stepsJson, '$[*]' COLUMNS (
+        lvl INT PATH '$.level',
+        NESTED PATH '$.userIds[*]' COLUMNS (uid VARCHAR(191) COLLATE utf8mb4_bin PATH '$'))) s
+    WHERE r.companyId = ${session.companyId} AND r.status = 'PENDING'
+      AND s.lvl = r.currentLevel AND s.uid IN (${Prisma.join(ids)})
+    ORDER BY r.createdAt ASC
     LIMIT 500`;
   // Stuck levels: no listed approver is still active and free to decide (not an earlier approver of the request).
   const stuck = session.role === "ADMIN" ? await client.$queryRaw<{ id: string }[]>`
-    SELECT r.id FROM "ApprovalRequest" r
-    WHERE r."companyId" = ${session.companyId} AND r.status = 'PENDING'
-      AND EXISTS (SELECT 1 FROM jsonb_array_elements(r."stepsJson") s WHERE (s->>'level')::int = r."currentLevel" AND COALESCE((s->>'skipped')::boolean, false) = false)
+    SELECT r.id FROM ApprovalRequest r
+    WHERE r.companyId = ${session.companyId} AND r.status = 'PENDING'
+      AND EXISTS (
+        SELECT 1 FROM JSON_TABLE(r.stepsJson, '$[*]' COLUMNS (lvl INT PATH '$.level', skipped VARCHAR(10) PATH '$.skipped')) s
+        WHERE s.lvl = r.currentLevel AND COALESCE(s.skipped, 'false') <> 'true'
+      )
       AND NOT EXISTS (
-        SELECT 1 FROM jsonb_array_elements(r."stepsJson") s
-        CROSS JOIN LATERAL jsonb_array_elements_text(s->'userIds') AS u(id)
-        JOIN "User" usr ON usr.id = u.id AND usr."companyId" = r."companyId" AND usr."isActive" = true AND usr.role <> 'CONTRACTOR'
-        WHERE (s->>'level')::int = r."currentLevel" AND COALESCE((s->>'skipped')::boolean, false) = false
-          AND NOT (COALESCE(s->'excludedUserIds', '[]'::jsonb) ? u.id)
+        SELECT 1 FROM JSON_TABLE(r.stepsJson, '$[*]' COLUMNS (
+            lvl INT PATH '$.level', skipped VARCHAR(10) PATH '$.skipped', excluded JSON PATH '$.excludedUserIds',
+            NESTED PATH '$.userIds[*]' COLUMNS (uid VARCHAR(191) COLLATE utf8mb4_bin PATH '$'))) s
+        JOIN \`User\` usr ON usr.id = s.uid AND usr.companyId = r.companyId AND usr.isActive = TRUE AND usr.role <> 'CONTRACTOR'
+        WHERE s.lvl = r.currentLevel AND COALESCE(s.skipped, 'false') <> 'true'
+          AND NOT COALESCE(JSON_CONTAINS(s.excluded, JSON_QUOTE(s.uid)), FALSE)
           AND NOT EXISTS (
-            SELECT 1 FROM "ApprovalAction" a
-            WHERE a."requestId" = r.id AND a.decision = 'APPROVED' AND a.level < r."currentLevel" AND (a."actorUserId" = u.id OR a."onBehalfOf" = u.id)
+            SELECT 1 FROM ApprovalAction a
+            WHERE a.requestId = r.id AND a.decision = 'APPROVED' AND a.level < r.currentLevel AND (a.actorUserId = s.uid OR a.onBehalfOf = s.uid)
           )
       )
-    ORDER BY r."createdAt" ASC
+    ORDER BY r.createdAt ASC
     LIMIT 500` : [];
   const stuckIds = new Set(stuck.map((r) => r.id));
   const allIds = [...new Set([...rows.map((r) => r.id), ...stuckIds])];

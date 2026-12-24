@@ -1,12 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { ApprovalRequest, PrismaClient } from "@prisma/client";
-import { PrismaPg } from "@prisma/adapter-pg";
-import EmbeddedPostgres from "embedded-postgres";
-import { createRequire } from "node:module";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:net";
+import { startTestDb, type TestDb, type SqlClient } from "./helpers/test-db";
 
 /**
  * Tax, full and final and statutory-rule audit fixes against a real embedded
@@ -60,24 +54,13 @@ async function publishRule(body: Record<string, unknown>, companyId = "c") {
 }
 
 describe("tax, full and final and statutory rule audit fixes", () => {
-  let pg: EmbeddedPostgres;
-  let dir: string;
-  let client: ReturnType<EmbeddedPostgres["getPgClient"]>;
+  let t: TestDb;
+  let client: SqlClient;
 
   beforeAll(async () => {
-    const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as { port: number }).port;
-    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-    dir = await mkdtemp(join(tmpdir(), "hrms-tax-fnf-test-"));
-    pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: true, autoRehydrateSymlinks: true, onLog: () => {}, onError: () => {} });
-    await pg.initialise(); await pg.start();
-    client = pg.getPgClient(); await client.connect();
-    const root = join(process.cwd(), "prisma/migrations");
-    for (const name of (await readdir(root)).filter((n) => /^\d/.test(n)).sort()) await client.query(await readFile(join(root, name, "migration.sql"), "utf8"));
-    const require = createRequire(import.meta.url);
-    const generated = require(join(process.cwd(), "node_modules/.prisma/route-test-client")) as { PrismaClient: new (options: unknown) => PrismaClient };
-    const db = new generated.PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:test@localhost:${port}/postgres` }) });
+    t = await startTestDb("tax-fnf-audit");
+    client = await t.connect();
+    const db = t.db;
     shared.db = db;
 
     await db.company.createMany({ data: [{ id: "c", name: "Company", code: "C" }, { id: "other", name: "Other", code: "O" }, { id: "third", name: "Third", code: "T" }] });
@@ -95,8 +78,7 @@ describe("tax, full and final and statutory rule audit fixes", () => {
   }, 240_000);
 
   afterAll(async () => {
-    await shared.db?.$disconnect(); await client?.end(); await pg?.stop();
-    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }).catch(() => {});
+    await t?.stop();
   }, 120_000);
 
   it("publishes an income-tax rule after processed months but not while a run is processing (H1)", async () => {
@@ -144,16 +126,25 @@ describe("tax, full and final and statutory rule audit fixes", () => {
     await inside;
     // A second writer for the same month is not blocked by the first.
     const second = await shared.db.$transaction(async (tx) => {
-      await tx.$executeRawUnsafe("SET LOCAL lock_timeout = '2s'");
-      await assertPayrollOpen(tx, "c", d("2026-11-01"), d("2026-11-30"), "Test write");
+      // Fail fast (2 s) instead of waiting if the shared lock were exclusive.
+      await tx.$executeRawUnsafe("SET SESSION innodb_lock_wait_timeout = 2");
+      try {
+        await assertPayrollOpen(tx, "c", d("2026-11-01"), d("2026-11-30"), "Test write");
+      } finally {
+        await tx.$executeRawUnsafe("SET SESSION innodb_lock_wait_timeout = DEFAULT");
+      }
       return "ok";
     }, { timeout: 10_000 });
     expect(second).toBe("ok");
     // Locking the month (exclusive) waits for the writer.
+    // (the exclusive period lock, taken like lockKey(tx, periodLockKey(...)): upsert the HrmsLock row, then FOR UPDATE)
+    await client.query("SET SESSION innodb_lock_wait_timeout = 1");
     await client.query("BEGIN");
-    await client.query("SET LOCAL lock_timeout = '300ms'");
-    await expect(client.query("SELECT hrms_period_lock('c', '2026-11')")).rejects.toThrow(/lock timeout/);
+    // (the key row may not exist yet: the writers then hold its gap, and the insert is what waits)
+    await expect(client.query("INSERT INTO HrmsLock (lockKey) VALUES ('period:c:2026-11') ON DUPLICATE KEY UPDATE lockKey = lockKey; SELECT lockKey FROM HrmsLock WHERE lockKey = 'period:c:2026-11' FOR UPDATE"))
+      .rejects.toThrow(/Lock wait timeout/);
     await client.query("ROLLBACK");
+    await client.query("SET SESSION innodb_lock_wait_timeout = DEFAULT");
     release();
     await first;
   });

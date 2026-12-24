@@ -3,7 +3,7 @@ import { db } from "@/lib/db";
 import { handle, issueMessage, jsonError, requireAuth } from "@/lib/api";
 import { writeAudit } from "@/lib/audit";
 import { requirePermission } from "@/lib/permissions";
-import { requireReportAccess, ROW_CAP, runReport } from "@/lib/report-builder";
+import { jsonStringList, requireReportAccess, ROW_CAP, runReport } from "@/lib/report-builder";
 import {
   canEdit, checkSchedule, configOf, csvResponse, limitSchema, loadVisibleReport, MAX_RECIPIENTS, parseConfig, recipientWarnings, reportView,
   requireReportsAccess, savedReportSchema, SHAREABLE_ROLES, storableConfig,
@@ -64,7 +64,7 @@ export const PATCH = handle<Ctx>(async (req, { params }) => {
     ? await checkSchedule(session, {
       frequency: input.frequency ?? report.frequency,
       scheduleDay: input.scheduleDay !== undefined ? input.scheduleDay : report.scheduleDay,
-      recipientIds: input.recipientIds ?? report.recipientIds,
+      recipientIds: input.recipientIds ?? jsonStringList(report.recipientIds),
     })
     : null;
   const updated = await db.savedReport.update({
@@ -77,7 +77,7 @@ export const PATCH = handle<Ctx>(async (req, { params }) => {
     },
   });
   await writeAudit({ companyId: session.companyId, userId: session.sub, action: "REPORT_UPDATED", entity: "SavedReport", entityId: report.id, meta: { fields: Object.keys(input).slice(0, 10) } });
-  return Response.json({ report: reportView(session, updated), warnings: await recipientWarnings(session.companyId, config, updated.recipientIds) });
+  return Response.json({ report: reportView(session, updated), warnings: await recipientWarnings(session.companyId, config, jsonStringList(updated.recipientIds)) });
 });
 
 export const DELETE = handle<Ctx>(async (_req, { params }) => {

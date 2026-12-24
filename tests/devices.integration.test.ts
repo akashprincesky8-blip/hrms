@@ -1,12 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
-import { PrismaPg } from "@prisma/adapter-pg";
-import EmbeddedPostgres from "embedded-postgres";
-import { createRequire } from "node:module";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:net";
+import { startTestDb, type TestDb, type SqlClient } from "./helpers/test-db";
 
 /**
  * Industrial attendance pipeline: machine ingest (auth, dedupe, direction,
@@ -71,29 +65,22 @@ function as(role: string, sub: string, employeeId: string | null, companyId = "c
 }
 
 describe("industrial attendance pipeline", () => {
-  let pg: EmbeddedPostgres;
-  let dir: string;
-  let client: ReturnType<EmbeddedPostgres["getPgClient"]>;
+  let t: TestDb;
+  let client: SqlClient;
+  // Simulates the attendance-lock guard refusing a row (MySQL: one trigger per event, SIGNAL 45000).
+  const addTestAttendanceLock = async (condition: string) => {
+    for (const event of ["INSERT", "UPDATE"]) {
+      await client.query(`CREATE TRIGGER test_attendance_lock_${event.toLowerCase()} BEFORE ${event} ON AttendanceRecord FOR EACH ROW BEGIN
+        IF ${condition} THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'HRMS_ATTENDANCE_PERIOD_LOCKED'; END IF; END`);
+    }
+  };
+  const dropTestAttendanceLock = () => client.query("DROP TRIGGER IF EXISTS test_attendance_lock_insert; DROP TRIGGER IF EXISTS test_attendance_lock_update");
   const ids: Record<string, string> = {};
 
   beforeAll(async () => {
-    const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as { port: number }).port;
-    await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
-    dir = await mkdtemp(join(tmpdir(), "hrms-devices-test-"));
-    pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: true, autoRehydrateSymlinks: true, onLog: () => {}, onError: () => {} });
-    await pg.initialise();
-    await pg.start();
-    client = pg.getPgClient();
-    await client.connect();
-    const root = join(process.cwd(), "prisma/migrations");
-    for (const name of (await readdir(root)).filter((n) => /^\d/.test(n)).sort()) {
-      await client.query(await readFile(join(root, name, "migration.sql"), "utf8"));
-    }
-    const require = createRequire(import.meta.url);
-    const generated = require(join(process.cwd(), "node_modules/.prisma/route-test-client")) as { PrismaClient: new (o: unknown) => PrismaClient };
-    shared.db = new generated.PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:test@localhost:${port}/postgres` }) });
+    t = await startTestDb("devices");
+    client = await t.connect();
+    shared.db = t.db;
     process.env.CRON_SECRET = CRON;
   }, 180_000);
 
@@ -153,9 +140,7 @@ describe("industrial attendance pipeline", () => {
 
   afterAll(async () => {
     await shared.db?.$disconnect();
-    await client?.end();
-    await pg?.stop();
-    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }).catch(() => {});
+    await t?.stop();
   }, 180_000);
 
   it("authenticates machines by device key and keeps face kiosks out of the machine ingest", async () => {
@@ -245,9 +230,7 @@ describe("industrial attendance pipeline", () => {
   it("marks a refused write as ERROR with a readable message and applies the rest of the batch", async () => {
     await shared.db.payrollRun.create({ data: { companyId: "c", month: lockedMonth, status: "COMPLETED" } });
     const lockDate = addCalendarDays(D, -1);
-    await client.query(`CREATE FUNCTION test_attendance_lock() RETURNS trigger AS $$ BEGIN
-      IF NEW.date = '${ymd(lockDate)}'::date THEN RAISE EXCEPTION 'HRMS_ATTENDANCE_PERIOD_LOCKED' USING ERRCODE = 'P0001'; END IF; RETURN NEW; END $$ LANGUAGE plpgsql;
-      CREATE TRIGGER test_attendance_lock BEFORE INSERT OR UPDATE ON "AttendanceRecord" FOR EACH ROW EXECUTE FUNCTION test_attendance_lock();`);
+    await addTestAttendanceLock(`DATE(NEW.date) = '${ymd(lockDate)}'`);
     try {
       const res = await (await push(KEYS.both, [
         { employeeCode: "NYP001", punchedAt: ist(lockedDay, "09:00:00") },
@@ -259,7 +242,7 @@ describe("industrial attendance pipeline", () => {
       expect(res.results[1].error).toBe(ATTENDANCE_LOCKED_MESSAGE);
       expect(res.summary).toMatchObject({ processed: 1, error: 2 });
     } finally {
-      await client.query(`DROP TRIGGER test_attendance_lock ON "AttendanceRecord"; DROP FUNCTION test_attendance_lock();`);
+      await dropTestAttendanceLock();
     }
     const out = await (await push(KEYS.out, [{ employeeCode: "NYP002", punchedAt: ist(D, "18:00:00") }])).json();
     expect(out.results[0]).toMatchObject({ status: "ERROR", error: NO_CHECK_IN_MESSAGE });
@@ -373,14 +356,13 @@ describe("industrial attendance pipeline", () => {
     const locked = await call(correct, json("POST", "/api/attendance/corrections", { employeeId: "w1", date: ymd(lockedDay), checkIn: "09:00", checkOut: "17:00", reason: "Inside a locked payroll month" }));
     expect(locked.status).toBe(409);
     expect((await locked.json()).error).toBe(PAYROLL_LOCKED_MESSAGE);
-    await client.query(`CREATE FUNCTION test_attendance_lock() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'HRMS_ATTENDANCE_PERIOD_LOCKED' USING ERRCODE = 'P0001'; END $$ LANGUAGE plpgsql;
-      CREATE TRIGGER test_attendance_lock BEFORE INSERT OR UPDATE ON "AttendanceRecord" FOR EACH ROW EXECUTE FUNCTION test_attendance_lock();`);
+    await addTestAttendanceLock("TRUE");
     try {
       const refused = await call(correct, json("POST", "/api/attendance/corrections", { employeeId: "w1", date, checkIn: "09:00", checkOut: "17:00", reason: "Attendance period is locked" }));
       expect(refused.status).toBe(409);
       expect((await refused.json()).error).toBe(ATTENDANCE_LOCKED_MESSAGE);
     } finally {
-      await client.query(`DROP TRIGGER test_attendance_lock ON "AttendanceRecord"; DROP FUNCTION test_attendance_lock();`);
+      await dropTestAttendanceLock();
     }
     expect(await shared.db.attendanceCorrection.count({ where: { employeeId: "w1" } })).toBe(3);
   });
@@ -443,11 +425,11 @@ describe("industrial attendance pipeline", () => {
   it("keeps raw punch logs append-only", async () => {
     await push(KEYS.in, [{ employeeCode: "NYP001", punchedAt: ist(D, "09:00:00") }]);
     const log = await shared.db.punchLog.findFirstOrThrow({ where: { companyId: "c" } });
-    await expect(client.query(`DELETE FROM "PunchLog" WHERE id = $1`, [log.id])).rejects.toThrow(/cannot be deleted/);
-    await expect(client.query(`UPDATE "PunchLog" SET "punchedAt" = now() WHERE id = $1`, [log.id])).rejects.toThrow(/append-only/);
-    await expect(client.query(`UPDATE "PunchLog" SET "employeeCode" = 'X' WHERE id = $1`, [log.id])).rejects.toThrow(/append-only/);
+    await expect(client.query(`DELETE FROM PunchLog WHERE id = ?`, [log.id])).rejects.toThrow(/cannot be deleted/);
+    await expect(client.query(`UPDATE PunchLog SET punchedAt = now() WHERE id = ?`, [log.id])).rejects.toThrow(/append-only/);
+    await expect(client.query(`UPDATE PunchLog SET employeeCode = 'X' WHERE id = ?`, [log.id])).rejects.toThrow(/append-only/);
     await expect(shared.db.punchLog.delete({ where: { id: log.id } })).rejects.toThrow();
-    await client.query(`UPDATE "PunchLog" SET status = 'IGNORED' WHERE id = $1`, [log.id]);
+    await client.query(`UPDATE PunchLog SET status = 'IGNORED' WHERE id = ?`, [log.id]);
     expect((await shared.db.punchLog.findUniqueOrThrow({ where: { id: log.id } })).status).toBe("IGNORED");
   });
 

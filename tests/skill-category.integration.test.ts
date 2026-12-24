@@ -1,12 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
-import { PrismaPg } from "@prisma/adapter-pg";
-import EmbeddedPostgres from "embedded-postgres";
-import { createRequire } from "node:module";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:net";
+import { startTestDb, type TestDb, type SqlClient } from "./helpers/test-db";
 
 /**
  * Employee skill category (the minimum-wage master field) through the
@@ -33,32 +27,20 @@ const update = (id: string, data: Record<string, unknown>) => updateEmployee(sen
 const read = async (id: string) => (await (await getEmployee(send("GET", `/api/employees/${id}`), ctx(id))).json()).employee as { skillCategory: string | null };
 
 describe("employee skill category", () => {
-  let pg: EmbeddedPostgres;
-  let dir: string;
-  let client: ReturnType<EmbeddedPostgres["getPgClient"]>;
+  let t: TestDb;
+  let client: SqlClient;
 
   beforeAll(async () => {
-    const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as { port: number }).port;
-    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-    dir = await mkdtemp(join(tmpdir(), "hrms-skill-test-"));
-    pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: true, autoRehydrateSymlinks: true, onLog: () => {}, onError: () => {} });
-    await pg.initialise(); await pg.start();
-    client = pg.getPgClient(); await client.connect();
-    const root = join(process.cwd(), "prisma/migrations");
-    for (const name of (await readdir(root)).filter((n) => /^\d/.test(n)).sort()) await client.query(await readFile(join(root, name, "migration.sql"), "utf8"));
-    await client.query(`INSERT INTO "Company" (id,name,code,"updatedAt") VALUES ('c','Company','C',now());
-      INSERT INTO "User" (id,"companyId",email,"passwordHash",role,"updatedAt") VALUES ('admin-user','c','admin@example.test','x','ADMIN',now());
-      INSERT INTO "Employee" (id,"companyId","employeeCode","firstName","lastName",email,"dateOfJoining","updatedAt","userId") VALUES ('admin-emp','c','ADM','Ad','Min','admin@example.test','2019-01-01',now(),'admin-user');`);
-    const require = createRequire(import.meta.url);
-    const generated = require(join(process.cwd(), "node_modules/.prisma/route-test-client")) as { PrismaClient: new (options: unknown) => PrismaClient };
-    shared.db = new generated.PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:test@localhost:${port}/postgres` }) });
+    t = await startTestDb("skill-category");
+    client = await t.connect();
+    await client.query(`INSERT INTO Company (id,name,code,updatedAt) VALUES ('c','Company','C',now());
+      INSERT INTO User (id,companyId,email,passwordHash,role,updatedAt) VALUES ('admin-user','c','admin@example.test','x','ADMIN',now());
+      INSERT INTO Employee (id,companyId,employeeCode,firstName,lastName,email,dateOfJoining,updatedAt,userId) VALUES ('admin-emp','c','ADM','Ad','Min','admin@example.test','2019-01-01',now(),'admin-user');`);
+    shared.db = t.db;
   }, 120_000);
 
   afterAll(async () => {
-    await shared.db?.$disconnect(); await client?.end(); await pg?.stop();
-    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }).catch(() => {});
+    await t?.stop();
   }, 120_000);
 
   it("saves a skill category on create and shows it in the list, the profile and the audit", async () => {
@@ -125,6 +107,6 @@ describe("employee skill category", () => {
   });
 
   it("the database refuses an unknown value written around the API", async () => {
-    await expect(client.query(`UPDATE "Employee" SET "skillCategory"='EXPERT' WHERE id='admin-emp'`)).rejects.toThrow(/skillCategory/);
+    await expect(client.query(`UPDATE Employee SET skillCategory='EXPERT' WHERE id='admin-emp'`)).rejects.toThrow(/skillCategory/);
   });
 });

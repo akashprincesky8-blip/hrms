@@ -7,16 +7,16 @@ npm ci
 npm run demo
 ```
 
-`scripts/demo.mjs` boots embedded PostgreSQL on port 55432, applies committed Prisma migrations, seeds a demo company, and starts Next.js on port 3000. Sign in with `admin@nypunhrms.dev / Admin@123`.
+`scripts/demo.mjs` needs a local MySQL 8.0.16+ server. It uses `DATABASE_URL` (default `mysql://root:root@127.0.0.1:3306/hrms_demo`), creates that one database if it is missing (`CREATE DATABASE IF NOT EXISTS`, utf8mb4; nothing else on the server is touched), applies committed Prisma migrations, seeds a demo company, and starts Next.js on port 3000. Sign in with `admin@nypunhrms.dev / Admin@123`.
 
-Stop with `Ctrl+C`. The database persists in `.embedded-pg/`; delete that ignored directory for a factory reset. The demo never installs dependencies at runtime, so run `npm ci` first.
+Stop with `Ctrl+C`. The data stays in the `hrms_demo` database; drop it for a factory reset (`DROP DATABASE hrms_demo;`). The Playwright suite uses its own `hrms_e2e` database, so it never wipes demo data. The demo never installs dependencies at runtime, so run `npm ci` first.
 
 ## 2. Docker Compose (self-hosted)
 
 Create a `.env` with a random secret, then start the stack:
 
 ```bash
-printf 'SESSION_SECRET=%s\nPOSTGRES_PASSWORD=%s\n' "$(openssl rand -base64 48)" "$(openssl rand -hex 24)" > .env
+printf 'SESSION_SECRET=%s\nMYSQL_PASSWORD=%s\nMYSQL_ROOT_PASSWORD=%s\n' "$(openssl rand -base64 48)" "$(openssl rand -hex 24)" "$(openssl rand -hex 24)" > .env
 docker compose up --build -d
 # Optional demo data for a throwaway evaluation stack only (never real data).
 # The container runs with NODE_ENV=production, so the seed refuses to run
@@ -24,32 +24,30 @@ docker compose up --build -d
 docker compose run --rm -e ALLOW_DEMO_SEED=true migrate npx prisma db seed
 ```
 
-The one-shot `migrate` service runs `prisma migrate deploy` before the application starts. The app runs as a non-root user on port 3000 and exposes `/api/health` for the Docker healthcheck. PostgreSQL data is stored in the `pgdata` volume.
+The one-shot `migrate` service runs `prisma migrate deploy` before the application starts. The app runs as a non-root user on port 3000 and exposes `/api/health` for the Docker healthcheck. MySQL 8.4 data is stored in the `mysqldata` volume; the `db` service runs with utf8mb4, UTC and `log_bin_trust_function_creators=1` (the migrations create triggers as the non-root `nupurhrms` user).
 
 ## 3. Managed Node host / Vercel
 
-1. Create PostgreSQL (Neon, Supabase, RDS, Cloud SQL, etc.).
-2. Set `DATABASE_URL` and a unique `SESSION_SECRET` of at least 32 characters.
+1. Create a MySQL 8.0.16+ database (MySQL / Percona Server 8.x, RDS / Aurora MySQL 3, Cloud SQL, etc.). 8.0.16 is the minimum: the integrity model relies on enforced CHECK constraints, functional (expression) indexes for the partial-unique business rules, `SELECT ... FOR SHARE` and triggers.
+   - Character set **utf8mb4** (the migrations create every table as utf8mb4 explicitly).
+   - The migration user needs CREATE, ALTER, INDEX, REFERENCES, TRIGGER, INSERT/UPDATE/DELETE/SELECT on the database. With binary logging on, creating triggers without SUPER also needs `log_bin_trust_function_creators=1`.
+   - `lower_case_table_names`: any value works (tables are PascalCase and all SQL uses the exact case), but don't change it on an existing server.
+   - Keep the default strict `sql_mode` (including `STRICT_TRANS_TABLES` and `ONLY_FULL_GROUP_BY`).
+2. Set `DATABASE_URL` (`mysql://user:password@host:3306/database`, password URL-encoded) and a unique `SESSION_SECRET` of at least 32 characters.
 3. Run `npx prisma migrate deploy` against the production database from a trusted release job.
 4. Build with `npm run build`; start with `npm start`.
 
-### Baseline an existing db-push installation
+### Moving from the PostgreSQL releases
 
-The repository now contains a baseline migration. A database previously created with `prisma db push` already has those objects, so mark the baseline as applied once before the first deploy:
-
-```bash
-DATABASE_URL='...' npx prisma migrate resolve --applied 20261208000000_init
-DATABASE_URL='...' npx prisma migrate deploy
-```
-
-Back up the database before baselining. New installations should only run `migrate deploy`.
+The migrations in `prisma/migrations/` are a fresh MySQL baseline; the PostgreSQL history is kept in `prisma/migrations-postgres-archive/` for reference and is never applied. A MySQL installation starts empty with `npx prisma migrate deploy`; existing PostgreSQL data has to be exported and imported separately (back up first, and verify payroll totals after the move).
 
 ## 4. Environment variables
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
-| `DATABASE_URL` | yes (non-Compose) | PostgreSQL connection string |
-| `POSTGRES_PASSWORD` | yes (Compose) | Postgres password; Compose refuses to start without it and interpolates it into `DATABASE_URL` |
+| `DATABASE_URL` | yes (non-Compose) | MySQL connection string, `mysql://user:password@host:3306/database` (MySQL 8.0.16+, utf8mb4) |
+| `MYSQL_PASSWORD`, `MYSQL_ROOT_PASSWORD` | yes (Compose) | MySQL passwords; Compose refuses to start without them and interpolates `MYSQL_PASSWORD` into `DATABASE_URL` (use URL-safe characters) |
+| `TEST_MYSQL_URL` | no (tests only) | MySQL server for the database-backed tests (default `mysql://root:root@127.0.0.1:3306`). Each suite creates and drops its own `hrms_t_*` database; nothing else is touched |
 | `SESSION_SECRET` | yes (anything outside `development`/`test`) | JWT key; production and any other explicit `NODE_ENV` refuse missing values, values shorter than 32 characters, and values published in this repository (the dev secret, the `.env.example` placeholder, the demo secret) or that look like placeholders (`replace-with…`, `change-me`, `example`). Only `next dev` and the unit suite may fall back to the built-in dev secret |
 | `TZ` | recommended (`UTC`) | Process timezone. Company calendar math uses `Company.timezone`, not this value |
 | `TRUST_PROXY_HEADERS` | no (`false`) | Set `true` only behind a proxy that strips client-supplied forwarding headers. Per-address throttles (terminal PIN, forgot-PIN slips, unknown kiosk keys) only run when this is `true`; otherwise every caller would share one bucket, so only per-account / per-code limits apply |
@@ -59,7 +57,7 @@ Back up the database before baselining. New installations should only run `migra
 | `TALLY_EDUCATION_MODE` | no (`false`) | `true` for unlicensed TallyPrime (Educational mode), which only accepts vouchers dated the 1st, 2nd or 31st: sales and payroll vouchers move to the nearest allowed day in the same month |
 | `TALLY_ALLOW_LOOPBACK` | no (`false` in production) | In production a Tally URL on localhost / 127.0.0.1 / ::1 is refused unless this is `true` or `TALLY_ENDPOINT` itself is a loopback URL; outside production loopback is allowed unless this is `false`. Link-local and cloud metadata addresses (169.254.0.0/16, fe80::/10) are always refused, and redirects from Tally are never followed |
 | `COMPANY_GSTIN`, `COMPANY_STATE_CODE`, `COMPANY_ADDRESS`, `COMPANY_BANK` | no | Billing identity fallbacks (`COMPANY_BANK` is the bank line printed on invoice PDFs) |
-| `DOCUMENT_KEY_HEX` | for documents/attachments | 64 hex characters (32 bytes) from a cryptographic generator. Encrypts employee documents and internal task attachments; back it up separately from PostgreSQL. Losing it makes those files unrecoverable |
+| `DOCUMENT_KEY_HEX` | for documents/attachments | 64 hex characters (32 bytes) from a cryptographic generator. Encrypts employee documents and internal task attachments; back it up separately from the database. Losing it makes those files unrecoverable |
 | `COMPLIANCE_REVIEWERS` | for Indian pay policies | Comma-separated Admin user IDs allowed to approve compensation schedules. Without it no schedule can be approved |
 | `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` | for push notifications | From `npx web-push generate-vapid-keys`; subject is a `mailto:` or `https:` contact. Keep the private key secret; changing the pair silently invalidates every existing device subscription (users re-enable from the sidebar). Without them push stays off and only the in-app bell is used. Push needs HTTPS |
 | `GRATUITY_ALLOW_240_DAYS` | no (`false`) | Opt-in jurisdiction-dependent service eligibility; requires compliance review (see below) |
@@ -70,7 +68,7 @@ Back up the database before baselining. New installations should only run `migra
 
 ## 5. Continuous integration
 
-`.github/workflows/ci.yml` is authoritative. It uses `npm ci`, audits dependencies, generates and validates Prisma, runs ESLint, strict TypeScript, Vitest once with the coverage gate, a migration drift check (`prisma migrate diff --exit-code` against a shadow database), the production build, and the Playwright E2E suite against that build. A separate job builds the Docker image. A failing E2E run uploads the Playwright report.
+`.github/workflows/ci.yml` is authoritative. It uses `npm ci`, audits dependencies, generates and validates Prisma, runs ESLint, strict TypeScript, Vitest once with the coverage gate (against a `mysql:8.4` service container), a migration drift check (`prisma migrate diff --exit-code` against a MySQL shadow database), the production build, and the Playwright E2E suite against that build. A separate job builds the Docker image. A failing E2E run uploads the Playwright report.
 
 ## 6. Production checklist
 

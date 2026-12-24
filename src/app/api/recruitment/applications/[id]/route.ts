@@ -4,6 +4,7 @@ import { ApiError, handle, issueMessage, jsonError } from "@/lib/api";
 import { writeAudit } from "@/lib/audit";
 import { OFFER_STATUS_LABELS, STAGES, applicationWhere, assertManage, duplicateCandidate, loadApplicationForUpdate, moveStage } from "@/lib/recruitment";
 import { applicationInclude, money, num, peopleNames, recruitmentSession, resumeUrlSchema, serializeApplication } from "../../_lib";
+import { lockKey } from "@/lib/db-lock";
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -58,7 +59,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
     if (current.stage === "HIRED") throw new ApiError(409, "A hired candidate's record is kept as it was; edit the employee instead");
     const email = d.email?.toLowerCase();
     if (email !== undefined || d.phone !== undefined) {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`opening-candidates:${current.openingId}`}))`;
+      await lockKey(tx, `opening-candidates:${current.openingId}`);
       const clash = await duplicateCandidate(tx, current.openingId, email ?? current.email, d.phone !== undefined ? d.phone : current.phone, id);
       if (clash) throw new ApiError(409, `${clash.candidateName} with this email or phone has already applied for this opening`);
     }

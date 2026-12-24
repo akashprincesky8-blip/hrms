@@ -52,7 +52,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
     if (!visible) return jsonError("Enrolment not found", 404);
     const endsOn = parseDateOnly(d.endsOn)!;
     const enrolment = await db.$transaction(async (tx) => {
-      const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "BenefitEnrolment" WHERE id = ${id} AND "companyId" = ${session.companyId} FOR UPDATE`;
+      const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM BenefitEnrolment WHERE id = ${id} AND companyId = ${session.companyId} FOR UPDATE`;
       if (!rows.length) throw new ApiError(404, "Enrolment not found");
       const before = await tx.benefitEnrolment.findUniqueOrThrow({ where: { id } });
       if (before.status !== "ACTIVE") throw new ApiError(409, "Only an active enrolment can be ended");

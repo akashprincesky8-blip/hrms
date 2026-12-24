@@ -4,6 +4,7 @@ import { ApiError, handle, requireAuth, jsonError, issueMessage } from "@/lib/ap
 import { writeAudit } from "@/lib/audit";
 import { requirePermission } from "@/lib/permissions";
 import type { Prisma } from "@prisma/client";
+import { lockKey } from "@/lib/db-lock";
 
 type Tx = Pick<Prisma.TransactionClient, "department" | "employee" | "location">;
 const MAX_DEPARTMENT_DEPTH = 100;
@@ -128,7 +129,7 @@ export const PATCH = handle(async (req: Request) => {
       if (!(await tx.department.count({ where }))) throw new ApiError(404, "Department not found");
       if (d.parentDepartmentId) {
         // Serialise tree edits in a company so two moves cannot form a loop together.
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`departments:${session.companyId}`}))`;
+        await lockKey(tx, `departments:${session.companyId}`);
       }
       await checkStructure(tx, session.companyId, d.id, d);
       await tx.department.update({ where: { id: d.id }, data: {

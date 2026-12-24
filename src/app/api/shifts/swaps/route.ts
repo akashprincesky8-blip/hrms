@@ -100,7 +100,7 @@ export const POST = handle(async (req: Request) => {
   const { mine, theirs } = await swappableDays(db, session.companyId, requester, target, date);
 
   const swap = await db.$transaction(async (tx) => {
-    for (const id of [requester.id, target.id].sort()) await tx.$queryRaw`SELECT id FROM "Employee" WHERE id = ${id} AND "companyId" = ${session.companyId} FOR UPDATE`;
+    for (const id of [requester.id, target.id].sort()) await tx.$queryRaw`SELECT id FROM Employee WHERE id = ${id} AND companyId = ${session.companyId} FOR UPDATE`;
     const open = await tx.shiftSwapRequest.count({
       where: { companyId: session.companyId, date, status: "PENDING", OR: [{ requesterId: { in: [requester.id, target.id] } }, { targetId: { in: [requester.id, target.id] } }] },
     });

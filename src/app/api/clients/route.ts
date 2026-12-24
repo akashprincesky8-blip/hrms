@@ -17,7 +17,7 @@ export const GET = handle(async (req: Request) => {
     where: {
       companyId: session.companyId,
       ...(type === "CUSTOMER" || type === "VENDOR" ? { type } : {}),
-      ...(search ? { OR: [{ name: { contains: search, mode: "insensitive" } }, { code: { contains: search, mode: "insensitive" } }] } : {}),
+      ...(search ? { OR: [{ name: { contains: search } }, { code: { contains: search } }] } : {}),
     },
     orderBy: { code: "asc" },
     take: 500,

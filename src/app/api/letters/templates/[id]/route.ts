@@ -36,7 +36,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Check the template"));
   const d = parsed.data;
   const updated = await db.$transaction(async (tx) => {
-    const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "LetterTemplate" WHERE id = ${id} AND "companyId" = ${session.companyId} FOR UPDATE`;
+    const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM LetterTemplate WHERE id = ${id} AND companyId = ${session.companyId} FOR UPDATE`;
     if (!rows.length) return null;
     const current = await tx.letterTemplate.findUniqueOrThrow({ where: { id } });
     const contentChanged = (d.subject !== undefined && d.subject !== current.subject) || (d.body !== undefined && d.body !== current.body);

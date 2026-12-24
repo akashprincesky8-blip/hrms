@@ -250,7 +250,7 @@ export async function exitEmployee(tx: ExitClient, input: {
   companyId: string; actor: Actor; employeeId: string; lastDay: Date;
   reason?: string | null; lifecycle?: Lifecycle; auditMeta?: Record<string, unknown>;
 }) {
-  await tx.$queryRaw`SELECT id FROM "Employee" WHERE id = ${input.employeeId} FOR UPDATE`;
+  await tx.$queryRaw`SELECT id FROM Employee WHERE id = ${input.employeeId} FOR UPDATE`;
   const employee = await tx.employee.findFirst({ where: { id: input.employeeId, companyId: input.companyId }, include: { user: true } });
   if (!employee) throw new ApiError(404, "Employee not found");
   if (employee.status === "EXITED") throw new ApiError(400, "This employee has already exited");

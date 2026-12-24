@@ -1,8 +1,11 @@
-import { Prisma } from "@prisma/client";
+import { isRetryableTxError } from "./errors";
 
 /**
- * Retry a short Serializable/RepeatableRead transaction a few times when
- * PostgreSQL reports a serialization failure or deadlock (Prisma P2034).
+ * Retry a short Serializable/RepeatableRead transaction a few times when MySQL
+ * reports a deadlock (1213) or lock wait timeout (1205). Prisma surfaces these
+ * as P2034 (write conflict / deadlock), as a raw-query P2010 with
+ * meta.code "1213" / "1205", or as an unclassified error whose message carries
+ * the MySQL code; all of them are retried.
  * Only wrap work that is safe to re-run from scratch: the callback must
  * re-read everything it needs inside the transaction.
  */
@@ -11,8 +14,7 @@ export async function withTxRetry<T>(run: () => Promise<T>, attempts = 3): Promi
     try {
       return await run();
     } catch (error) {
-      const retryable = error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2034";
-      if (!retryable || attempt >= attempts) throw error;
+      if (!isRetryableTxError(error) || attempt >= attempts) throw error;
       await new Promise((resolve) => setTimeout(resolve, 25 * attempt + Math.floor(Math.random() * 50)));
     }
   }

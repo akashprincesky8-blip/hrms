@@ -1,5 +1,6 @@
 import type { ApprovalRequest, DisciplinaryAction, DisciplinaryCase, DisciplinaryEvent, DisciplinaryStatus, Prisma, Role } from "@prisma/client";
 import { db } from "./db";
+import { lockKey } from "./db-lock";
 import { ApiError } from "./errors";
 import { writeAudit } from "./audit";
 import { approverUserIds, notifyEmployee, notifyUsers, personName } from "./notify";
@@ -324,7 +325,7 @@ export function presentCase(kase: CaseRow, access: Exclude<CaseAccess, "NONE">, 
 // ---------- Writes ----------
 
 async function lockCase(tx: Tx, id: string, companyId: string): Promise<CaseRow> {
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "DisciplinaryCase" WHERE id = ${id} AND "companyId" = ${companyId} FOR UPDATE`;
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM DisciplinaryCase WHERE id = ${id} AND companyId = ${companyId} FOR UPDATE`;
   if (!rows.length) throw new ApiError(404, "Case not found");
   return tx.disciplinaryCase.findUniqueOrThrow({ where: { id }, include: caseInclude });
 }
@@ -332,7 +333,7 @@ async function lockCase(tx: Tx, id: string, companyId: string): Promise<CaseRow>
 /** Next case number like "DC/2026/0007", unique per company. */
 export async function nextCaseNo(tx: Tx, companyId: string, on: Date): Promise<string> {
   const prefix = `DC/${on.getUTCFullYear()}/`;
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`disciplinary:${companyId}:${prefix}`}))`;
+  await lockKey(tx, `disciplinary:${companyId}:${prefix}`);
   const count = await tx.disciplinaryCase.count({ where: { companyId, caseNo: { startsWith: prefix } } });
   return `${prefix}${String(count + 1).padStart(4, "0")}`;
 }

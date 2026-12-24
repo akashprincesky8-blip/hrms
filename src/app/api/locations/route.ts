@@ -75,7 +75,7 @@ async function plantData(tx: Tx, companyId: string, existing: { id: string; head
   if (d.code !== undefined) {
     const code = blank(d.code);
     if (code) {
-      const clash = await tx.location.findFirst({ where: { companyId, code: { equals: code, mode: "insensitive" }, ...(existing ? { id: { not: existing.id } } : {}) }, select: { id: true } });
+      const clash = await tx.location.findFirst({ where: { companyId, code: { equals: code }, ...(existing ? { id: { not: existing.id } } : {}) }, select: { id: true } });
       if (clash) throw new ApiError(409, `Plant code ${code} is already used by another location`);
     }
     data.code = code;

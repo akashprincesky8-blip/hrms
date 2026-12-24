@@ -265,7 +265,7 @@ export async function lockBalanceRow(tx: Tx, employeeId: string, leaveTypeId: st
       row = await tx.leaveBalance.findUniqueOrThrow({ where: { employeeId_leaveTypeId_year: { employeeId, leaveTypeId, year } } });
     }
   }
-  await tx.$queryRaw`SELECT id FROM "LeaveBalance" WHERE id = ${row.id} FOR UPDATE`;
+  await tx.$queryRaw`SELECT id FROM LeaveBalance WHERE id = ${row.id} FOR UPDATE`;
   return tx.leaveBalance.findUniqueOrThrow({ where: { id: row.id } });
 }
 

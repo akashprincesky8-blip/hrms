@@ -30,9 +30,9 @@ export default registerJob({
     const zone = company?.timezone && isValidTimeZone(company.timezone) ? company.timezone : "Asia/Kolkata";
     const today = dateOnlyInTimeZone(now, zone);
     const due = await db.$queryRaw<{ employeeId: string; leaveTypeId: string }[]>`
-      SELECT DISTINCT "employeeId", "leaveTypeId" FROM "CompOffCredit"
-      WHERE "companyId" = ${companyId!} AND "expiresOn" IS NOT NULL AND "expiresOn" < ${today}
-        AND days - "usedDays" - "expiredDays" > 0`;
+      SELECT DISTINCT employeeId, leaveTypeId FROM CompOffCredit
+      WHERE companyId = ${companyId!} AND expiresOn IS NOT NULL AND expiresOn < ${today}
+        AND days - usedDays - expiredDays > 0`;
     let lapsedDays = 0, credits = 0, employees = 0;
     for (const pair of due) {
       const result = await db.$transaction(async (tx) => {

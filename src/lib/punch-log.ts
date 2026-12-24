@@ -497,7 +497,7 @@ async function processOne(companyId: string, id: string, settings: ResolvedSetti
     if (!log || log.status !== "PENDING" || !log.employeeId) {
       return { status: log?.status ?? "ERROR", attendanceId: log?.attendanceId ?? null, error: log?.error ?? null };
     }
-    await tx.$queryRaw`SELECT id FROM "Employee" WHERE id=${log.employeeId} AND "companyId"=${companyId} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM Employee WHERE id=${log.employeeId} AND companyId=${companyId} FOR UPDATE`;
     const employee = await tx.employee.findFirst({ where: { id: log.employeeId, companyId }, select: { status: true } });
     if (!employee || !["ACTIVE", "ON_LEAVE"].includes(employee.status)) throw new ApiError(409, INACTIVE_MESSAGE);
     const attendanceId = await applyPunchToDay(tx, {

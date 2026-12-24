@@ -51,7 +51,7 @@ export const POST = handle(async (req) => {
   const d = parsed.data;
   const structure = await db.$transaction(async (tx) => {
     await lockStructures(tx, session.companyId);
-    if (await tx.salaryStructure.findFirst({ where: { companyId: session.companyId, name: { equals: d.name, mode: "insensitive" } }, select: { id: true } })) {
+    if (await tx.salaryStructure.findFirst({ where: { companyId: session.companyId, name: { equals: d.name } }, select: { id: true } })) {
       throw new ApiError(409, "A structure with that name already exists");
     }
     // The first structure of a company becomes its default.
@@ -81,7 +81,7 @@ export const PATCH = handle(async (req) => {
     const existing = await tx.salaryStructure.findFirst({ where: { id, companyId: session.companyId } });
     if (!existing) throw new ApiError(404, "Salary structure not found");
     if (d.name && d.name.toLowerCase() !== existing.name.toLowerCase()
-      && await tx.salaryStructure.findFirst({ where: { companyId: session.companyId, id: { not: id }, name: { equals: d.name, mode: "insensitive" } }, select: { id: true } })) {
+      && await tx.salaryStructure.findFirst({ where: { companyId: session.companyId, id: { not: id }, name: { equals: d.name } }, select: { id: true } })) {
       throw new ApiError(409, "A structure with that name already exists");
     }
     const active = d.isActive ?? existing.isActive;

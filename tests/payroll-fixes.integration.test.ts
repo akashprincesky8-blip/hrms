@@ -1,12 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
-import { PrismaPg } from "@prisma/adapter-pg";
-import EmbeddedPostgres from "embedded-postgres";
-import { createRequire } from "node:module";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:net";
+import { startTestDb, type TestDb, type SqlClient } from "./helpers/test-db";
 
 const shared = vi.hoisted(() => ({ db: null as unknown as PrismaClient, role: "ADMIN", sub: "u", employeeId: "actor" }));
 vi.mock("@/lib/db", () => ({ get db() { return shared.db; } }));
@@ -29,30 +23,19 @@ const d = (day: string) => new Date(day);
 // recalculating an unapproved run, recovering missed advance dues, and F&F
 // for UI-created employees (no EmployeeSalary), one per tenure, negative nets.
 describe("payroll and settlement audit fixes", () => {
-  let pg: EmbeddedPostgres;
-  let dir: string;
-  let client: ReturnType<EmbeddedPostgres["getPgClient"]>;
+  let t: TestDb;
+  let client: SqlClient;
   let runId = "";
 
   beforeAll(async () => {
-    const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as { port: number }).port;
-    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-    dir = await mkdtemp(join(tmpdir(), "hrms-payroll-fixes-"));
-    pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: true, autoRehydrateSymlinks: true, onLog: () => {}, onError: () => {} });
-    await pg.initialise(); await pg.start();
-    client = pg.getPgClient(); await client.connect();
-    const root = join(process.cwd(), "prisma/migrations");
-    for (const name of (await readdir(root)).filter((n) => /^\d/.test(n)).sort()) await client.query(await readFile(join(root, name, "migration.sql"), "utf8"));
-    await client.query(`INSERT INTO "Company" (id,name,code,"updatedAt") VALUES ('c','Company','C',now());
-      INSERT INTO "Employee" (id,"companyId","employeeCode","firstName","lastName",email,"dateOfJoining","baseSalary",status,"dateOfLeaving","updatedAt") VALUES
+    t = await startTestDb("payroll-fixes");
+    client = await t.connect();
+    await client.query(`INSERT INTO Company (id,name,code,updatedAt) VALUES ('c','Company','C',now());
+      INSERT INTO Employee (id,companyId,employeeCode,firstName,lastName,email,dateOfJoining,baseSalary,status,dateOfLeaving,updatedAt) VALUES
         ('a','c','A','Leaver','One','a@example.test','2015-01-01',26000,'EXITED','2024-03-31',now()),
         ('b','c','B','Borrower','Two','b@example.test','2020-01-01',20000,'ACTIVE',NULL,now()),
         ('r','c','R','Receiver','Three','r@example.test','2020-01-01',20000,'ACTIVE',NULL,now());`);
-    const require = createRequire(import.meta.url);
-    const generated = require(join(process.cwd(), "node_modules/.prisma/route-test-client")) as { PrismaClient: new (options: unknown) => PrismaClient };
-    shared.db = new generated.PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:test@localhost:${port}/postgres` }) });
+    shared.db = t.db;
     const db = shared.db;
     // Inputs recorded before payroll: one worked day with overtime, one manual absence.
     await db.attendanceRecord.create({ data: { id: "worked", companyId: "c", employeeId: "a", date: d("2024-03-05"), status: "PRESENT", workedMinutes: 600, checkInAt: d("2024-03-05T03:30:00Z"), checkOutAt: d("2024-03-05T13:30:00Z") } });
@@ -74,8 +57,7 @@ describe("payroll and settlement audit fixes", () => {
   }, 180_000);
 
   afterAll(async () => {
-    await shared.db?.$disconnect(); await client?.end(); await pg?.stop();
-    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }).catch(() => {});
+    await t?.stop();
   }, 120_000);
 
   const calculate = async () => {
@@ -124,6 +106,35 @@ describe("payroll and settlement audit fixes", () => {
     const again = await calculate();
     runId = again.id;
     expect(await dueRuns()).toMatchObject({ "due-feb": again.id, "due-mar": again.id });
+  });
+
+  it("discards and recalculates while guarded writers hit the same month, without deadlocks", async () => {
+    // Guarded writers hold the period key shared and read PayrollRun FOR SHARE
+    // (period-guard triggers); discard and the final payroll transaction take
+    // the period key before the run row, so neither side can deadlock: each
+    // writer is either blocked by the guard or commits before/after payroll.
+    const writers = (label: string) => Array.from({ length: 4 }, (_, i) => shared.db.$transaction(async (tx) => {
+      await tx.attendanceRecord.update({ where: { id: "worked" }, data: { notes: `${label} ${i}` } });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      return "written";
+    }).catch((error: Error) => {
+      if (String(error.message).includes("HRMS_PAYROLL_PERIOD_LOCKED")) return "blocked";
+      throw error;
+    }));
+    shared.role = "HR"; shared.sub = "u";
+    const [discard, ...outcomes] = await Promise.all([
+      call(deleteRun, send("DELETE", `/api/payroll/run?id=${runId}`, { reason: "Concurrent discard check" })),
+      ...writers("during discard"),
+    ]);
+    expect(discard.status, await discard.clone().text()).toBe(200);
+    for (const outcome of outcomes) expect(["written", "blocked"]).toContain(outcome);
+    expect(await shared.db.payrollRun.findUnique({ where: { id: runId } })).toBeNull();
+    const [again, ...during] = await Promise.all([calculate(), ...writers("during calculation")]);
+    for (const outcome of during) expect(["written", "blocked"]).toContain(outcome);
+    runId = again.id;
+    expect(await shared.db.payslip.count({ where: { payrollRunId: runId } })).toBe(3);
+    // The calculated month is guarded again.
+    expect(await Promise.all(writers("after calculation"))).toEqual(["blocked", "blocked", "blocked", "blocked"]);
   });
 
   it("keeps approved runs immutable", async () => {

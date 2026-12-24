@@ -227,7 +227,7 @@ async function terminalScope(req: Request, companyCode?: string): Promise<{ comp
   }
   let codeCompany: string | null = null;
   if (companyCode) {
-    const company = await db.company.findFirst({ where: { code: { equals: companyCode.trim(), mode: "insensitive" } }, select: { id: true } });
+    const company = await db.company.findFirst({ where: { code: { equals: companyCode.trim() } }, select: { id: true } });
     if (!company) return { companyId: null, deviceId, none: true };
     codeCompany = company.id;
   }

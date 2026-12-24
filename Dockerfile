@@ -9,7 +9,8 @@ FROM base AS builder
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
-ENV DATABASE_URL="postgresql://build:build@localhost:5432/build"
+# Never connected to during the build; Prisma only needs a URL of the right kind.
+ENV DATABASE_URL="mysql://build:build@localhost:3306/build"
 ENV SESSION_SECRET="build-only-secret-at-least-32-characters"
 ENV TZ=UTC
 # `npm run build` runs prisma generate itself.

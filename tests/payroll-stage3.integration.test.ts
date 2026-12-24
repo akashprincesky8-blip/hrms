@@ -1,15 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
-import { PrismaPg } from "@prisma/adapter-pg";
-import EmbeddedPostgres from "embedded-postgres";
-import { createRequire } from "node:module";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:net";
 import { computePayroll, ptFromSlabs, DEFAULT_PAYROLL_RULES } from "../src/lib/rules";
 import { professionalTax, ptPayload } from "../src/lib/statutory-rules";
 import { earlierPeriodMonths } from "../src/lib/payroll/statutory";
+import { startTestDb, type TestDb, type SqlClient } from "./helpers/test-db";
 
 const shared = vi.hoisted(() => ({ db: null as unknown as PrismaClient, role: "HR", sub: "u" }));
 vi.mock("@/lib/db", () => ({ get db() { return shared.db; } }));
@@ -82,27 +76,18 @@ describe("PT slab lookup matches the statutory helper", () => {
 // their linkage, salary holds at payment, TDS from a declaration, and exact
 // reversal on discard.
 describe("payroll engine stage 3", () => {
-  let pg: EmbeddedPostgres;
-  let dir: string;
-  let client: ReturnType<EmbeddedPostgres["getPgClient"]>;
+  let t: TestDb;
+  let client: SqlClient;
   let runId = "";
   const slips = new Map<string, { id: string; json: Slip }>();
 
   beforeAll(async () => {
-    const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as { port: number }).port;
-    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-    dir = await mkdtemp(join(tmpdir(), "hrms-payroll-stage3-"));
-    pg = new EmbeddedPostgres({ databaseDir: join(dir, "db"), user: "postgres", password: "test", port, persistent: true, autoRehydrateSymlinks: true, onLog: () => {}, onError: () => {} });
-    await pg.initialise(); await pg.start();
-    client = pg.getPgClient(); await client.connect();
-    const root = join(process.cwd(), "prisma/migrations");
-    for (const name of (await readdir(root)).filter((n) => /^\d/.test(n)).sort()) await client.query(await readFile(join(root, name, "migration.sql"), "utf8"));
-    await client.query(`INSERT INTO "Company" (id,name,code,"updatedAt") VALUES ('c','Company','C',now());
-      INSERT INTO "Location" (id,"companyId",name,state) VALUES ('mh','c','Pune plant','MH'),('ka','c','Bengaluru plant','KA');
-      INSERT INTO "ShiftType" (id,"companyId",name,code,"startTime","endTime") VALUES ('s1','c','General','GEN','09:00','18:00');
-      INSERT INTO "Employee" (id,"companyId","employeeCode","firstName","lastName",email,"dateOfJoining","baseSalary","locationId",gender,"updatedAt") VALUES
+    t = await startTestDb("payroll-stage3");
+    client = await t.connect();
+    await client.query(`INSERT INTO Company (id,name,code,updatedAt) VALUES ('c','Company','C',now());
+      INSERT INTO Location (id,companyId,name,state) VALUES ('mh','c','Pune plant','MH'),('ka','c','Bengaluru plant','KA');
+      INSERT INTO ShiftType (id,companyId,name,code,startTime,endTime) VALUES ('s1','c','General','GEN','09:00','18:00');
+      INSERT INTO Employee (id,companyId,employeeCode,firstName,lastName,email,dateOfJoining,baseSalary,locationId,gender,updatedAt) VALUES
         ('e1','c','E1','Rota','One','e1@example.test','2020-01-01',20000,'ka','MALE',now()),
         ('e2','c','E2','Pune','Two','e2@example.test','2020-01-01',20000,'mh','MALE',now()),
         ('e3','c','E3','Held','Three','e3@example.test','2020-01-01',20000,'ka','MALE',now()),
@@ -110,9 +95,7 @@ describe("payroll engine stage 3", () => {
         ('e5','c','E5','Esi','Five','e5@example.test','2020-01-01',25000,'ka','MALE',now()),
         ('e6','c','E6','Tax','Six','e6@example.test','2020-01-01',150000,'ka','MALE',now()),
         ('e7','c','E7','Old','Seven','e7@example.test','2020-01-01',20000,'ka','MALE',now());`);
-    const require = createRequire(import.meta.url);
-    const generated = require(join(process.cwd(), "node_modules/.prisma/route-test-client")) as { PrismaClient: new (options: unknown) => PrismaClient };
-    shared.db = new generated.PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:test@localhost:${port}/postgres` }) });
+    shared.db = t.db;
     const db = shared.db;
 
     // Everyone but e1 is present every day of June (480 minutes; 600 with OT).
@@ -179,8 +162,7 @@ describe("payroll engine stage 3", () => {
   }, 180_000);
 
   afterAll(async () => {
-    await shared.db?.$disconnect(); await client?.end(); await pg?.stop();
-    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }).catch(() => {});
+    await t?.stop();
   }, 120_000);
 
   const calculate = async () => {

@@ -6,6 +6,7 @@ import { permissionScope, scopeAtLeast } from "./permissions";
 import { plantIdsFor, scopedEmployeeWhere } from "./plant-scope";
 import { dateOnlySchema } from "./validation";
 import { parseDateOnly } from "./utils";
+import { lockKey } from "./db-lock";
 
 /**
  * Safety incident register: near misses, injuries, property damage and
@@ -145,12 +146,12 @@ export function nextIncidentNo(prefix: string, existing: (string | null)[]): str
   return `${prefix}${String(max + 1).padStart(4, "0")}`;
 }
 
-type Tx = Pick<Prisma.TransactionClient, "$executeRaw" | "safetyIncident">;
+type Tx = Pick<Prisma.TransactionClient, "$executeRaw" | "$executeRawUnsafe" | "$queryRaw" | "safetyIncident">;
 
 /** Allocate "INC/YYYY/NNNN", unique per company; serialised by an advisory lock held to the end of the transaction. */
 export async function allocateIncidentNo(tx: Tx, companyId: string, on: Date): Promise<string> {
   const prefix = incidentPrefix(on.getUTCFullYear());
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`safety-incident:${companyId}:${prefix}`}))`;
+  await lockKey(tx, `safety-incident:${companyId}:${prefix}`);
   const rows = await tx.safetyIncident.findMany({ where: { companyId, incidentNo: { startsWith: prefix } }, select: { incidentNo: true } });
   return nextIncidentNo(prefix, rows.map((row) => row.incidentNo));
 }
@@ -305,7 +306,7 @@ export async function employeesInScope(session: SafetySession, scope: Permission
         { companyId: session.companyId, status: { not: "EXITED" } },
         filter.id ? { id: filter.id } : {},
         scope === "OWN" ? (session.employeeId ? { id: session.employeeId } : { id: { in: [] } }) : await scopedEmployeeWhere(session, scope),
-        q ? { OR: [{ firstName: { contains: q, mode: "insensitive" } }, { lastName: { contains: q, mode: "insensitive" } }, { employeeCode: { contains: q, mode: "insensitive" } }] } : {},
+        q ? { OR: [{ firstName: { contains: q } }, { lastName: { contains: q } }, { employeeCode: { contains: q } }] } : {},
       ],
     },
     select: { id: true, employeeCode: true, firstName: true, lastName: true, location: { select: { name: true } } },

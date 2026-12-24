@@ -38,7 +38,7 @@ async function manageable(session: Session, form: Pick<Form16, "employeeId">) {
 }
 
 async function lockForm(tx: Prisma.TransactionClient, companyId: string, id: string) {
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "Form16" WHERE id = ${id} AND "companyId" = ${companyId} FOR UPDATE`;
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM Form16 WHERE id = ${id} AND companyId = ${companyId} FOR UPDATE`;
   if (!rows.length) throw new ApiError(404, "Form 16 not found");
   return tx.form16.findUniqueOrThrow({ where: { id }, include: { employee: { select: { id: true, employeeCode: true, firstName: true, lastName: true } } } });
 }

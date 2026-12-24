@@ -20,7 +20,7 @@ export const GET = handle(async (req) => {
   if (desk) reach.push(desk.plants ? { locationId: { in: desk.plants } } : {});
   if (!reach.length) return Response.json({ hosts: [] });
   const search: Prisma.EmployeeWhereInput = q
-    ? { OR: [{ firstName: { contains: q, mode: "insensitive" } }, { lastName: { contains: q, mode: "insensitive" } }, { employeeCode: { contains: q, mode: "insensitive" } }] }
+    ? { OR: [{ firstName: { contains: q } }, { lastName: { contains: q } }, { employeeCode: { contains: q } }] }
     : {};
   const rows = await db.employee.findMany({
     where: { AND: [{ companyId: session.companyId, status: { not: "EXITED" } }, { OR: reach }, search] },

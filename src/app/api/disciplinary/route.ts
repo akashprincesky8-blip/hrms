@@ -26,8 +26,8 @@ export const GET = handle(async (req) => {
     ...(status ? { status: status as DisciplinaryStatus } : {}),
     ...(employeeId ? { employeeId } : {}),
     ...(q ? { OR: [
-      { caseNo: { contains: q, mode: "insensitive" } },
-      { employee: { OR: [{ firstName: { contains: q, mode: "insensitive" } }, { lastName: { contains: q, mode: "insensitive" } }, { employeeCode: { contains: q, mode: "insensitive" } }] } },
+      { caseNo: { contains: q } },
+      { employee: { OR: [{ firstName: { contains: q } }, { lastName: { contains: q } }, { employeeCode: { contains: q } }] } },
     ] } : {}),
   };
   const access = await visibleCaseIds(session, where);

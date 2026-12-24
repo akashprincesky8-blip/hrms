@@ -16,12 +16,15 @@ export function demoSeedRefusal(env: { DATABASE_URL?: string; ALLOW_DEMO_SEED?: 
   } catch {
     return "DATABASE_URL is not a valid URL.";
   }
-  // A socket directory (?host=/var/run/postgresql) is local; any other
-  // ?host= override points somewhere else and is judged like the URL host.
-  const override = (() => {
-    try { return new URL(raw).searchParams.get("host"); } catch { return null; }
+  // A Unix socket (mysql://...?socket=/var/run/mysqld/mysqld.sock, or a
+  // socket directory in ?host=/...) is on this machine; any other ?host=
+  // override points somewhere else and is judged like the URL host.
+  const params = (() => {
+    try { return new URL(raw).searchParams; } catch { return new URLSearchParams(); }
   })();
+  const override = params.get("host");
   if (override) host = override.startsWith("/") ? "localhost" : override.toLowerCase();
+  if (params.get("socket")?.startsWith("/") && !override) host = "localhost";
   if (LOCAL_HOSTS.has(host)) return null;
   return `Refusing to seed demo data (known passwords) into the database at "${host}". ` +
     "The demo seed only runs against localhost / 127.0.0.1 / ::1. " +

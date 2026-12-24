@@ -18,7 +18,7 @@ type Tx = Prisma.TransactionClient;
 
 async function lockEnrolment(tx: Tx, request: ApprovalRequest): Promise<BenefitEnrolment & { plan: { name: string } }> {
   if (request.entityType !== BENEFIT_ENTITY) throw new ApiError(400, "This approval is not a benefit enrolment");
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "BenefitEnrolment" WHERE id = ${request.entityId} AND "companyId" = ${request.companyId} FOR UPDATE`;
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM BenefitEnrolment WHERE id = ${request.entityId} AND companyId = ${request.companyId} FOR UPDATE`;
   if (!rows.length) throw new ApiError(404, "Benefit enrolment not found");
   return tx.benefitEnrolment.findUniqueOrThrow({ where: { id: request.entityId }, include: { plan: { select: { name: true } } } });
 }

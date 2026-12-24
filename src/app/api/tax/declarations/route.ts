@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { Prisma, type TaxDeclaration } from "@prisma/client";
 import { db } from "@/lib/db";
+import { lockKey } from "@/lib/db-lock";
 import { ApiError, handle, jsonError, requireAuth } from "@/lib/api";
 import { writeAudit } from "@/lib/audit";
 import { notifyEmployee, notifyRequestApprovers, personName } from "@/lib/notify";
@@ -50,7 +51,7 @@ function shape(d: TaxDeclaration) {
 
 /** Lock one declaration row of this company for a status change. */
 async function lockDeclaration(tx: Prisma.TransactionClient, companyId: string, id: string) {
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "TaxDeclaration" WHERE id = ${id} AND "companyId" = ${companyId} FOR UPDATE`;
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM TaxDeclaration WHERE id = ${id} AND companyId = ${companyId} FOR UPDATE`;
   if (!rows.length) throw new ApiError(404, "Declaration not found");
   return tx.taxDeclaration.findUniqueOrThrow({ where: { id }, include: { employee: { select: { id: true, firstName: true, lastName: true, employeeCode: true } } } });
 }
@@ -177,7 +178,7 @@ export const PUT = handle(async (req) => {
     : null;
 
   const saved = await db.$transaction(async (tx) => {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`tax-declaration:${employee.id}:${fy}`}))`;
+    await lockKey(tx, `tax-declaration:${employee.id}:${fy}`);
     const before = await tx.taxDeclaration.findUnique({ where: { employeeId_fy: { employeeId: employee.id, fy } } });
     if (before && !(EDITABLE as readonly string[]).includes(before.status)) {
       throw new ApiError(409, before.status === "VERIFIED" ? "Your declaration is verified; ask HR to reopen it to change it (including the regime)" : "Your declaration is submitted; ask HR to send it back to change it");
