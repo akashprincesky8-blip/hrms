@@ -116,11 +116,12 @@ test.describe("PWA: offline outbox (employee)", () => {
   });
 
   test("signing out wipes this device's offline data", async ({ browser }) => {
-    // A throwaway session: logging out must not end the shared worker session.
+    // A different employee: signing out revokes every session of that user,
+    // and the shared worker1 session is reused by other specs.
     const context = await browser.newContext({ storageState: undefined });
     const page = await context.newPage();
     await page.goto("/login");
-    await page.getByLabel("Email", { exact: true }).fill("worker1@nypunhrms.dev");
+    await page.getByLabel("Email", { exact: true }).fill("deepak.nair@nypunhrms.dev");
     await page.getByLabel("Password", { exact: true }).fill("Worker@123");
     await page.getByRole("button", { name: /sign in/i }).click();
     await page.waitForURL(/dashboard/);

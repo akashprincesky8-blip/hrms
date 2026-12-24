@@ -3,7 +3,7 @@ import { expect, test } from "@playwright/test";
 // This spec exercises the login flow itself, so it runs WITHOUT a session.
 test.use({ storageState: { cookies: [], origins: [] } });
 
-import { ADMIN, login, logout } from "./helpers";
+import { ADMIN, HR, login, logout } from "./helpers";
 
 test.describe("Authentication", () => {
   test("protected pages redirect to login when signed out", async ({ page }) => {
@@ -37,8 +37,11 @@ test.describe("Authentication", () => {
     await expect(page).toHaveURL(/login/);
   });
 
-  test("admin signs in, sees the dashboard, and signs out", async ({ page }) => {
-    await login(page);
+  // Signing out revokes every session of that user (tokenVersion bump), so the
+  // sign-out tests use HR: the saved admin/worker sessions other specs reuse
+  // must stay valid.
+  test("a user signs in, sees the dashboard, and signs out", async ({ page }) => {
+    await login(page, HR);
     await expect(page.getByText("Nypun HRMS").first()).toBeVisible();
     // dashboard KPI cards are rendered
     await expect(page.locator("main")).toContainText(/employee|attendance|present/i);
@@ -47,7 +50,7 @@ test.describe("Authentication", () => {
   });
 
   test("signed-in users hitting /login are bounced to the dashboard", async ({ page }) => {
-    await login(page);
+    await login(page, HR);
     await page.goto("/login");
     await expect(page).toHaveURL(/dashboard/);
     await logout(page);
