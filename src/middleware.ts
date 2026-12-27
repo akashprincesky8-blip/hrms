@@ -15,6 +15,8 @@ const PAGE_ROLES: [prefix: string, roles: string[]][] = [
   // attendance.correct and devices.manage default to ADMIN/HR (src/lib/permissions.ts).
   ["/attendance/corrections", ["ADMIN", "HR"]],
   ["/attendance/devices", ["ADMIN", "HR"]],
+  // Lock work is HR's (prepare), the department's (verify) and the admin's (approve).
+  ["/attendance/lock", ["ADMIN", "HR", "MANAGER"]],
   ["/settlements", ["ADMIN", "HR"]],
   ["/compensation", ["ADMIN", "HR"]],
   ["/payroll/structures", ["ADMIN", "HR"]],

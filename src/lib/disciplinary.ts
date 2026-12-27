@@ -8,7 +8,7 @@ import { companyToday, readSteps, startApproval } from "./approvals";
 import { permissionScope } from "./permissions";
 import { scopedEmployeeWhere } from "./plant-scope";
 import { addCalendarDays } from "./utils";
-import { employeeLetterVars, issueLetter, letterGaps, resolveLetterTemplate, type LetterKind, type LetterVars } from "./letters";
+import { assertLetterFillable, employeeLetterVars, issueLetter, letterDate, resolveLetterTemplate, type LetterKind, type LetterVars } from "./letters";
 
 /**
  * Disciplinary cases (misconduct, show-cause, enquiry, decision, appeal).
@@ -347,13 +347,18 @@ const latestNote = (kase: CaseRow, kind: string) => chronological(kase.events).f
 async function caseLetterVars(tx: Tx, kase: CaseRow): Promise<LetterVars> {
   return {
     ...(await employeeLetterVars(tx, kase.companyId, kase.employeeId)),
-    caseNo: kase.caseNo, category: kase.category, incidentDate: iso(kase.incidentDate),
+    caseNo: kase.caseNo, category: kase.category, incidentDate: letterDate(kase.incidentDate),
     allegation: latestNote(kase, "SHOW_CAUSE") ?? kase.description,
   };
 }
 
 function termVars(action: DisciplinaryAction, terms: { actionFrom: Date | null; actionTo: Date | null; fineAmount: Prisma.Decimal | number | null }): LetterVars {
-  return { action: ACTION_LABELS[action], actionFrom: iso(terms.actionFrom) ?? "N/A", actionTo: iso(terms.actionTo) ?? "N/A", fineAmount: money(terms.fineAmount) ?? "N/A" };
+  const fine = money(terms.fineAmount);
+  return {
+    action: ACTION_LABELS[action], actionFrom: letterDate(terms.actionFrom) ?? "N/A", actionTo: letterDate(terms.actionTo) ?? "N/A", fineAmount: fine ?? "N/A",
+    // "Fine: N/A" in a warning read oddly: the fine is named only when there is one.
+    actionSummary: action === "FINE" && fine ? `${ACTION_LABELS[action]} of INR ${fine}` : ACTION_LABELS[action],
+  };
 }
 
 function assertWorking(kase: CaseRow) {
@@ -401,7 +406,8 @@ export async function issueShowCause(tx: Tx, session: Viewer, caseId: string, in
   const replyBy = addCalendarDays(today, replyDays);
   const allegation = input.allegation?.trim() || kase.description;
   const wording = await resolveLetterTemplate(tx, session.companyId, "SHOW_CAUSE", { templateId: input.templateId });
-  const vars: LetterVars = { ...(await caseLetterVars(tx, kase)), allegation, replyBy: iso(replyBy), replyDays };
+  const vars: LetterVars = { ...(await caseLetterVars(tx, kase)), allegation, replyBy: letterDate(replyBy), replyDays };
+  await assertLetterFillable(tx, session.companyId, "SHOW_CAUSE", wording, vars);
   const letter = await issueLetter(tx, {
     companyId: session.companyId, kind: "SHOW_CAUSE", issuedById: session.sub, ...wording, vars,
     employeeId: kase.employeeId, entityType: DISCIPLINARY_ENTITY, entityId: kase.id, issuedOn: today,
@@ -514,9 +520,8 @@ export async function proposeAction(tx: Tx, session: Viewer, caseId: string, inp
   const kind = DECISION_LETTER_KIND[input.action];
   if (kind) {
     const wording = await resolveLetterTemplate(tx, session.companyId, kind, { useCompanyTemplate: kind !== "OTHER" });
-    const vars: LetterVars = { ...(await caseLetterVars(tx, kase)), ...termVars(input.action, terms), decisionNote: input.note, appealBy: iso(addCalendarDays(today, appealDays)), appealDays };
-    const gaps = await letterGaps(tx, session.companyId, wording, vars);
-    if (gaps.length) throw new ApiError(400, `The ${kind.toLowerCase().replace(/_/g, " ")} letter template needs: ${gaps.join(", ")}`);
+    const vars: LetterVars = { ...(await caseLetterVars(tx, kase)), ...termVars(input.action, terms), decisionNote: input.note, appealBy: letterDate(addCalendarDays(today, appealDays)), appealDays };
+    await assertLetterFillable(tx, session.companyId, kind, wording, vars);
   }
 
   const suspensionDays = input.action === "SUSPENSION" && terms.actionFrom && terms.actionTo ? Math.round((terms.actionTo.getTime() - terms.actionFrom.getTime()) / 86400000) + 1 : null;
@@ -566,7 +571,7 @@ export async function applyApprovedAction(tx: Tx, request: ApprovalRequest) {
   let letter: { id: string; refNo: string } | null = null;
   if (kind) {
     const wording = await resolveLetterTemplate(tx, request.companyId, kind, { useCompanyTemplate: kind !== "OTHER" });
-    const vars: LetterVars = { ...(await caseLetterVars(tx, kase)), ...termVars(action, kase), decisionNote, appealBy: iso(lastAppealDay), appealDays };
+    const vars: LetterVars = { ...(await caseLetterVars(tx, kase)), ...termVars(action, kase), decisionNote, appealBy: letterDate(lastAppealDay), appealDays };
     letter = await issueLetter(tx, {
       companyId: request.companyId, kind, issuedById: deciderId, ...wording, vars,
       employeeId: kase.employeeId, entityType: DISCIPLINARY_ENTITY, entityId: kase.id, issuedOn: today,
@@ -626,12 +631,25 @@ export interface AppealDecisionInput {
   actionFrom?: Date | null; actionTo?: Date | null; fineAmount?: number | null; templateId?: string | null;
 }
 
-/** Decide the pending appeal (disciplinary.decide, not the original decider) and issue an APPEAL_DECISION letter. */
+/**
+ * Why `userId` may not decide the appeal, or null. An appeal is a fresh look
+ * at the decision: neither the person who took (approved) the original action
+ * nor the person who proposed it decides the appeal.
+ */
+export function appealDeciderConflict(kase: Pick<CaseRow, "decidedById" | "events">, userId: string): string | null {
+  if (kase.decidedById === userId) return "The appeal must be decided by someone other than the person who took the original decision";
+  const proposal = chronological(kase.events).filter((e) => e.kind === "ACTION_PROPOSED").pop();
+  if (proposal?.byUserId === userId) return "The appeal must be decided by someone other than the person who proposed the original action";
+  return null;
+}
+
+/** Decide the pending appeal (disciplinary.decide, not the original decider or proposer) and issue an APPEAL_DECISION letter. */
 export async function decideAppeal(tx: Tx, session: Viewer, caseId: string, input: AppealDecisionInput) {
   const kase = await lockCase(tx, caseId, session.companyId);
   const appeal = kase.appeals.find((a) => a.status === "PENDING");
   if (kase.status !== "APPEALED" || !appeal || !kase.action) throw new ApiError(409, "There is no pending appeal in this case");
-  if (kase.decidedById === session.sub) throw new ApiError(403, "The appeal must be decided by someone other than the person who took the original decision");
+  const conflict = appealDeciderConflict(kase, session.sub);
+  if (conflict) throw new ApiError(403, conflict);
   const original = kase.action;
   let action: DisciplinaryAction = original;
   let terms = { actionFrom: kase.actionFrom, actionTo: kase.actionTo, fineAmount: kase.fineAmount == null ? null : Number(kase.fineAmount) };
@@ -650,8 +668,9 @@ export async function decideAppeal(tx: Tx, session: Viewer, caseId: string, inpu
   const wording = await resolveLetterTemplate(tx, session.companyId, "APPEAL_DECISION", { templateId: input.templateId });
   const vars: LetterVars = {
     ...(await caseLetterVars(tx, kase)), ...termVars(action, terms),
-    appealFiledOn: iso(appeal.filedOn), appealOutcome: OUTCOME_LABELS[input.outcome], appealDecision: input.decision, originalAction: ACTION_LABELS[original],
+    appealFiledOn: letterDate(appeal.filedOn), appealOutcome: OUTCOME_LABELS[input.outcome], appealDecision: input.decision, originalAction: ACTION_LABELS[original],
   };
+  await assertLetterFillable(tx, session.companyId, "APPEAL_DECISION", wording, vars);
   const letter = await issueLetter(tx, {
     companyId: session.companyId, kind: "APPEAL_DECISION", issuedById: session.sub, ...wording, vars,
     employeeId: kase.employeeId, entityType: DISCIPLINARY_ENTITY, entityId: kase.id, issuedOn: today,

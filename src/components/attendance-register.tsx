@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { LogIn, LogOut, FileEdit, MapPin, Check, X } from "lucide-react";
 import { startAuthentication } from "@simplewebauthn/browser";
 import { register, api, patch, post } from "@/lib/client";
@@ -8,6 +8,8 @@ import { Card, Badge, Spinner, Modal, Field, EmptyState, statusTone } from "@/co
 import { fmtTime, fmtDate, fmtMinutes, todayISO, currentMonth } from "@/lib/utils";
 import HourExtensionPanel from "@/components/hour-extension";
 import FaceEnrolment from "@/components/face-enrolment";
+
+const noSubscribe = () => () => {};
 
 interface LateRequest {
   id: string; date: string; reason: string; status: string; requestedMinutes: number; approvedMinutes: number; canReview: boolean;
@@ -52,6 +54,19 @@ interface Regularization {
 const offDay = (status: string) => status === "WEEK_OFF" || status === "HOLIDAY";
 
 interface SuspendedEmployee { employeeId: string; employeeCode: string; name: string; days: string[] }
+interface EmployeeOption { id: string; employeeCode: string; firstName: string; lastName: string }
+
+/** A self check-out this soon after the check-in asks for confirmation first. */
+const QUICK_CHECKOUT_MS = 5 * 60_000;
+
+/** False when the employee cancels a check-out right after checking in (usually a wrong tap). */
+function confirmQuickCheckout(checkInAt: string): boolean {
+  const since = Date.now() - new Date(checkInAt).getTime();
+  if (since < 0 || since >= QUICK_CHECKOUT_MS) return true;
+  const minutes = Math.floor(since / 60_000);
+  const ago = minutes < 1 ? "less than a minute" : `${minutes} minute${minutes === 1 ? "" : "s"}`;
+  return window.confirm(`You checked in ${ago} ago. Check out now? A day this short is not counted as worked.`);
+}
 
 /** "1 Jun 2025 to 10 Jun 2025, 15 Jun 2025": consecutive YYYY-MM-DD dates joined into ranges. */
 function dayRanges(days: string[]): string {
@@ -69,6 +84,9 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
   const [records, setRecords] = useState<Record[]>([]);
   const [isApprover, setIsApprover] = useState(false);
   const [month, setMonth] = useState(currentMonth());
+  // The month comes from the device clock: the server may sit in another time zone, so the
+  // titles show it only after hydration (no #418 mismatch around midnight on the 1st).
+  const hydrated = useSyncExternalStore(noSubscribe, () => true, () => false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [punching, setPunching] = useState(false);
@@ -85,6 +103,11 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
   const [passkeyRequired, setPasskeyRequired] = useState(false);
   const [suspendedDays, setSuspendedDays] = useState<string[]>([]);
   const [suspendedEmployees, setSuspendedEmployees] = useState<SuspendedEmployee[]>([]);
+  // HR/Admin register: optional one-employee filter (the API takes employeeId).
+  const [employeeFilter, setEmployeeFilter] = useState("");
+  const [employeeOptions, setEmployeeOptions] = useState<EmployeeOption[]>([]);
+  // What the server noted on the last punch (e.g. outside the geo-fence).
+  const [punchNote, setPunchNote] = useState<string | null>(null);
 
   const [regForm, setRegForm] = useState({ date: todayISO(), checkIn: "09:00", checkOut: "18:00", reason: "" });
   const [regMsg, setRegMsg] = useState<string | null>(null);
@@ -93,7 +116,7 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
     setLoading(true);
     try {
       const [data, regularizations, late] = await Promise.all([
-        register<{ records: Record[]; isApprover: boolean; todayRecord: Record | null; openRecord: Record | null; today: string; timezone?: string; passkeyRequired?: boolean; suspendedDays?: string[]; suspendedEmployees?: SuspendedEmployee[] }, "records">(`/api/attendance?month=${month}&self=${Number(self)}`, "records"),
+        register<{ records: Record[]; isApprover: boolean; todayRecord: Record | null; openRecord: Record | null; today: string; timezone?: string; passkeyRequired?: boolean; suspendedDays?: string[]; suspendedEmployees?: SuspendedEmployee[] }, "records">(`/api/attendance?month=${month}&self=${Number(self)}${!self && employeeFilter ? `&employeeId=${encodeURIComponent(employeeFilter)}` : ""}`, "records"),
         api<{ requests: Regularization[] }>(`/api/attendance/regularize?self=${Number(self)}`),
         api<{ requests: LateRequest[] }>(`/api/attendance/late-adjustments?month=${month}&self=${Number(self)}`),
       ]);
@@ -113,11 +136,18 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
       setError(e instanceof Error ? e.message : "Failed to load");
     }
     setLoading(false);
-  }, [month,self]);
+  }, [month,self,employeeFilter]);
 
   useEffect(() => {
     load();
   }, [load]);
+
+  useEffect(() => {
+    if (!isApprover || employeeOptions.length) return;
+    api<{ employees: EmployeeOption[] }>("/api/employees?view=options")
+      .then((data) => setEmployeeOptions(data.employees))
+      .catch(() => setEmployeeOptions([]));
+  }, [isApprover, employeeOptions.length]);
 
   function getCoords(): Promise<{ lat: number; lng: number; accuracy:number } | undefined> {
     return new Promise((resolve) => {
@@ -131,8 +161,10 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
   }
 
   async function punch(kind: "in" | "out") {
+    if (kind === "out" && punchRec?.checkInAt && !confirmQuickCheckout(punchRec.checkInAt)) return;
     setPunching(true);
     setError(null);
+    setPunchNote(null);
     try {
       const coords = await getCoords();
       // NB: this file declares its own `Record` interface, so use an index
@@ -144,7 +176,8 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
         const { options } = await api<{ options: Parameters<typeof startAuthentication>[0]["optionsJSON"] }>("/api/webauthn/authenticate");
         body.passkey = await startAuthentication({ optionsJSON: options });
       }
-      await post(`/api/attendance/check-${kind}`, body);
+      const result = await post<{ record?: { notes?: string | null } }>(`/api/attendance/check-${kind}`, body);
+      setPunchNote(result?.record?.notes ?? null);
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Punch failed");
@@ -205,7 +238,15 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
           <p className="text-sm text-slate-500">Geo punch-in, late detection and regularization</p>
         </div>
         {!self&&<a href="/clock?mode=self" className="btn-secondary">Open attendance app</a>}
-        <input type="month" value={month} onChange={(e) => setMonth(e.target.value)} className="input w-44" />
+        <div className="flex flex-wrap gap-2">
+          {isApprover && (
+            <select aria-label="Employee" className="input w-56" value={employeeFilter} onChange={(e) => setEmployeeFilter(e.target.value)}>
+              <option value="">All employees</option>
+              {employeeOptions.map((o) => <option key={o.id} value={o.id}>{o.employeeCode} — {o.firstName} {o.lastName}</option>)}
+            </select>
+          )}
+          <input type="month" aria-label="Month" value={month} onChange={(e) => setMonth(e.target.value)} className="input w-44" />
+        </div>
       </div>
 
       {error && <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600">{error}</p>}
@@ -214,7 +255,9 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
       <Card>
         <div className="flex flex-wrap items-center gap-4">
           <div className="min-w-[220px] flex-1">
-            <p className="text-xs font-medium uppercase tracking-wide text-slate-400">Today · {fmtDate(today)}</p>
+            {/* "Today" comes from the clock of whoever renders it: the server's
+                time zone can be a day behind the browser's around midnight. */}
+            <p suppressHydrationWarning className="text-xs font-medium uppercase tracking-wide text-slate-400">Today · {fmtDate(today)}</p>
             <p className="mt-1 text-sm text-slate-600">
               {checkedIn ? (
                 <>
@@ -230,6 +273,9 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
                 "Not checked in yet"
               )}
             </p>
+            {(punchNote ?? punchRec?.notes) && (
+              <p role="status" className="mt-1 text-xs text-amber-700">{punchNote ?? punchRec?.notes}</p>
+            )}
           </div>
           <div className="flex gap-2">
             {!checkedIn && (
@@ -279,7 +325,7 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
         )}
       </Card>
 
-      <Card title={`Late adjustments — ${month}`}>
+      <Card title={hydrated ? `Late adjustments — ${month}` : "Late adjustments"}>
         {lateMessage && <p role="status" className="text-sm text-emerald-700">{lateMessage}</p>}
         {!lateRequests.length && <p className="text-sm text-slate-500">No requests. Select a completed late punch below to request an adjustment.</p>}
         {lateRequests.map(r => <div key={r.id} className="flex flex-wrap items-center gap-3 border-b py-3 text-sm">
@@ -299,7 +345,7 @@ export default function AttendanceRegister({self=false}:{self?:boolean}) {
           <button disabled={!!reviewing} className="btn-primary">{adjust.review ? "Save decision" : "Send request"}</button>
         </form></Modal>}
       {/* Records */}
-      <Card title={`Records — ${month}`}>
+      <Card title={hydrated ? `Records — ${month}` : "Records"}>
         {(suspendedDays.length > 0 || suspendedEmployees.length > 0) && (
           <div role="note" className="mb-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
             {suspendedDays.length > 0 && <p><b>Suspended</b> (disciplinary) on {dayRanges(suspendedDays)}.</p>}

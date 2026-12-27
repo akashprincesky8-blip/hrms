@@ -1,5 +1,6 @@
 import type { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
+import { getCompanySettings } from "@/lib/attendance";
 import { handle, issueMessage, jsonError, requireAuth } from "@/lib/api";
 import { writeAudit } from "@/lib/audit";
 import { notifyEmployee } from "@/lib/notify";
@@ -97,7 +98,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   const fieldError = incidentFieldError({
     type: merged.type, occurredAt: merged.occurredAt, reportedAt: row.reportedAt, injuredEmployeeId: merged.injuredEmployeeId, injuryNature: merged.injuryNature,
     bodyPart: merged.bodyPart, lostDays: merged.lostDays, actionDueOn: merged.actionDueOn, authorityReportedOn: merged.authorityReportedOn,
-  });
+  }, new Date(), (await getCompanySettings(session.companyId)).timezone);
   if (fieldError) return jsonError(fieldError);
   if (d.action === "close") {
     const error = closeError({ rootCause: merged.rootCause, correctiveAction: merged.correctiveAction });

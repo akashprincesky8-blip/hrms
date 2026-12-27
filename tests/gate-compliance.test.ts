@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 vi.mock("@/lib/db", () => ({ db: {} }));
 
 import {
-  deskCovers, idLast4, netWeight, normalisePhone, normaliseVehicleNo, seesContact, vehicleValidTo, vehicleWindowOpen, visitorWindowOpen,
+  deskCovers, idLast4, netWeight, normalisePhone, normaliseVehicleNo, passNotOpenMessage, seesContact, vehicleValidTo, vehicleWindowOpen, visitorWindowOpen,
 } from "../src/lib/gate";
 import {
   addMonths, challanDueDate, challanGaps, daysUntil, headcountFindings, licenceInForce, licenceStatus, overdueMonths,
@@ -19,6 +19,19 @@ describe("gate helpers", () => {
     expect(normalisePhone("+44 20 7946 0958")).toBe("+442079460958");
     expect(normalisePhone("12345")).toBeNull();
     expect(normalisePhone("1234567890123456")).toBeNull();
+    // Letters are a typo, never silently dropped (audit B14: "98765abcd12" was stored as 9876512).
+    expect(normalisePhone("98765abcd12")).toBeNull();
+    expect(normalisePhone("98765 43210 ext")).toBeNull();
+    expect(normalisePhone("(020) 2612-3456")).toBe("2026123456");
+    expect(normalisePhone("98765.43210")).toBe("9876543210");
+  });
+
+  it("says plainly why a closed or used pass cannot be checked in (audit B25)", () => {
+    expect(passNotOpenMessage("CHECKED_OUT", "visitor")).toBe("This pass is closed: the visitor has left");
+    expect(passNotOpenMessage("CHECKED_OUT", "vehicle")).toBe("This pass is closed: the vehicle has left");
+    expect(passNotOpenMessage("CHECKED_IN", "visitor")).toMatch(/already checked in/);
+    expect(passNotOpenMessage("PENDING", "visitor")).toBe("This pass is still waiting for approval");
+    expect(passNotOpenMessage("CANCELLED", "vehicle")).toBe("This pass is cancelled");
   });
 
   it("keeps only the last 4 characters of an ID number", () => {

@@ -123,6 +123,7 @@ export default function OvertimePage() {
               <span>Holiday: <b>{policy.holidayMultiplier}x</b></span>
               <span>Night shift: <b>+{policy.nightShiftExtra}</b></span>
               <span>Daily cap: <b>{policy.dailyCapHours}h</b></span>
+              <span>Weekly cap: <b>{policy.weeklyCapHours}h</b></span>
               <span>Monthly cap: <b>{policy.monthlyCapHours}h</b></span>
               <span>Min block: <b>{policy.minMinutesPerBlock}m</b></span>
               <span>Pre-approval: <b>{policy.requirePreApproval ? "Required" : "Not required"}</b></span>

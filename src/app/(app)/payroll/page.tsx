@@ -102,10 +102,11 @@ export default function PayrollPage() {
     try {
       const res = await post<{ payslips: number; totalNet: number }>("/api/payroll/run", { month });
       setSuccess(`Calculated, awaiting independent approval: ${res.payslips} payslips, net ₹${res.totalNet.toLocaleString("en-IN")}`);
-      await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Payroll failed");
     }
+    // A failed run is stored too: reload so its "Delete and retry" shows.
+    await load();
     setRunning(false);
   }
 

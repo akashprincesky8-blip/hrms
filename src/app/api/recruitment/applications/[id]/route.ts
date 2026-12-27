@@ -24,7 +24,8 @@ export const GET = handle<Ctx>(async (_req, ctx) => {
     interviews: interviews.map((i) => ({
       id: i.id, round: i.round, mode: i.mode, scheduledAt: i.scheduledAt, interviewer: nameOf(i.interviewerUserId), interviewerUserId: i.interviewerUserId,
       rating: i.rating, feedback: i.feedback, result: i.result,
-      canFeedback: viewer.canManage || (i.interviewerUserId === session.sub && viewer.interview !== "NONE"),
+      // Out of the pipeline (hired or rejected): feedback would be refused.
+      canFeedback: row.stage !== "HIRED" && row.stage !== "REJECTED" && (viewer.canManage || (i.interviewerUserId === session.sub && viewer.interview !== "NONE")),
     })),
     offers: offers.map((o) => ({
       id: o.id, status: o.status, statusLabel: OFFER_STATUS_LABELS[o.status], joiningDate: o.joiningDate, expiresOn: o.expiresOn,

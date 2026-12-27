@@ -249,7 +249,12 @@ function CandidateDetail({ id, onClose, onChanged, onMakeOffer }: { id: string; 
               <div className="flex flex-wrap gap-1">
                 {app.nextStages.filter((s) => s !== "REJECTED").map((stage) => <button key={stage} className="btn-secondary" disabled={busy} onClick={() => move(stage)}>Move to {STAGE_LABEL[stage]}</button>)}
                 {["APPLIED", "SCREENING", "INTERVIEW"].includes(app.stage) && app.nextStages.length > 0 && <button className="btn-secondary" onClick={() => { setActionError(null); setScheduling(true); }}><CalendarPlus size={14} /> Schedule interview</button>}
-                {app.canOffer && <button className="btn-secondary" onClick={() => onMakeOffer(app.id)}><FileSignature size={14} /> Make offer</button>}
+                {app.canOffer && <button className="btn-secondary" onClick={() => {
+                  // An offer before the interview result is recorded is allowed, but should be deliberate.
+                  const pending = data.interviews.filter((row) => row.result === "PENDING").map((row) => row.round);
+                  if (pending.length && !window.confirm(`Interview round ${pending.join(", ")} has no result yet. Make the offer anyway? Rounds still pending are cancelled when the candidate is hired.`)) return;
+                  onMakeOffer(app.id);
+                }}><FileSignature size={14} /> Make offer</button>}
                 {app.nextStages.includes("REJECTED") && <button className="btn-danger" disabled={busy} onClick={() => { setReason(""); setActionError(null); setRejecting(true); }}>Reject</button>}
               </div>
             )}

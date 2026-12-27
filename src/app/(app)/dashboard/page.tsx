@@ -29,6 +29,8 @@ interface DashboardData {
   upcomingHoliday: { name: string; date: string } | null;
   role: string;
   name: string;
+  hasEmployee?: boolean;
+  company?: string | null;
 }
 
 export default function DashboardPage() {
@@ -52,18 +54,20 @@ export default function DashboardPage() {
   if (!data) return <Spinner />;
 
   const maxTotal = Math.max(1, ...data.trend.map((t) => t.total));
+  // Without an employee record the session name is the login email: greet the role instead.
+  const greeting = data.name.includes("@") ? (data.role === "ADMIN" ? "Administrator" : data.company || "there") : data.name.split(" ")[0];
 
   return (
     <div className="space-y-5">
       <div>
-        <h1 className="text-xl font-bold text-slate-800">Welcome back, {data.name.split(" ")[0]}</h1>
+        <h1 className="text-xl font-bold text-slate-800">Welcome back, {greeting}</h1>
         <p className="text-sm text-slate-500">
           {data.teamScope === "team" ? "Here is your team's snapshot for today." : data.teamScope === "self" ? "Here is your snapshot for today." : "Here is your workforce snapshot for today."}
         </p>
       </div>
 
-      {/* My today */}
-      <Card title="My attendance today" subtitle={data.myToday?.shiftType ? `Shift: ${data.myToday.shiftType.name}` : undefined}>
+      {/* My today (only for logins that are employees) */}
+      {data.hasEmployee !== false && <Card title="My attendance today" subtitle={data.myToday?.shiftType ? `Shift: ${data.myToday.shiftType.name}` : undefined}>
         {data.myToday?.checkInAt ? (
           <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm">
             <Badge tone={statusTone(data.myToday.status)}>{data.myToday.status}</Badge>
@@ -88,7 +92,7 @@ export default function DashboardPage() {
             No punch yet today — go to <Link href="/attendance" className="font-medium text-brand-600 hover:underline">Attendance</Link> to check in.
           </p>
         )}
-      </Card>
+      </Card>}
 
       {/* Stats */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">

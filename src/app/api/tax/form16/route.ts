@@ -72,16 +72,19 @@ export const GET = handle(async (req) => {
 });
 
 const generateSchema = z.object({
-  action: z.literal("generate"),
-  fy: z.string(),
-  employeeIds: z.array(z.string().min(1)).min(1, "Choose at least one employee").max(200, "Generate at most 200 at a time"),
+  action: z.literal("generate", { error: 'Unknown action: send action "generate" to prepare Form 16 Part B' }),
+  fy: z.string({ error: "Choose the financial year, for example 2026-27" }),
+  employeeIds: z.array(z.string().min(1), { error: "Choose at least one employee" }).min(1, "Choose at least one employee").max(200, "Generate at most 200 at a time"),
 });
 
 export const POST = handle(async (req) => {
   const session = await requireAuth();
   const scope = await requirePermission(session, "tax.certificates.manage", "PLANT");
   const parsed = generateSchema.safeParse(await req.json().catch(() => null));
-  if (!parsed.success) return jsonError(parsed.error.issues[0]?.message ?? "Invalid request");
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    return jsonError(issue?.path.length ? issue.message : 'Send action "generate" with the financial year (fy) and the employees (employeeIds) to prepare');
+  }
   const { fy, today } = await resolveFy(db, session.companyId, parsed.data.fy);
   if (!fyEnded(fy, today)) return jsonError(`FY ${fy} has not ended yet; Form 16 can be prepared from 1 April ${Number(fy.slice(0, 4)) + 1}`, 409);
   const ids = [...new Set(parsed.data.employeeIds)];

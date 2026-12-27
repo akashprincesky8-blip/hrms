@@ -249,8 +249,8 @@ describe("office kiosk and hour extension", () => {
     expect((await shared.db.hourExtensionRequest.findUniqueOrThrow({ where: { id: request.id } })).status).toBe("PENDING");
     const co = await shared.db.leaveType.create({ data: { companyId: "c", name: "Comp Off", code: "CO", annualQuota: 0 } });
 
-    // Too few minutes to be a tenth of a day is refused rather than lost.
-    const tiny = await call(hourExtension, req("POST", "/api/attendance/hour-extension", { action: "review", id: request.id, approve: true, approvedMinutes: 60, compOffMinutes: 20 }));
+    // Too few minutes to be a hundredth of a day is refused rather than lost.
+    const tiny = await call(hourExtension, req("POST", "/api/attendance/hour-extension", { action: "review", id: request.id, approve: true, approvedMinutes: 60, compOffMinutes: 2 }));
     expect(tiny.status).toBe(400);
 
     const approved = await call(hourExtension, req("POST", "/api/attendance/hour-extension", {

@@ -6,6 +6,7 @@ import {
   computeOvertime,
   effectiveLateMinutes,
   graceMinutesForShift,
+  minHalfDayMinutes,
   netPunchMinutes,
   minutesSinceMidnight,
   shiftWindow,
@@ -135,7 +136,7 @@ export async function isWeekOffFor(companyId: string, employeeId: string, date: 
 }
 
 export interface PunchComputation {
-  status: "PRESENT" | "LATE" | "HALF_DAY" | "HOLIDAY" | "WEEK_OFF";
+  status: "PRESENT" | "LATE" | "HALF_DAY" | "ABSENT" | "HOLIDAY" | "WEEK_OFF";
   lateMinutes: number;
   earlyLeaveMinutes: number;
   workedMinutes: number;
@@ -235,10 +236,17 @@ export async function computePunchPair(opts: {
   let status: PunchComputation["status"] = late.isLate ? "LATE" : "PRESENT";
   // Unpaid passes are charged separately; never also mark a half day for those minutes.
   if (shift && beforePass < Math.round(win.scheduledMinutes / 2)) status = "HALF_DAY";
+  // Below the company's minimum for a half day the day is ABSENT for HR to
+  // review, never a paid half day (a zero-minute day never counts).
+  const halfDayMinimum = Math.max(1, minHalfDayMinutes(settings.lateRules));
+  // Only a would-be half day is demoted: on a short shift, more than half the shift stays PRESENT/LATE.
+  const belowMinimum = status === "HALF_DAY" && !holiday && !weekOff && beforePass < halfDayMinimum;
+  if (belowMinimum) status = "ABSENT";
   if (holiday) status = "HOLIDAY";
   else if (weekOff) status = "WEEK_OFF";
 
   const notes: string[] = [];
+  if (belowMinimum) notes.push(`Worked ${beforePass} min, below the ${halfDayMinimum} min minimum for a half day: marked absent for HR review`);
   if (holiday) notes.push("Worked on holiday");
   if (weekOff) notes.push("Worked on week-off");
   if (ot.capped) notes.push("Overtime limited by the configured daily, weekly, or monthly cap");

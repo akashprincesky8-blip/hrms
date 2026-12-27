@@ -12,6 +12,7 @@ import { addCalendarDays, dateOnlyInTimeZone, minutesBetween, monthStart, parseD
 import { ensureLeaveBalance, recomputeCarryForward } from "@/lib/leave";
 import { withTxRetry } from "@/lib/tx-retry";
 import { overtimeCapRemaining, overtimeRate } from "@/app/api/overtime/_lib";
+import { COMP_OFF_STEPS_PER_DAY, compOffMinutesToDays } from "@/lib/rules";
 
 /**
  * "I stayed late after closing time" requests.
@@ -206,8 +207,8 @@ export const POST = handle(async (req: Request) => {
   const requested = Math.max(0, Math.min(d.approvedMinutes ?? row.requestedMinutes, row.requestedMinutes));
   const compOff = d.approve ? Math.min(d.compOffMinutes ?? 0, requested) : 0;
   // Comp-off is a leave credit, not a note: it is added to the employee's
-  // "CO" leave balance in days (company hours per day, tenths of a day as
-  // leave balances are stored), so it can actually be applied for and taken.
+  // "CO" leave balance in days (company hours per day, to the hundredth of a
+  // day leave balances are stored in), so it can actually be applied for and taken.
   const compOffPolicy = await compOffTerms(session.companyId);
   let compOffDays = 0;
   let compOffType: { id: string; annualQuota: unknown; accrualPerMonth: unknown; isCarryForward: boolean; maxCarryForward: unknown; accrualMode: string } | null = null;
@@ -217,8 +218,8 @@ export const POST = handle(async (req: Request) => {
     if (!compOffType) return jsonError(`Comp-off cannot be credited: add a leave type with code "${COMP_OFF_CODE}" (Comp Off) in Settings → Leave types, or approve the time as paid overtime`, 409);
     compOffDays = compOffMinutesToDays(compOff, compOffPolicy.compOffRate, settings.payrollRules.hoursPerDay);
     if (compOffDays <= 0) {
-      const tenth = Math.ceil((settings.payrollRules.hoursPerDay * 60) / 10 / 2 / compOffPolicy.compOffRate);
-      return jsonError(`${compOff} minute(s) is too little to credit as comp-off (balances are kept in tenths of a day); give at least ${tenth} minutes or pay it as overtime`, 400);
+      const least = Math.ceil((settings.payrollRules.hoursPerDay * 60) / COMP_OFF_STEPS_PER_DAY / 2 / compOffPolicy.compOffRate);
+      return jsonError(`${compOff} minute(s) is too little to credit as comp-off (balances are kept in hundredths of a day); give at least ${least} minutes or pay it as overtime`, 400);
     }
   }
   // Claim, cap check and ledger write in one Serializable transaction (retried
@@ -325,11 +326,6 @@ async function compOffTerms(companyId: string) {
   };
 }
 
-/** Comp-off minutes (times the comp-off rate) as leave days, to the nearest tenth of a day. */
-function compOffMinutesToDays(minutes: number, rate: number, hoursPerDay: number) {
-  const dayMinutes = Math.max(1, hoursPerDay) * 60;
-  return Math.round(((minutes * rate) / dayMinutes) * 10) / 10;
-}
 
 /**
  * Shift end instant for a shift start date (handles overnight shifts), in the

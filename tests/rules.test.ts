@@ -7,6 +7,8 @@ import {
   parseHHMM,
   shiftWindow,
   roundTo,
+  compOffMinutesToDays,
+  minHalfDayMinutes,
   DEFAULT_OT_RULES,
   DEFAULT_LATE_RULES,
   DEFAULT_PAYROLL_RULES,
@@ -272,5 +274,24 @@ describe("rate limiter", () => {
     expect(rateLimit("a", 1, 60_000).allowed).toBe(true);
     expect(rateLimit("a", 1, 60_000).allowed).toBe(false);
     expect(rateLimit("b", 1, 60_000).allowed).toBe(true);
+  });
+});
+
+describe("comp-off credit and half-day minimum (audit B20, B05)", () => {
+  it("credits comp-off to the nearest hundredth of a day, not floored tenths", () => {
+    // 8-hour day: 60 min is 0.125 day; the old tenths credit gave 0.1 (12 min lost).
+    expect(compOffMinutesToDays(60, 1, 8)).toBe(0.13);
+    expect(compOffMinutesToDays(48, 1, 8)).toBe(0.1);
+    expect(compOffMinutesToDays(240, 1, 8)).toBe(0.5);
+    expect(compOffMinutesToDays(60, 2, 8)).toBe(0.25);
+    expect(compOffMinutesToDays(2, 1, 8)).toBe(0);
+  });
+
+  it("reads the half-day minimum from the rules, with the product default for old stored rules", () => {
+    expect(minHalfDayMinutes(DEFAULT_LATE_RULES)).toBe(120);
+    expect(minHalfDayMinutes({})).toBe(120);
+    expect(minHalfDayMinutes({ minHalfDayMinutes: 0 })).toBe(0);
+    expect(minHalfDayMinutes({ minHalfDayMinutes: 180 })).toBe(180);
+    expect(minHalfDayMinutes({ minHalfDayMinutes: -5 })).toBe(120);
   });
 });

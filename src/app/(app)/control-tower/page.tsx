@@ -58,7 +58,7 @@ function TileCard({ tile }: { tile: Tile }) {
       </div>
       <p className={cn("mt-1 font-bold", muted ? "text-sm text-slate-500" : cn("text-2xl", tone.value))}>
         {formatValue(tile)}
-        {showUnit && <span className="ml-1 text-xs font-medium text-slate-500">{tile.unit}</span>}
+        {showUnit && <>{" "}<span className="text-xs font-medium text-slate-500">{tile.unit}</span></>}
       </p>
       <div className="mt-auto flex items-center justify-between gap-2 pt-2">
         <button type="button" onClick={() => setOpen((v) => !v)} aria-expanded={open} aria-controls={detailId}

@@ -43,6 +43,21 @@ const day = (iso: string) => iso.slice(0, 10);
 const stateName = (code: string | null) => code === null ? "Central (all states)" : `${STATE_SUGGESTIONS.find((s) => s.code === code)?.name ?? code} (${code})`;
 const safeUrl = (s: string) => { try { const u = new URL(s.trim()); return ["http:", "https:"].includes(u.protocol) ? u.href : null; } catch { return null; } };
 
+/** A source reference with only its http(s) links clickable ("GSR 123 dated ... https://..." stays text plus one link). */
+function SourceRef({ text }: { text: string }) {
+  const parts = text.split(/(https?:\/\/[^\s<>"]+)/g);
+  return (
+    <>
+      {parts.map((part, i) => {
+        const url = i % 2 === 1 ? safeUrl(part.replace(/[.,;:)\]]+$/, "")) : null;
+        if (!url) return <span key={i}>{part}</span>;
+        const trail = part.slice(part.replace(/[.,;:)\]]+$/, "").length);
+        return <span key={i}><a className="text-brand-700 underline" href={url} target="_blank" rel="noopener noreferrer">{part.slice(0, part.length - trail.length)}</a>{trail}</span>;
+      })}
+    </>
+  );
+}
+
 const CONFIRM: Record<Action, { title: string; verb: string; body: string }> = {
   review: { title: "Mark as reviewed", verb: "Mark reviewed", body: "Confirm you have compared every value and the effective dates with the cited notification." },
   reopen: { title: "Send back to draft", verb: "Send back", body: "The review is cleared and the author can edit the rule again." },
@@ -201,7 +216,7 @@ export default function CompliancePage() {
                   <div className="mt-3 space-y-3 rounded-lg bg-slate-50/70 p-3">
                     <PayloadView specs={KIND_META[rule.kind].fields} payload={rule.payloadJson} />
                     <p className="break-words text-sm"><span className="text-slate-500">Source: </span>
-                      {safeUrl(rule.sourceRef) ? <a className="text-brand-700 underline" href={safeUrl(rule.sourceRef)!} target="_blank" rel="noopener noreferrer">{rule.sourceRef}</a> : rule.sourceRef}
+                      <SourceRef text={rule.sourceRef} />
                     </p>
                     {rule.notes && <p className="whitespace-pre-wrap text-sm text-slate-600">{rule.notes}</p>}
                     <p className="text-xs text-slate-500">
@@ -241,7 +256,7 @@ export default function CompliancePage() {
               <Field label="Review note (optional)"><input className="input" maxLength={500} value={extra.note} onChange={(e) => setExtra({ ...extra, note: e.target.value })} /></Field>
             )}
             {(pending.action === "retire" || pending.action === "reopen") && (
-              <Field label="Reason *"><input className="input" maxLength={500} value={extra.reason} onChange={(e) => setExtra({ ...extra, reason: e.target.value })} /></Field>
+              <Field label="Reason *" hint="At least 5 characters"><input className="input" maxLength={500} value={extra.reason} onChange={(e) => setExtra({ ...extra, reason: e.target.value })} /></Field>
             )}
             {pending.action === "retire" && (
               <Field label="Last day the rule applies (optional)" hint="Blank = withdraw the rule for its whole period">
@@ -260,7 +275,7 @@ export default function CompliancePage() {
             )}
             <div className="flex justify-end gap-2">
               <button type="button" className="btn-secondary" disabled={busy} onClick={() => setPending(null)}>Cancel</button>
-              <button type="button" className={pending.action === "discard" || pending.action === "retire" ? "btn-danger" : "btn-primary"} disabled={busy} onClick={confirm}>
+              <button type="button" className={pending.action === "discard" || pending.action === "retire" ? "btn-danger" : "btn-primary"} disabled={busy || ((pending.action === "retire" || pending.action === "reopen") && extra.reason.trim().length < 5)} onClick={confirm}>
                 {busy ? "Working…" : CONFIRM[pending.action].verb}
               </button>
             </div>

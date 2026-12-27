@@ -5,6 +5,7 @@ import {
   type TaxRegimeName, type TaxRuleSet,
 } from "../income-tax";
 import type { TdsContext } from "../rules";
+import { loadOpeningBalances, openingFor } from "../tax-opening";
 
 /**
  * TDS for a whole payroll run: the same inputs as employeeTaxContext() in
@@ -12,7 +13,9 @@ import type { TdsContext } from "../rules";
  * VERIFIED declaration, or the regime of the last submitted one after a
  * reopen; previous-employer figures; year-to-date taxable gross, TDS,
  * employee PF and professional tax from completed or approved runs of the
- * financial year), loaded for every employee in a fixed number of queries.
+ * financial year, plus the opening YTD HR entered for months paid before
+ * payroll ran here, src/lib/tax-opening.ts), loaded for every employee in a
+ * fixed number of queries.
  *
  * Every employee is on the year-to-date engine whenever the regime has tax
  * rules: the published TDS rule of the regime and year, or, for the new
@@ -53,22 +56,33 @@ export interface EmployeeTax {
 export async function loadRunTax(tx: Tx, companyId: string, month: string, employeeIds: string[]): Promise<Map<string, EmployeeTax>> {
   const fy = fyOf(month);
   const { startMonth } = fyRange(fy);
-  const [newRules, oldRules, declarations, slips, leavers] = await Promise.all([
+  const [newRules, oldRules, declarations, slips, leavers, openings] = await Promise.all([
     taxRulesFor(tx, companyId, fy, "NEW"),
     taxRulesFor(tx, companyId, fy, "OLD"),
     tx.taxDeclaration.findMany({ where: { companyId, fy, employeeId: { in: employeeIds } }, select: { id: true, employeeId: true, regime: true, status: true, itemsJson: true, previousEmployerJson: true } }),
     month > startMonth
       ? tx.payslip.findMany({
           where: { employeeId: { in: employeeIds }, payrollRun: { companyId, status: { in: [...TAX_RUN_STATUSES] }, month: { gte: startMonth, lt: month } } },
-          select: { employeeId: true, grossEarnings: true, componentsJson: true },
+          select: { employeeId: true, grossEarnings: true, componentsJson: true, payrollRun: { select: { month: true } } },
         })
       : Promise.resolve([]),
     tx.employee.findMany({ where: { companyId, id: { in: employeeIds }, dateOfLeaving: { not: null } }, select: { id: true, dateOfLeaving: true } }),
+    // Opening YTD: paid by this company before its payroll ran here (src/lib/tax-opening.ts).
+    loadOpeningBalances(tx, companyId, fy, employeeIds),
   ]);
   const declarationOf = new Map(declarations.map((d) => [d.employeeId, d]));
   const lastCounted = await lastCountedRegimes(tx, companyId, declarations);
   const leavingMonth = new Map(leavers.map((e) => [e.id, e.dateOfLeaving!.toISOString().slice(0, 7)]));
   const ytd = new Map<string, { gross: number; tds: number; pf: number; pt: number }>();
+  // An opening YTD covers months before payroll ran here; one that reaches
+  // this month or a month calculated here would count pay twice: left out, with a warning.
+  const openingWarning = new Map<string, string>();
+  for (const [employeeId, balance] of openings) {
+    const opening = openingFor(balance, month);
+    const overlap = slips.some((slip) => slip.employeeId === employeeId && slip.payrollRun.month <= balance.throughMonth);
+    if (opening && !overlap) ytd.set(employeeId, { gross: opening.salary, tds: opening.tds, pf: opening.pf, pt: opening.pt });
+    else openingWarning.set(employeeId, `The opening YTD for FY ${fy} runs to ${balance.throughMonth}, which overlaps payroll calculated here; it was left out of TDS. Correct it on the TDS register.`);
+  }
   for (const slip of slips) {
     const row = ytd.get(slip.employeeId) ?? { gross: 0, tds: 0, pf: 0, pt: 0 };
     const { pf, pt } = payslipPfAndPt(slip);
@@ -95,7 +109,8 @@ export async function loadRunTax(tx: Tx, companyId: string, month: string, emplo
       ytdGross: r2(totals.gross), ytdTds: r2(totals.tds), ytdPf: r2(totals.pf), ytdPt: r2(totals.pt),
       lastMonth: leavingMonth.get(employeeId) ?? null,
       source: rules ? `${rules.source}; ${basis.basis}` : `${missingRuleMessage(fy, basis.regime)} (${basis.basis})`,
-      warning: rules ? null : `${missingRuleMessage(fy, basis.regime)} TDS used the company-settings estimate.`,
+      // Said on the payslip and, as a list, on the run (payroll/run/route.ts).
+      warning: [rules ? null : `${missingRuleMessage(fy, basis.regime)} TDS used the company-settings estimate (new-regime slabs), not ${basis.regime === "OLD" ? "old" : "new"}-regime tax: publish the rule and recalculate.`, openingWarning.get(employeeId) ?? null].filter(Boolean).join(" ") || null,
     });
   }
   return out;

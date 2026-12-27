@@ -644,7 +644,8 @@ export async function computeDay(tx: Pick<Prisma.TransactionClient, "attendanceR
       shift: shift && input.appliedGraceMinutes != null ? { ...shift, graceMinutes: input.appliedGraceMinutes } : shift,
       checkInAt: input.checkInAt, checkOutAt: input.checkOutAt,
     });
-    if (halfDay) Object.assign(pair, { status: "HALF_DAY", lateMinutes: 0, earlyLeaveMinutes: 0, isEscalation: false });
+    // Below the half-day minimum the worked half stays ABSENT (see computePunchPair).
+    if (halfDay) Object.assign(pair, { status: pair.status === "ABSENT" ? "ABSENT" : "HALF_DAY", lateMinutes: 0, earlyLeaveMinutes: 0, isEscalation: false });
     return { ...pair, pair: pair as Pair | null };
   }
   if (input.checkInAt) {

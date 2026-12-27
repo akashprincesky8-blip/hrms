@@ -68,6 +68,14 @@ export const GATE_STATUS_LABELS: Record<GatePassStatus, string> = {
 };
 const OPEN_STATUSES: GatePassStatus[] = ["PENDING", "APPROVED"];
 
+/** Why a pass that is not APPROVED cannot be checked in / gated in. */
+export function passNotOpenMessage(status: GatePassStatus, who: "visitor" | "vehicle"): string {
+  if (status === "PENDING") return "This pass is still waiting for approval";
+  if (status === "CHECKED_IN") return who === "visitor" ? "The visitor is already checked in on this pass" : "The vehicle is already inside on this pass";
+  if (status === "CHECKED_OUT") return `This pass is closed: the ${who} has left`;
+  return `This pass is ${GATE_STATUS_LABELS[status].toLowerCase()}`;
+}
+
 // ---------- Input shapes (shared by the routes and the pages) ----------
 
 const text = (max: number) => z.string().trim().min(1).max(max);
@@ -103,10 +111,12 @@ export type MaterialLine = z.infer<typeof materialSchema>[number];
 /**
  * Digits with an optional leading +, 7 to 15 digits; null when not a phone
  * number. Indian mobiles are kept as their 10 digits (+91 / 0 dropped) so one
- * visitor is found whichever way the number was typed.
+ * visitor is found whichever way the number was typed. Only digits, spaces
+ * and + - ( ) . are accepted: letters are a typo, never silently dropped.
  */
 export function normalisePhone(value: string): string | null {
   const trimmed = value.trim();
+  if (!/^\+?[\d\s().-]*$/.test(trimmed)) return null;
   const plus = trimmed.startsWith("+");
   const digits = trimmed.replace(/\D/g, "");
   if (digits.length < 7 || digits.length > 15) return null;
@@ -258,7 +268,7 @@ const isoDay = (date: Date) => date.toISOString().slice(0, 10);
  */
 export async function createVisitorPass(tx: Tx, actor: GateActor, input: VisitorPassInput, now = new Date()) {
   const phone = normalisePhone(input.visitor.phone);
-  if (!phone) throw new ApiError(400, "Enter the visitor's mobile number (7 to 15 digits)");
+  if (!phone) throw new ApiError(400, "Enter the visitor's mobile number: 7 to 15 digits, no letters");
   if (input.validTo.getTime() <= input.expectedAt.getTime()) throw new ApiError(400, "The pass must end after the expected arrival");
   if (input.validTo.getTime() - input.expectedAt.getTime() > VISITOR_MAX_DAYS * 86400_000) throw new ApiError(400, `A visitor pass can last at most ${VISITOR_MAX_DAYS} days`);
   if (input.validTo.getTime() <= now.getTime()) throw new ApiError(400, "The pass would already be over");
@@ -355,7 +365,7 @@ export async function checkInVisitor(tx: Tx, actor: GateActor, desk: DeskAccess,
     await tx.visitorPass.update({ where: { id: pass.id }, data: { status: "EXPIRED" } });
     throw new ApiError(409, "This pass has expired");
   }
-  if (pass.status !== "APPROVED") throw new ApiError(409, pass.status === "PENDING" ? "This pass is still waiting for approval" : `This pass is ${GATE_STATUS_LABELS[pass.status].toLowerCase()}`);
+  if (pass.status !== "APPROVED") throw new ApiError(409, passNotOpenMessage(pass.status, "visitor"));
   if (!visitorWindowOpen(pass, now)) throw new ApiError(409, `Check-in opens ${VISITOR_EARLY_MINUTES} minutes before the expected time`);
   if (!input.safetyBriefed) throw new ApiError(400, "Confirm the visitor received the safety briefing");
   const visitor = await tx.visitor.findUniqueOrThrow({ where: { id: pass.visitorId } });
@@ -477,7 +487,7 @@ export async function createVehiclePass(tx: Tx, actor: GateActor, input: Vehicle
   const vehicleNo = normaliseVehicleNo(input.vehicleNo);
   if (!vehicleNo) throw new ApiError(400, "Enter the vehicle registration number");
   const driverPhone = input.driverPhone ? normalisePhone(input.driverPhone) : null;
-  if (input.driverPhone && !driverPhone) throw new ApiError(400, "Enter the driver's mobile number (7 to 15 digits)");
+  if (input.driverPhone && !driverPhone) throw new ApiError(400, "Enter the driver's mobile number: 7 to 15 digits, no letters");
   if (vehicleValidTo(input.expectedAt).getTime() <= now.getTime()) throw new ApiError(400, "The expected time is too far in the past");
   if (input.expectedAt.getTime() > now.getTime() + 90 * 86400_000) throw new ApiError(400, "Request vehicle passes at most 90 days ahead");
   if (input.approveNow && !input.walkIn) throw new ApiError(400, "Only a vehicle at the gate can be approved on the spot");
@@ -530,7 +540,7 @@ export async function vehicleGateIn(tx: Tx, actor: GateActor, desk: DeskAccess, 
     await tx.vehiclePass.update({ where: { id: pass.id }, data: { status: "EXPIRED" } });
     throw new ApiError(409, "This pass has expired");
   }
-  if (pass.status !== "APPROVED") throw new ApiError(409, pass.status === "PENDING" ? "This pass is still waiting for approval" : `This pass is ${GATE_STATUS_LABELS[pass.status].toLowerCase()}`);
+  if (pass.status !== "APPROVED") throw new ApiError(409, passNotOpenMessage(pass.status, "vehicle"));
   if (!vehicleWindowOpen(pass, now)) throw new ApiError(409, `Gate entry opens ${VEHICLE_EARLY_HOURS} hours before the expected time`);
   const claimed = await tx.vehiclePass.updateMany({ where: { id: pass.id, status: "APPROVED" }, data: { status: "CHECKED_IN", inAt: now, checkedInById: actor.sub, inWeightKg: weightValue(input.weightKg) } });
   if (claimed.count !== 1) throw new ApiError(409, "This pass changed; reload and try again");

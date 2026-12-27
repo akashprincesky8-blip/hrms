@@ -5,7 +5,7 @@
 import { db } from "@/lib/db";
 import { approvalHistory, approvalPeople, companyToday } from "@/lib/approvals";
 import { permissionScope } from "@/lib/permissions";
-import { caseAccess, caseInclude, canManageCase, DISCIPLINARY_ENTITY, presentCase, type Viewer } from "@/lib/disciplinary";
+import { appealDeciderConflict, caseAccess, caseInclude, canManageCase, DISCIPLINARY_ENTITY, presentCase, type Viewer } from "@/lib/disciplinary";
 import { fineApprovalNotice, fineDecisionWarning, loadDisciplinePolicy } from "@/lib/discipline-pay";
 import { wagesOn } from "@/lib/encashment";
 
@@ -73,7 +73,8 @@ export async function caseDetail(session: Viewer, id: string) {
     templates,
     viewer: {
       access, canManage, canWithdraw: canManage,
-      canDecideAppeal: canManage && decideScope !== "NONE" && kase.status === "APPEALED" && kase.decidedById !== session.sub,
+      // Not the person who took or proposed the original action (see appealDeciderConflict).
+      canDecideAppeal: canManage && decideScope !== "NONE" && kase.status === "APPEALED" && !appealDeciderConflict(kase, session.sub),
     },
   };
 }

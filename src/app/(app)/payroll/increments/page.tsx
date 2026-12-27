@@ -179,6 +179,7 @@ export default function IncrementsPage() {
                         {row.newDesignation && <p className="text-xs text-slate-600">Designation → {row.newDesignation}</p>}
                         {row.newStructure && <p className="text-xs text-slate-600">Structure {row.oldStructure ? `${row.oldStructure} ` : ""}→ {row.newStructure}</p>}
                         {row.reason && <p className="max-w-xs truncate text-xs text-slate-500" title={row.reason}>{row.reason}</p>}
+                        {row.sourceRef === "structure-assignment" && row.status === "APPROVED" && <p className="max-w-xs text-xs text-amber-700">Structure assignment: applies once the previous month&apos;s payroll is calculated</p>}
                       </td>
                       <td className="py-2 pr-3">{fmtDate(row.effectiveFrom)}</td>
                       {showPay && (

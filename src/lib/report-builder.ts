@@ -719,21 +719,36 @@ export interface DatasetInfo {
   columns: { key: string; label: string; type: ColumnType; sensitive: boolean; groupable: boolean }[];
   filters: { key: string; label: string; type: FilterType; ops: FilterOp[]; options?: readonly string[] }[];
   defaultColumns: string[];
+  /**
+   * Roles whose grants (company overrides, else defaults) include this
+   * dataset's pay permission. The Save dialog warns before sharing a report
+   * that uses pay fields with a role outside this list: they could not run it.
+   */
+  payRoles: Role[];
 }
+
+const SHARE_ROLES: Role[] = ["ADMIN", "HR", "MANAGER", "EMPLOYEE"];
 
 /** Datasets the session may report on through `gate`, minus sensitive fields it may not use. */
 export async function listDatasets(session: ReportSession, gate: ReportGate): Promise<DatasetInfo[]> {
   const out: DatasetInfo[] = [];
+  // One session object per role, so permissionScope reads each role's overrides once.
+  const roleSessions = SHARE_ROLES.map((role) => ({ companyId: session.companyId, role }));
   for (const ds of DATASET_LIST) {
     const access = await datasetAccess(session, ds.key, gate);
     if (!access) continue;
     const payOk = access.payScope !== "NONE";
+    const payRoles: Role[] = [];
+    if (ds.scoping !== "gate") {
+      for (const rs of roleSessions) if ((await permissionScope(rs, ds.payPermission ?? "employees.pay.view")) !== "NONE") payRoles.push(rs.role);
+    }
     out.push({
       key: ds.key, label: ds.label, description: ds.description,
       period: ds.period ? { kind: ds.period.kind, required: ds.period.required, label: ds.period.label, maxDays: ds.period.maxDays } : null,
       columns: ds.columns.filter((c) => payOk || !c.sensitive).map((c) => ({ key: c.key, label: c.label, type: c.type, sensitive: !!c.sensitive, groupable: !isNumeric(c) })),
       filters: ds.filters.filter((f) => payOk || !f.sensitive).map((f) => ({ key: f.key, label: f.label, type: f.type, ops: FILTER_OPS[f.type], ...(f.options ? { options: f.options } : {}) })),
       defaultColumns: ds.defaultColumns,
+      payRoles,
     });
   }
   return out;

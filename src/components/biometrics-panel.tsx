@@ -1,7 +1,7 @@
 "use client";
 
 /**
- * Face-attendance administration (Settings → Attendance devices).
+ * Face-attendance administration (Settings → Face attendance & devices).
  *
  * Three things HR needs:
  *  1. the company presence policy (face required, thresholds, buddy punches),
@@ -205,13 +205,26 @@ export default function BiometricsPanel({ canManage }: { canManage: boolean }) {
     }
   }
 
-  async function toggleDevice(d: Device, field: "isActive" | "requireFace" | "allowBuddy") {
+  async function toggleDevice(d: Device, field: "isActive" | "requireFace" | "allowBuddy"): Promise<boolean> {
     try {
       await post("/api/punch-devices", { action: "update", id: d.id, [field]: !d[field] });
       setDevices((all) => all.map((x) => (x.id === d.id ? { ...x, [field]: !d[field] } : x)));
+      return true;
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to update device");
+      return false;
     }
+  }
+
+  /** Cut off (or restore) a lost or retired device: its key is refused at once while disabled. */
+  async function setActive(d: Device) {
+    const question = d.isActive
+      ? `Disable "${d.label}" (${d.code})? The phone or machine using this device is refused at once and records no punches until you enable it again.`
+      : `Enable "${d.label}" (${d.code}) again? Its current key starts working immediately.`;
+    if (!window.confirm(question)) return;
+    setMsg(null);
+    setError(null);
+    if (await toggleDevice(d, "isActive")) setMsg(d.isActive ? `${d.label} disabled. It cannot record punches until enabled again.` : `${d.label} enabled.`);
   }
 
   async function rotate(d: Device) {
@@ -237,7 +250,13 @@ export default function BiometricsPanel({ canManage }: { canManage: boolean }) {
   }
 
   if (loading) return <Spinner label="Loading attendance devices…" />;
-  if (!policy) return <EmptyState title="Presence policy unavailable" hint="Ask an admin to open Settings once." />;
+  if (!policy) {
+    // A refused request means a missing permission, not a missing setup step.
+    const hint = error && /permission/i.test(error)
+      ? "Your role does not have the “Manage attendance machines and punch imports” permission. An admin can grant it in Settings → Role permissions."
+      : error ?? "Ask an admin to open Settings once.";
+    return <EmptyState title="Face attendance & devices unavailable" hint={hint} />;
+  }
 
   const enrolledCount = enrolments.filter((e) => e.enrolled).length;
 
@@ -347,14 +366,15 @@ export default function BiometricsPanel({ canManage }: { canManage: boolean }) {
                   <th className="py-2">Face</th>
                   <th className="py-2">Buddy</th>
                   <th className="py-2">Last seen</th>
+                  <th className="py-2">Status</th>
                   <th className="py-2" />
                 </tr>
               </thead>
               <tbody>
                 {devices.map((d) => (
-                  <tr key={d.id} className="border-t border-slate-100">
+                  <tr key={d.id} className={d.isActive ? "border-t border-slate-100" : "border-t border-slate-100 bg-slate-50 text-slate-400"}>
                     <td className="py-2">
-                      <p className="font-medium text-slate-700">{d.label}</p>
+                      <p className={d.isActive ? "font-medium text-slate-700" : "font-medium text-slate-400 line-through"}>{d.label}</p>
                       <p className="font-mono text-xs text-slate-400">{d.code}</p>
                     </td>
                     <td className="py-2 text-slate-600">
@@ -378,15 +398,24 @@ export default function BiometricsPanel({ canManage }: { canManage: boolean }) {
                     </td>
                     <td className="py-2 text-xs text-slate-500">{d.lastSeenAt ? new Date(d.lastSeenAt).toLocaleString() : "never"}</td>
                     <td className="py-2">
+                      <Badge tone={d.isActive ? "green" : "red"}>{d.isActive ? "active" : "disabled"}</Badge>
+                    </td>
+                    <td className="py-2">
                       {canManage && (
-                        <div className="flex justify-end gap-1">
+                        <div className="flex items-center justify-end gap-1">
                           <button className="rounded p-1 text-slate-400 hover:bg-slate-100" aria-label="Edit device" onClick={() => openDevice(d)}>
                             <Fingerprint size={15} />
                           </button>
                           <button className="rounded p-1 text-slate-400 hover:bg-slate-100" aria-label="New key" onClick={() => void rotate(d)}>
                             <KeyRound size={15} />
                           </button>
-                          {!d.isActive && <Badge tone="red">disabled</Badge>}
+                          <button
+                            className={d.isActive ? "btn-secondary !px-2 !py-1 text-xs text-red-700" : "btn-secondary !px-2 !py-1 text-xs"}
+                            aria-label={`${d.isActive ? "Disable" : "Enable"} ${d.label}`}
+                            onClick={() => void setActive(d)}
+                          >
+                            {d.isActive ? "Disable" : "Enable"}
+                          </button>
                         </div>
                       )}
                     </td>

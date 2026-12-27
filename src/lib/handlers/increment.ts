@@ -6,7 +6,7 @@ import { writeAudit } from "../audit";
 import { notifyEmployee, personName } from "../notify";
 import { companyDay } from "../lifecycle";
 import { assertPayrollOpen } from "../statutory-rules";
-import { basicAsOf, isMonthStart, isoDay, lockEmployeeForPay, round2, syncCurrentSalary, usableStructure, writeBasicRevision } from "../salary";
+import { STRUCTURE_ASSIGNMENT_REF, basicAsOf, isMonthStart, isoDay, lockEmployeeForPay, round2, structureChangeWaitsFor, syncCurrentSalary, usableStructure, writeBasicRevision } from "../salary";
 
 /**
  * Increments, promotions, corrections and restructures.
@@ -147,18 +147,17 @@ async function applyCurrent(tx: Tx, increment: SalaryIncrement, today: Date, act
 /**
  * A structure change moves EmployeeSalary.effectiveFrom, and payroll cannot
  * rebuild an older structure, so moving it before the previous month's payroll
- * is calculated would block that month. Wait (stay APPROVED) while the company
- * has payroll history and the month before the effective date has no
- * calculated run; the basic itself is already in SalaryRevision.
+ * is calculated would block that month. Wait (stay APPROVED) while the month
+ * before the effective date has no calculated run and still has to be paid on
+ * the old structure (structureChangeWaitsFor in salary.ts: payroll history, or
+ * the employee's attendance in that month); the basic itself is already in
+ * SalaryRevision. Structure assignments that had to wait use the same path.
  */
 async function structureMayMove(tx: Tx, increment: SalaryIncrement): Promise<boolean> {
   if (!increment.newStructureId) return true;
-  const from = increment.effectiveFrom;
-  const prev = new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth() - 1, 1));
-  const prevMonth = `${prev.getUTCFullYear()}-${String(prev.getUTCMonth() + 1).padStart(2, "0")}`;
-  const history = await tx.payrollRun.count({ where: { companyId: increment.companyId, month: { lt: prevMonth } } });
-  if (!history) return true;
-  return (await tx.payrollRun.count({ where: { companyId: increment.companyId, month: prevMonth, status: { in: ["COMPLETED", "LOCKED"] } } })) > 0;
+  const employee = await tx.employee.findUnique({ where: { id: increment.employeeId }, select: { dateOfJoining: true } });
+  if (!employee) return true;
+  return !(await structureChangeWaitsFor(tx, { companyId: increment.companyId, employeeId: increment.employeeId, effectiveFrom: increment.effectiveFrom, dateOfJoining: employee.dateOfJoining }));
 }
 
 async function actorOf(tx: Tx, request: ApprovalRequest, decision: "APPROVED" | "REJECTED" | "CANCELLED") {
@@ -236,9 +235,16 @@ export async function withdrawApprovedIncrement(tx: Tx, actor: Actor, incrementI
   const increment = await tx.salaryIncrement.findUniqueOrThrow({ where: { id: incrementId } });
   if (increment.status !== "APPROVED") throw new ApiError(409, "Only an approved increment that has not taken effect can be withdrawn here");
   const today = await companyDay(actor.companyId, tx);
-  if (increment.effectiveFrom <= today) throw new ApiError(409, "This increment has already taken effect; propose a salary correction instead");
+  // A structure assignment waiting for the previous month's payroll has not taken effect yet, whatever its date.
+  const scheduledAssignment = increment.sourceRef === STRUCTURE_ASSIGNMENT_REF;
+  if (increment.effectiveFrom <= today && !scheduledAssignment) throw new ApiError(409, "This increment has already taken effect; propose a salary correction instead");
   await assertPayrollOpen(tx, actor.companyId, increment.effectiveFrom, null, "Withdrawing this salary revision");
-  await tx.salaryRevision.deleteMany({ where: { employeeId: increment.employeeId, effectiveFrom: increment.effectiveFrom, basicAmount: increment.newBasic } });
+  // Remove the revision only when this change wrote it (an assignment may keep the basic).
+  if (!(scheduledAssignment && increment.oldBasic.equals(increment.newBasic))) {
+    await tx.salaryRevision.deleteMany({ where: { employeeId: increment.employeeId, effectiveFrom: increment.effectiveFrom, basicAmount: increment.newBasic } });
+    // A scheduled assignment already moved today's basic: put it back to the revision still in effect.
+    if (scheduledAssignment) await syncCurrentSalary(tx, { employee: await lockEmployeeForPay(tx, actor.companyId, increment.employeeId), today });
+  }
   const updated = await tx.salaryIncrement.update({ where: { id: increment.id }, data: { status: "CANCELLED" } });
   await notifyEmployee(tx, actor.companyId, increment.employeeId, { type: "PAYROLL", title: `Your ${KIND_LABELS[increment.kind].toLowerCase()} from ${isoDay(increment.effectiveFrom)} was withdrawn`, link: "/payroll" });
   await writeAudit({ companyId: actor.companyId, userId: actor.sub, action: "INCREMENT_WITHDRAWN", entity: INCREMENT_ENTITY, entityId: increment.id, meta: { reason, effectiveFrom: isoDay(increment.effectiveFrom) } }, tx);

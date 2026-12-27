@@ -115,7 +115,7 @@ export default function SalaryHoldsPage() {
           </Field>
           <Field label="Status">
             <select className="input" aria-label="Filter by status" value={status} onChange={(e) => setStatus(e.target.value)}>
-              <option value="live">Withheld or waiting</option>
+              <option value="live">Withheld, waiting or unpaid</option>
               <option value="">All</option>
               {view?.statuses.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
             </select>

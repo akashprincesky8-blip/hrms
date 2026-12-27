@@ -146,7 +146,7 @@ The sync endpoint is an SSRF-capable outbound POST, so it is hardened:
 | `GET/POST /api/invoices` | ADMIN, HR (GET: +MANAGER) | List (filters: status, client, date range) / create with server-computed totals |
 | `GET/PATCH/DELETE /api/invoices/:id` | ADMIN, HR (GET: +MANAGER) | Detail / status & payment transitions / delete drafts only |
 | `GET /api/invoices/:id/pdf` | ADMIN, HR, MANAGER | GST tax invoice PDF |
-| `GET /api/tally/status` | ADMIN, HR | TCP reachability + config + recent logs |
+| `GET /api/tally/status` | ADMIN, HR | Config + recent logs + last recorded check; contacts Tally (TCP reachability, companies, ledgers) only with `?probe=1` |
 | `GET /api/tally/export` | ADMIN, HR | XML download (`type=masters\|vouchers`, `version=…`) |
 | `POST /api/tally/sync` | ADMIN, HR | Direct push `{from, to, endpoint?, version?}` |
 

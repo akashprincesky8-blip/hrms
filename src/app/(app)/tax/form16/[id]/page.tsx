@@ -22,7 +22,7 @@ interface PartB {
   chapterVIA: { bySection: Record<string, number>; total: number };
   taxableIncome: number;
   tax: { onTotalIncome: number; rebate87A: number; surcharge: number; cess: number; total: number; relief89: number; netPayable: number };
-  tdsDeducted: { quarters: { quarter: string; months: string[]; amount: number }[]; total: number; previousEmployer: number };
+  tdsDeducted: { quarters: { quarter: string; months: string[]; amount: number }[]; total: number; previousEmployer: number; opening?: { throughMonth: string; amount: number } };
   balance: number;
   rulesSource: string;
   notes: string[];
@@ -145,6 +145,7 @@ export default function Form16View() {
                 {b.tdsDeducted.quarters.map((q) => (
                   <tr key={q.quarter}><td className="border border-slate-300 px-2 py-1">{q.quarter}</td><td className="border border-slate-300 px-2 py-1">{q.months.join(", ") || "—"}</td><td className="border border-slate-300 px-2 py-1 text-right tabular-nums">{fmtMoney(q.amount)}</td></tr>
                 ))}
+                {b.tdsDeducted.opening && <tr><td className="border border-slate-300 px-2 py-1" colSpan={2}>Opening YTD, months to {b.tdsDeducted.opening.throughMonth} (before payroll in this system)</td><td className="border border-slate-300 px-2 py-1 text-right tabular-nums">{fmtMoney(b.tdsDeducted.opening.amount)}</td></tr>}
                 {b.tdsDeducted.previousEmployer > 0 && <tr><td className="border border-slate-300 px-2 py-1" colSpan={2}>Previous employer</td><td className="border border-slate-300 px-2 py-1 text-right tabular-nums">{fmtMoney(b.tdsDeducted.previousEmployer)}</td></tr>}
                 <tr className="font-semibold"><td className="border border-slate-300 px-2 py-1" colSpan={2}>Total</td><td className="border border-slate-300 px-2 py-1 text-right tabular-nums">{fmtMoney(b.tdsDeducted.total + b.tdsDeducted.previousEmployer)}</td></tr>
                 <tr><td className="border border-slate-300 px-2 py-1" colSpan={2}>{b.balance >= 0 ? "Tax payable less TDS (shortfall)" : "TDS more than tax payable (refund due on filing)"}</td><td className="border border-slate-300 px-2 py-1 text-right tabular-nums">{fmtMoney(Math.abs(b.balance))}</td></tr>

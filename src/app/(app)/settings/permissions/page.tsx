@@ -123,6 +123,8 @@ export default function PermissionsPage() {
         <Badge tone={overriddenCount ? "amber" : "slate"}>{overriddenCount} override{overriddenCount === 1 ? "" : "s"}</Badge>
       </div>
 
+      {data.canEdit && <ComplianceReviewers />}
+
       {groups.map(([group, rows]) => (
         <Card key={group} title={group}>
           <div className="overflow-x-auto">
@@ -193,6 +195,66 @@ export default function PermissionsPage() {
         </Card>
       ))}
       {!groups.length && <p className="text-sm text-slate-500">No permissions differ from the defaults.</p>}
+    </div>
+  );
+}
+
+interface ReviewerAdmin { id: string; email: string; name: string; employeeCode: string | null; selected: boolean; fromEnv: boolean }
+
+/** The administrators who may approve compensation schedules (PF/ESI/PT terms) that HR proposes. */
+function ComplianceReviewers() {
+  const [admins, setAdmins] = useState<ReviewerAdmin[] | null>(null);
+  const [self, setSelf] = useState<string | null>(null);
+  const [chosen, setChosen] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const apply = (r: { admins: ReviewerAdmin[]; self?: string }) => {
+    setAdmins(r.admins);
+    setSelf(r.self ?? null);
+    setChosen(new Set(r.admins.filter((a) => a.selected).map((a) => a.id)));
+  };
+  useEffect(() => {
+    api<{ admins: ReviewerAdmin[]; self?: string }>("/api/settings/compliance-reviewers").then(apply, (e) => setError(e instanceof Error ? e.message : "Failed to load"));
+  }, []);
+  const changed = !!admins && admins.some((a) => a.selected !== chosen.has(a.id));
+  async function save() {
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await api<{ admins: ReviewerAdmin[]; self?: string }>("/api/settings/compliance-reviewers", { method: "PUT", body: JSON.stringify({ userIds: [...chosen] }) });
+      apply(r);
+      toast.success("Compliance reviewers saved");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Save failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div id="compliance-reviewers">
+      <Card title="Compliance reviewers" subtitle="Administrators who may approve the compensation schedules (PF, ESI and PT terms) that HR proposes. Nobody approves their own proposal or their own schedule, so choose at least two.">
+        {error && <p role="alert" className="mb-2 text-sm text-red-700">{error}</p>}
+        {!admins ? <Spinner /> : (
+          <div className="space-y-2">
+            {admins.map((a) => {
+              // Nobody designates themselves: another administrator adds you.
+              const ownUnset = a.id === self && !a.selected && !a.fromEnv;
+              return (
+              <label key={a.id} className="flex items-center gap-2 text-sm text-slate-700">
+                <input type="checkbox" aria-label={`Compliance reviewer ${a.name}`} checked={chosen.has(a.id) || a.fromEnv} disabled={a.fromEnv || ownUnset}
+                  onChange={(e) => setChosen((s) => { const next = new Set(s); if (e.target.checked) next.add(a.id); else next.delete(a.id); return next; })} />
+                <span className="font-medium">{a.name}</span>
+                <span className="text-xs text-slate-400">{a.employeeCode ?? ""} {a.email}</span>
+                {a.fromEnv && <Badge tone="slate">set on the server</Badge>}
+                {ownUnset && <span className="text-xs text-slate-500">(you: another administrator must add you)</span>}
+              </label>
+              );
+            })}
+            {admins.length < 2 && <p className="text-xs text-amber-700">Only one administrator: their own schedule needs a second administrator to approve it (Settings → Users).</p>}
+            <button className="btn-primary" onClick={save} disabled={busy || !changed}><Save size={15} /> {busy ? "Saving..." : "Save reviewers"}</button>
+          </div>
+        )}
+      </Card>
     </div>
   );
 }

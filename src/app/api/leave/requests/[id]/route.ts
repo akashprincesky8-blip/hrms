@@ -58,6 +58,11 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   // Conflict of interest: managers and HR cannot decide their own leave.
   if (isOwner && status !== "CANCELLED") return jsonError("Your own request has to be reviewed by someone else", 403);
   if (!reversing && isApprover && status === "CANCELLED" && !isOwner) return jsonError("Approvers should reject, not cancel, a request");
+  // A leave type that needs a document is approved with it; HR / admin may record why it is missing.
+  if (status === "APPROVED" && request.leaveType.requiresDocument && !request.attachmentUrl) {
+    if (!["ADMIN", "HR"].includes(session.role)) return jsonError(`${request.leaveType.name} needs a supporting document before approval; ask HR to approve it`, 409);
+    if (!note?.trim()) return jsonError("No document is attached: add a note saying why you are approving without it", 400);
+  }
 
   const settings = await getCompanySettings(session.companyId);
   const today = dateOnlyInTimeZone(new Date(), settings.timezone);
@@ -88,6 +93,9 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
         ? { pending: { decrement: request.days }, used: { increment: request.days } }
         : { pending: { decrement: request.days } },
     });
+    // Never leave a negative reservation behind (e.g. a request created before
+    // its balance row existed): pending is what open requests hold, at least 0.
+    await tx.leaveBalance.updateMany({ where: { id: balance.id, pending: { lt: 0 } }, data: { pending: 0 } });
     // Comp-off: approved leave draws on the oldest credits; a reversal gives them back.
     if (status === "APPROVED") {
       await consumeCompOffCredits(tx, request.employeeId, request.leaveTypeId, Number(request.days), year, request.leaveType.isCarryForward);

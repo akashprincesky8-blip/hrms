@@ -37,6 +37,9 @@ function personItems(nodes: Person[], me: string | null): Item[] {
   }));
 }
 
+const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+const countDepts = (nodes: Dept[]): number => nodes.reduce((sum, d) => sum + 1 + countDepts(d.children), 0);
+
 function deptItems(nodes: Dept[]): Item[] {
   return nodes.map((d) => ({
     id: d.id,
@@ -48,7 +51,7 @@ function deptItems(nodes: Dept[]): Item[] {
         <span className="text-xs text-slate-600">Head: {d.head ? `${d.head.name}${d.head.designation ? ` (${d.head.designation})` : ""}` : "—"}</span>
         {d.head?.exited && <Badge tone="red">Head has exited</Badge>}
         <span className="text-xs text-slate-400">{d.plant?.name ?? "All plants"}</span>
-        {d.headcount != null && <Badge>{d.headcount} people</Badge>}
+        {d.headcount != null && <Badge>{plural(d.headcount, "person", "people")}</Badge>}
       </span>
     ),
     children: deptItems(d.children),
@@ -191,7 +194,9 @@ export default function OrgChartPage() {
         <div>
           <h1 className="text-xl font-bold text-slate-800">Org chart</h1>
           <p className="text-sm text-slate-500">
-            {data ? `${data.total} people · ${data.scope === "TEAM" ? "your team" : data.scope === "OWN" ? "your reporting line" : "current staff"}` : "Reporting lines and departments"}
+            {!data ? "Reporting lines and departments"
+              : view === "departments" ? `${plural(countDepts(data.departments), "department", "departments")} · company structure`
+              : `${plural(data.total, "person", "people")} · ${data.scope === "TEAM" ? "your team" : data.scope === "OWN" ? "your reporting line" : "current staff"}`}
           </p>
         </div>
         <div role="group" aria-label="View" className="inline-flex rounded-lg border border-slate-200 p-0.5">

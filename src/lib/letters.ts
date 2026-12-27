@@ -48,6 +48,20 @@ export function renderTemplate(text: string, vars: LetterVars, options: { strict
   });
 }
 
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/**
+ * A date as letters print it: "26 Dec 2026". Date-only values are stored as
+ * UTC midnight, so the UTC calendar day is used; no Intl, so the text is the
+ * same on every server.
+ */
+export function letterDate(value: Date | string | null | undefined): string | null {
+  if (!value) return null;
+  const date = typeof value === "string" ? new Date(value.length === 10 ? `${value}T00:00:00Z` : value) : value;
+  if (Number.isNaN(date.getTime())) return null;
+  return `${String(date.getUTCDate()).padStart(2, "0")} ${MONTHS[date.getUTCMonth()]} ${date.getUTCFullYear()}`;
+}
+
 /** Next reference number like "OFFER/2026/0007", unique per company. */
 export async function nextLetterRef(tx: Tx, companyId: string, kind: string, on: Date): Promise<string> {
   const prefix = `${kind}/${on.getUTCFullYear()}/`;
@@ -88,7 +102,7 @@ export async function issueLetter(tx: Tx, input: IssueLetterInput): Promise<Issu
   }
   if (!subject || !body) throw new ApiError(400, "Choose a letter template or write the letter");
   const refNo = await nextLetterRef(tx, input.companyId, input.kind, input.issuedOn);
-  const vars: LetterVars = { ...input.vars, refNo, date: input.issuedOn.toISOString().slice(0, 10) };
+  const vars: LetterVars = { ...input.vars, refNo, date: letterDate(input.issuedOn) };
   return tx.issuedLetter.create({
     data: {
       companyId: input.companyId, templateId, kind: input.kind, refNo,
@@ -125,7 +139,7 @@ const v = (name: string, label: string, source: LetterVariable["source"] = "auto
 /** Filled for every letter: the reference and date, the company, and (when the letter is addressed to an employee) the employee. */
 export const COMMON_LETTER_VARIABLES: LetterVariable[] = [
   v("refNo", "Letter reference number, e.g. SHOW_CAUSE/2026/0001"),
-  v("date", "Issue date (YYYY-MM-DD)"),
+  v("date", "Issue date, e.g. 26 Dec 2026"),
   v("companyName", "Company name"),
   v("employeeName", "Employee full name"),
   v("firstName", "Employee first name"),
@@ -134,23 +148,24 @@ export const COMMON_LETTER_VARIABLES: LetterVariable[] = [
   v("designation", "Designation (blank if none)"),
   v("department", "Department (blank if none)"),
   v("plant", "Plant / location (blank if none)"),
-  v("joiningDate", "Date of joining (YYYY-MM-DD)"),
+  v("joiningDate", "Date of joining, e.g. 01 Apr 2022"),
 ];
 
 const CASE_VARS = [
   v("caseNo", "Disciplinary case number, e.g. DC/2026/0001"),
   v("category", "Misconduct category"),
-  v("incidentDate", "Incident date (YYYY-MM-DD)"),
+  v("incidentDate", "Incident date, e.g. 22 Dec 2026"),
   v("allegation", "Allegation as put to the employee"),
 ];
 const DECISION_VARS = [
   ...CASE_VARS,
   v("action", "Action decided, e.g. Written warning"),
-  v("actionFrom", "Action effective from (YYYY-MM-DD, or N/A)"),
-  v("actionTo", "Action effective to (YYYY-MM-DD, or N/A)"),
+  v("actionFrom", "Action effective from (a date, or N/A)"),
+  v("actionTo", "Action effective to (a date, or N/A)"),
   v("fineAmount", "Fine amount (or N/A)"),
+  v("actionSummary", "Action, with the fine amount when there is one, e.g. Fine of INR 250.00"),
   v("decisionNote", "Reasons for the decision"),
-  v("appealBy", "Last date to appeal (YYYY-MM-DD)"),
+  v("appealBy", "Last date to appeal, e.g. 10 Jan 2027"),
   v("appealDays", "Appeal window in days"),
 ];
 
@@ -165,7 +180,7 @@ export const LETTER_VARIABLES: Record<LetterKind, LetterVariable[]> = {
   APPOINTMENT: [v("ctcAnnual", "Annual CTC", "module"), v("probationMonths", "Probation in months", "module")],
   CONFIRMATION: [v("confirmedOn", "Confirmation date", "module")],
   INCREMENT: [v("effectiveFrom", "Effective from", "module"), v("ctcAnnual", "New annual CTC", "module")],
-  SHOW_CAUSE: [...CASE_VARS, v("replyBy", "Reply due by (YYYY-MM-DD)"), v("replyDays", "Reply window in days")],
+  SHOW_CAUSE: [...CASE_VARS, v("replyBy", "Reply due by, e.g. 02 Jan 2027"), v("replyDays", "Reply window in days")],
   WARNING: DECISION_VARS,
   SUSPENSION: DECISION_VARS,
   TERMINATION: DECISION_VARS,
@@ -194,14 +209,14 @@ export function variablesFor(kind: LetterKind): LetterVariable[] {
 
 /** Example values for previews (ASCII only). */
 export const SAMPLE_LETTER_VARS: LetterVars = {
-  refNo: "KIND/2026/0001", date: "2026-01-15", companyName: "Sample Industries Pvt Ltd",
+  refNo: "KIND/2026/0001", date: "15 Jan 2026", companyName: "Sample Industries Pvt Ltd",
   employeeName: "Asha Rao", firstName: "Asha", lastName: "Rao", employeeCode: "EMP001", designation: "Machine Operator",
-  department: "Production", plant: "Plant 1", joiningDate: "2022-04-01",
-  caseNo: "DC/2026/0001", category: "Absence without leave", incidentDate: "2026-01-05",
+  department: "Production", plant: "Plant 1", joiningDate: "01 Apr 2022",
+  caseNo: "DC/2026/0001", category: "Absence without leave", incidentDate: "05 Jan 2026",
   allegation: "You were absent from duty on 05-01-2026 without leave or intimation.",
-  replyBy: "2026-01-22", replyDays: 7, action: "Written warning", actionFrom: "N/A", actionTo: "N/A", fineAmount: "N/A",
-  decisionNote: "Your reply was considered and found unsatisfactory.", appealBy: "2026-02-14", appealDays: 15,
-  appealFiledOn: "2026-02-01", appealOutcome: "Rejected", appealDecision: "No new facts were brought out in the appeal.", originalAction: "Written warning",
+  replyBy: "22 Jan 2026", replyDays: 7, action: "Written warning", actionSummary: "Written warning", actionFrom: "N/A", actionTo: "N/A", fineAmount: "N/A",
+  decisionNote: "Your reply was considered and found unsatisfactory.", appealBy: "14 Feb 2026", appealDays: 15,
+  appealFiledOn: "01 Feb 2026", appealOutcome: "Rejected", appealDecision: "No new facts were brought out in the appeal.", originalAction: "Written warning",
   candidateName: "Asha Rao", ctcAnnual: "360000", validUntil: "2026-01-31", probationMonths: 6, confirmedOn: "2026-10-01",
   effectiveFrom: "2026-04-01", lastWorkingDay: "2026-03-31",
 };
@@ -214,7 +229,6 @@ export const DEFAULT_LETTER_TEMPLATES: Partial<Record<LetterKind, { subject: str
   SHOW_CAUSE: {
     subject: "Show-cause notice {{refNo}} ({{caseNo}})",
     body: [
-      "Ref: {{refNo}}", "Date: {{date}}", "", "To: {{employeeName}} ({{employeeCode}})", "",
       "Subject: Show-cause notice (case {{caseNo}})", "",
       "It has been reported that on {{incidentDate}}: {{allegation}}", "",
       "This, if proved, amounts to misconduct ({{category}}). You are hereby asked to explain in writing, on or before {{replyBy}}, why disciplinary action should not be taken against you.",
@@ -225,11 +239,10 @@ export const DEFAULT_LETTER_TEMPLATES: Partial<Record<LetterKind, { subject: str
   WARNING: {
     subject: "Warning letter {{refNo}} ({{caseNo}})",
     body: [
-      "Ref: {{refNo}}", "Date: {{date}}", "", "To: {{employeeName}} ({{employeeCode}})", "",
       "Subject: {{action}}", "",
       "With reference to case {{caseNo}} concerning the incident of {{incidentDate}}, your explanation and the record have been considered.",
       "{{decisionNote}}", "",
-      "Action: {{action}}. Fine: {{fineAmount}}.",
+      "Action: {{actionSummary}}.",
       "You are advised to be careful in future. A repetition may lead to stricter action.",
       "You may appeal against this decision on or before {{appealBy}}.", "",
       "For {{companyName}}",
@@ -238,7 +251,6 @@ export const DEFAULT_LETTER_TEMPLATES: Partial<Record<LetterKind, { subject: str
   SUSPENSION: {
     subject: "Suspension order {{refNo}} ({{caseNo}})",
     body: [
-      "Ref: {{refNo}}", "Date: {{date}}", "", "To: {{employeeName}} ({{employeeCode}})", "",
       "Subject: Suspension", "",
       "With reference to case {{caseNo}} concerning the incident of {{incidentDate}}, your explanation and the record have been considered.",
       "{{decisionNote}}", "",
@@ -250,7 +262,6 @@ export const DEFAULT_LETTER_TEMPLATES: Partial<Record<LetterKind, { subject: str
   TERMINATION: {
     subject: "Termination order {{refNo}} ({{caseNo}})",
     body: [
-      "Ref: {{refNo}}", "Date: {{date}}", "", "To: {{employeeName}} ({{employeeCode}})", "",
       "Subject: Termination of service", "",
       "With reference to case {{caseNo}} concerning the incident of {{incidentDate}}, your explanation and the record have been considered.",
       "{{decisionNote}}", "",
@@ -262,7 +273,6 @@ export const DEFAULT_LETTER_TEMPLATES: Partial<Record<LetterKind, { subject: str
   APPEAL_DECISION: {
     subject: "Decision on appeal {{refNo}} ({{caseNo}})",
     body: [
-      "Ref: {{refNo}}", "Date: {{date}}", "", "To: {{employeeName}} ({{employeeCode}})", "",
       "Subject: Decision on your appeal dated {{appealFiledOn}}", "",
       "Your appeal against the action \"{{originalAction}}\" in case {{caseNo}} has been considered.",
       "Outcome: {{appealOutcome}}.", "{{appealDecision}}", "",
@@ -273,7 +283,6 @@ export const DEFAULT_LETTER_TEMPLATES: Partial<Record<LetterKind, { subject: str
   OTHER: {
     subject: "Disciplinary order {{refNo}} ({{caseNo}})",
     body: [
-      "Ref: {{refNo}}", "Date: {{date}}", "", "To: {{employeeName}} ({{employeeCode}})", "",
       "Subject: {{action}}", "",
       "With reference to case {{caseNo}} concerning the incident of {{incidentDate}}, your explanation and the record have been considered.",
       "{{decisionNote}}", "",
@@ -284,11 +293,15 @@ export const DEFAULT_LETTER_TEMPLATES: Partial<Record<LetterKind, { subject: str
   },
 };
 
+/** `templateId` value that asks for the built-in wording even when the company has templates of the kind. */
+export const BUILT_IN_TEMPLATE = "builtin";
+
 /**
  * The wording to issue for a kind: the given template (must be active and of
  * that kind), else the company's first active template of the kind by name,
  * else the built-in default. `useCompanyTemplate: false` skips the company
- * lookup (used for OTHER, which is a catch-all kind).
+ * lookup (used for OTHER, which is a catch-all kind); `templateId:
+ * BUILT_IN_TEMPLATE` picks the built-in default directly.
  */
 export async function resolveLetterTemplate(
   tx: Pick<Tx, "letterTemplate">,
@@ -296,6 +309,11 @@ export async function resolveLetterTemplate(
   kind: LetterKind,
   options: { templateId?: string | null; useCompanyTemplate?: boolean } = {},
 ): Promise<{ templateId: string } | { subject: string; body: string }> {
+  if (options.templateId === BUILT_IN_TEMPLATE) {
+    const builtIn = DEFAULT_LETTER_TEMPLATES[kind];
+    if (!builtIn) throw new ApiError(400, `There is no built-in wording for a ${kind.toLowerCase().replace(/_/g, " ")} letter; choose a template`);
+    return { ...builtIn };
+  }
   if (options.templateId) {
     const template = await tx.letterTemplate.findFirst({ where: { id: options.templateId, companyId, isActive: true }, select: { id: true, kind: true } });
     if (!template) throw new ApiError(404, "Letter template not found or inactive");
@@ -326,6 +344,28 @@ export async function letterGaps(
   return missingVars(text, { ...vars, refNo: "x", date: "x" });
 }
 
+/**
+ * Refuse, before issuing, wording that `vars` cannot fill, with a message HR
+ * can act on: which template, which placeholders, and where to fix it.
+ */
+export async function assertLetterFillable(
+  tx: Pick<Tx, "letterTemplate">,
+  companyId: string,
+  kind: LetterKind,
+  wording: { templateId: string } | { subject: string; body: string },
+  vars: LetterVars,
+): Promise<void> {
+  const gaps = await letterGaps(tx, companyId, wording, vars);
+  if (!gaps.length) return;
+  const fields = gaps.map((name) => `{{${name}}}`).join(", ");
+  const label = kind.toLowerCase().replace(/_/g, " ");
+  if ("templateId" in wording) {
+    const template = await tx.letterTemplate.findFirst({ where: { id: wording.templateId, companyId }, select: { name: true } });
+    throw new ApiError(400, `The ${label} template "${template?.name ?? "selected"}" uses ${fields}, which HRMS cannot fill. Edit the template in Settings → Letter templates, or choose "Built-in wording".`);
+  }
+  throw new ApiError(400, `The ${label} letter needs ${fields}; fill them in first`);
+}
+
 /** Employee and company values for COMMON_LETTER_VARIABLES (refNo/date are added by issueLetter). */
 export async function employeeLetterVars(tx: Pick<Tx, "employee" | "company">, companyId: string, employeeId?: string | null): Promise<LetterVars> {
   const company = await tx.company.findUnique({ where: { id: companyId }, select: { name: true } });
@@ -341,6 +381,6 @@ export async function employeeLetterVars(tx: Pick<Tx, "employee" | "company">, c
     employeeName: [e.firstName, e.lastName].filter(Boolean).join(" ").trim(),
     firstName: e.firstName, lastName: e.lastName, employeeCode: e.employeeCode,
     designation: e.designation?.title ?? "", department: e.department?.name ?? "", plant: e.location?.name ?? "",
-    joiningDate: e.dateOfJoining.toISOString().slice(0, 10),
+    joiningDate: letterDate(e.dateOfJoining),
   };
 }

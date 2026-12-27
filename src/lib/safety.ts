@@ -5,7 +5,7 @@ import { ApiError } from "./errors";
 import { permissionScope, scopeAtLeast } from "./permissions";
 import { plantIdsFor, scopedEmployeeWhere } from "./plant-scope";
 import { dateOnlySchema } from "./validation";
-import { parseDateOnly } from "./utils";
+import { parseDateOnly, todayISO } from "./utils";
 import { lockKey } from "./db-lock";
 
 /**
@@ -96,8 +96,12 @@ export interface IncidentFields {
 
 const dayOf = (date: Date) => date.toISOString().slice(0, 10);
 
-/** First rule the merged incident breaks, or null when it is consistent. */
-export function incidentFieldError(f: IncidentFields, now: Date = new Date()): string | null {
+/**
+ * First rule the merged incident breaks, or null when it is consistent.
+ * `timeZone` is the company's: a date-only value (the authority report date)
+ * may not be after today there.
+ */
+export function incidentFieldError(f: IncidentFields, now: Date = new Date(), timeZone = "UTC"): string | null {
   if (f.lostDays != null && (!Number.isInteger(f.lostDays) || f.lostDays < 0 || f.lostDays > MAX_LOST_DAYS)) return `Lost days must be a whole number from 0 to ${MAX_LOST_DAYS}`;
   if (f.type !== "INJURY" && (f.injuredEmployeeId || f.injuryNature || f.bodyPart || (f.lostDays ?? 0) > 0)) {
     return "Only injury incidents record an injured person, the injury or lost days";
@@ -110,7 +114,7 @@ export function incidentFieldError(f: IncidentFields, now: Date = new Date()): s
   if (f.actionDueOn && dayOf(f.actionDueOn) < from) return "The action due date cannot be before the incident";
   if (f.authorityReportedOn) {
     if (dayOf(f.authorityReportedOn) < from) return "The authority cannot have been told before the incident";
-    if (f.authorityReportedOn.getTime() > now.getTime() + 36 * 3600_000) return "The authority report date cannot be in the future";
+    if (dayOf(f.authorityReportedOn) > todayISO(now, timeZone)) return "The authority report date cannot be in the future";
   }
   return null;
 }

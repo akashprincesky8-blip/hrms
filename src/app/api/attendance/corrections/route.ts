@@ -7,7 +7,7 @@ import { scopedEmployeeWhere } from "@/lib/plant-scope";
 import { writeAudit } from "@/lib/audit";
 import { notifyEmployee } from "@/lib/notify";
 import { getCompanySettings, isDateInLockedPayroll, PAYROLL_LOCKED_MESSAGE, resolveShift } from "@/lib/attendance";
-import { WORKED_STATUSES } from "@/lib/attendance-lock";
+import { attendanceLockedMessage, lockedAttendanceMonth, WORKED_STATUSES } from "@/lib/attendance-lock";
 import { computeDay, describeWriteRefusal, suspensionOn, syncOvertime } from "@/lib/punch-log";
 import { inOvernightTail, parseHHMM } from "@/lib/rules";
 import { addCalendarDays, dateOnlyInTimeZone, parseDateOnly, zonedDateTimeToUtc } from "@/lib/utils";
@@ -25,8 +25,12 @@ import { logError } from "@/lib/logger";
  * as such. A day of disciplinary suspension cannot be given punches or a
  * worked status (PRESENT, LATE, HALF_DAY): payroll pays it as suspension.
  *
+ * A regularization still pending for the day is closed (CANCELLED, with a
+ * note): approving it later would silently replace HR's correction.
+ *
  * `GET ?employeeId&date|month|from&to` — correction history; with
- * employeeId + date also the current record of that day.
+ * employeeId + date also the current record of that day, the pending
+ * regularization of that day, and why the day cannot be changed (locked).
  */
 const TIME = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "Time must be HH:MM");
 const STATUSES = ["PRESENT", "LATE", "HALF_DAY", "ABSENT", "WEEK_OFF", "HOLIDAY"] as const;
@@ -138,6 +142,10 @@ export const POST = handle(async (req: Request) => {
         },
       });
       await syncOvertime(tx, { companyId: session.companyId, employeeId: employee.id, date, shift, settings, computed: day.pair, reason: `Corrected by HR: ${input.reason}` });
+      const closed = await tx.regularizationRequest.updateMany({
+        where: { employeeId: employee.id, date, status: "PENDING" },
+        data: { status: "CANCELLED", reviewerId: session.employeeId ?? null, reviewedAt: new Date(), reviewNote: `Closed: HR corrected this day directly (${input.reason})` },
+      });
       const correction = await tx.attendanceCorrection.create({
         data: {
           companyId: session.companyId, employeeId: employee.id, date, attendanceId: record.id,
@@ -148,12 +156,14 @@ export const POST = handle(async (req: Request) => {
       });
       await writeAudit({
         companyId: session.companyId, userId: session.sub, action: "ATTENDANCE_CORRECTED", entity: "AttendanceRecord", entityId: record.id,
-        meta: { correctionId: correction.id, reason: input.reason, before: snapshot(current), after: snapshot(record) },
+        meta: { correctionId: correction.id, reason: input.reason, before: snapshot(current), after: snapshot(record), regularizationsClosed: closed.count },
       }, tx);
       await notifyEmployee(tx, session.companyId, employee.id, {
-        title: `Your attendance for ${input.date} was corrected by HR`, body: input.reason, link: "/attendance", type: "ATTENDANCE",
+        title: `Your attendance for ${input.date} was corrected by HR`,
+        body: closed.count ? `${input.reason}. Your pending regularization for this day was closed.` : input.reason,
+        link: "/attendance", type: "ATTENDANCE",
       });
-      return { record, correction };
+      return { record, correction, regularizationsClosed: closed.count };
     });
     return Response.json(result, { status: 201 });
   } catch (error) {
@@ -204,10 +214,19 @@ export const GET = handle(async (req: Request) => {
     : undefined;
   const settings = await getCompanySettings(session.companyId);
   const suspension = employeeId && date ? await suspensionOn(db, session.companyId, employeeId, date) : null;
+  // The day's state for the form: a pending regularization (closed by a
+  // correction) and a lock that refuses any change, so the form can say so.
+  const pendingRegularization = employeeId && date
+    ? await db.regularizationRequest.findFirst({ where: { employeeId, date, status: "PENDING" }, select: { id: true, checkInAt: true, checkOutAt: true, reason: true } })
+    : null;
+  const lockedMonth = employeeId && date ? await lockedAttendanceMonth(db, session.companyId, employeeId, date) : null;
+  const locked = employeeId && date
+    ? (lockedMonth ? attendanceLockedMessage(lockedMonth) : await isDateInLockedPayroll(session.companyId, date) ? PAYROLL_LOCKED_MESSAGE : null)
+    : null;
   return Response.json({
     timezone: settings.timezone,
     current: current === undefined ? undefined : current && { ...snapshot(current), id: current.id, date: current.date, shift: current.shiftType },
-    ...(employeeId && date ? { suspension: suspension && { caseNo: suspension.caseNo } } : {}),
+    ...(employeeId && date ? { suspension: suspension && { caseNo: suspension.caseNo }, pendingRegularization, locked } : {}),
     corrections: rows.map((r) => {
       const e = byId.get(r.employeeId);
       return {

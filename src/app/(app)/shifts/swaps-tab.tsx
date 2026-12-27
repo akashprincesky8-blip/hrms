@@ -51,7 +51,7 @@ export default function SwapsTab({ hasEmployee, canManage }: { hasEmployee: bool
   const [data, setData] = useState<{ mine: Swap[]; toMe: Swap[]; all: Swap[] } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [date, setDate] = useState(() => shiftIso(isoDate(new Date()), 1));
-  const [day, setDay] = useState<{ me: DayView | null; colleagues: Colleague[] } | null>(null);
+  const [day, setDay] = useState<{ me: DayView | null; colleagues: Colleague[]; reason?: string } | null>(null);
   const [targetId, setTargetId] = useState("");
   const [reason, setReason] = useState("");
   const [formMsg, setFormMsg] = useState<string | null>(null);
@@ -69,7 +69,7 @@ export default function SwapsTab({ hasEmployee, canManage }: { hasEmployee: bool
   useEffect(() => {
     if (!hasEmployee || !date) return;
     setTargetId("");
-    void api<{ me: DayView | null; colleagues: Colleague[] }>(`/api/shifts/swaps?view=colleagues&date=${date}`).then(setDay).catch((e) => setFormMsg(errorText(e)));
+    void api<{ me: DayView | null; colleagues: Colleague[]; reason?: string }>(`/api/shifts/swaps?view=colleagues&date=${date}`).then(setDay).catch((e) => setFormMsg(errorText(e)));
   }, [hasEmployee, date]);
 
   async function act(s: Swap, action: "accept" | "decline" | "cancel") {
@@ -104,10 +104,10 @@ export default function SwapsTab({ hasEmployee, canManage }: { hasEmployee: bool
     <div className="space-y-4">
       {error && <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600">{error}</p>}
       {hasEmployee && (
-        <Card title="Request a swap" subtitle="Trade your shift with a colleague at your plant for one future day. They accept first, then it goes for approval.">
+        <Card title="Request a swap" subtitle="Trade your shift with a colleague of your department at your plant for one future day. They accept first, then it goes for approval.">
           <div className="grid gap-3 sm:grid-cols-3">
             <Field label="Date"><input type="date" className="input" min={shiftIso(isoDate(new Date()), 1)} value={date} onChange={(e) => setDate(e.target.value)} /></Field>
-            <Field label="Colleague" hint={day ? (meOk ? `You are on ${day.me?.shift?.name}` : "You are not on a shift that day") : undefined}>
+            <Field label="Colleague" hint={day ? (meOk ? `You are on ${day.me?.shift?.name}` : day.reason ?? "You are not on a shift that day") : undefined}>
               <select className="input" value={targetId} disabled={!meOk} onChange={(e) => setTargetId(e.target.value)}>
                 <option value="">{candidates.length ? "Select colleague" : "No colleague on another shift"}</option>
                 {candidates.map((c) => <option key={c.id} value={c.id}>{c.firstName} {c.lastName} · {c.day?.shift?.name}</option>)}

@@ -334,16 +334,26 @@ export type VerifyCapacity = "HEAD" | "MANAGER" | "ON_BEHALF";
 
 /**
  * How the session may sign off each department: as its head
- * (Department.headEmployeeId), as a MANAGER with direct reports of that
- * department on the period's roll, or on behalf (HR/ADMIN holding
+ * (Department.headEmployeeId), as a MANAGER whose direct reports (plus
+ * themself) are everyone of that department on the period's roll, or on
+ * behalf (HR/ADMIN holding
  * attendance.lock for the scope; a note is then required).
  */
 export async function verifyCapacities(client: Client, session: LockSession, month: string, locationId: string | null, departments: RequiredDepartment[], canManage: boolean): Promise<Map<string | null, VerifyCapacity>> {
   const result = new Map<string | null, VerifyCapacity>();
-  let teamDepartments = new Set<string | null>();
+  const teamDepartments = new Set<string | null>();
   if (session.role === "MANAGER" && session.employeeId) {
-    const team = await client.employee.groupBy({ by: ["departmentId"], where: { AND: [rosterWhere(session.companyId, month, locationId), { managerId: session.employeeId }] } });
-    teamDepartments = new Set(team.map((t) => t.departmentId));
+    // A manager signs off a department only when its whole roll is their
+    // direct reports (and themself): people of the department they do not
+    // manage must be signed off by the head or by HR on behalf.
+    const roster = rosterWhere(session.companyId, month, locationId);
+    const team = await client.employee.groupBy({ by: ["departmentId"], where: { AND: [roster, { managerId: session.employeeId }] }, _count: { _all: true } });
+    const own = await client.employee.findFirst({ where: { AND: [roster, { id: session.employeeId }] }, select: { departmentId: true } });
+    for (const t of team) {
+      const covered = t._count._all + (own && own.departmentId === t.departmentId ? 1 : 0);
+      const dept = departments.find((d) => d.id === t.departmentId);
+      if (dept && covered >= dept.employees) teamDepartments.add(t.departmentId);
+    }
   }
   for (const dept of departments) {
     if (dept.id && session.employeeId && dept.headEmployeeId === session.employeeId) result.set(dept.id, "HEAD");
@@ -448,7 +458,7 @@ export async function verifyDepartment(session: LockSession, target: PeriodTarge
     const verifications = readVerifications(period.verificationsJson);
     if (verifications.some((v) => v.departmentId === dept.id)) throw new ApiError(409, `${dept.name} has already signed off`);
     const capacity = (await verifyCapacities(tx, session, month, locationId, [dept], canManage)).get(dept.id);
-    if (!capacity) throw new ApiError(403, "Only the department head, a manager of its team, or HR can sign off this department");
+    if (!capacity) throw new ApiError(403, "Only the department head, a manager of everyone in it, or HR can sign off this department");
     if (capacity === "ON_BEHALF" && (!note || note.length < 5)) throw new ApiError(400, "Add a note (at least 5 characters) when signing off on behalf of a department");
 
     const next = [...verifications, { departmentId: dept.id, userId: session.sub, at: new Date().toISOString(), note }];

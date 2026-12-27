@@ -313,4 +313,61 @@ describe("leave audit fixes", () => {
     expect((await deleteType(send("DELETE", `/api/leave/types?id=${leaveType.id}`), undefined)).status).toBe(200);
     expect(await shared.db.leaveType.count({ where: { id: leaveType.id } })).toBe(0);
   });
+
+  it("refuses leave in a locked attendance month and a full day the employee already punched in (B08/B09)", async () => {
+    const period = await shared.db.attendancePeriod.create({ data: { companyId: "c", month: "2032-01", locationId: "p1", status: "LOCKED" } });
+    try {
+      const locked = await apply(EMP, "lt-cl", "2032-01-12");
+      expect(locked.status).toBe(409);
+      expect((await locked.json()).error).toContain("2032-01 is locked");
+      // Another plant's lock does not apply.
+      await created(await apply(EMP2, "lt-cl", "2032-01-12"));
+    } finally {
+      await shared.db.attendancePeriod.delete({ where: { id: period.id } });
+    }
+
+    await shared.db.attendanceRecord.create({ data: { companyId: "c", employeeId: "e", date: d("2032-02-10"), status: "PRESENT", source: "PWA", checkInAt: new Date("2032-02-10T03:30:00.000Z") } });
+    const worked = await apply(EMP, "lt-cl", "2032-02-09", "2032-02-11");
+    expect(worked.status).toBe(409);
+    expect((await worked.json()).error).toContain("You punched in on 2032-02-10");
+    // Half a day of leave on that day is still possible.
+    await created(await apply(EMP, "lt-cl", "2032-02-10", "2032-02-10", { isHalfDay: true }));
+  });
+
+  it("needs the employee's own document for a leave type that requires one, before approval (B04)", async () => {
+    await shared.db.leaveType.create({ data: { id: "lt-med", companyId: "c", name: "Medical Leave", code: "MED", annualQuota: 30, requiresDocument: true } });
+    const doc = (id: string, employeeId: string) => shared.db.document.create({ data: { id, companyId: "c", ownerKind: "EMPLOYEE", employeeId, name: "Leave: Medical Leave", category: "Leave: Medical Leave", fileUrl: `/api/documents?id=${id}`, mime: "application/pdf" } });
+    await doc("doc-e", "e");
+    await doc("doc-e2", "e2");
+
+    const missing = await apply(EMP, "lt-med", "2032-03-02");
+    expect(missing.status).toBe(400);
+    expect((await missing.json()).error).toContain("needs a supporting document");
+    // Someone else's document cannot be attached.
+    expect((await apply(EMP, "lt-med", "2032-03-02", "2032-03-02", { documentId: "doc-e2" })).status).toBe(400);
+    const withDoc = await created(await apply(EMP, "lt-med", "2032-03-02", "2032-03-02", { documentId: "doc-e" }));
+    expect((await shared.db.leaveRequest.findUnique({ where: { id: withDoc.id } }))!.attachmentUrl).toBe("/api/documents?id=doc-e");
+    const pending = (await list(MGR)).pending as { id: string; attachmentUrl: string | null }[];
+    expect(pending.find((p) => p.id === withDoc.id)?.attachmentUrl).toBe("/api/documents?id=doc-e");
+    expect((await list(MGR)).canOpenAttachments).toBe(false);
+    expect((await list(HR)).canOpenAttachments).toBe(true);
+    expect((await review(MGR, withDoc.id, "APPROVED")).status).toBe(200);
+
+    // An older request without a document: the manager cannot approve it; HR can, with a note.
+    const legacy = await shared.db.leaveRequest.create({ data: { employeeId: "e", leaveTypeId: "lt-med", startDate: d("2032-03-09"), endDate: d("2032-03-09"), days: 1, reason: "Fever", status: "PENDING" } });
+    await shared.db.leaveBalance.update({ where: { employeeId_leaveTypeId_year: { employeeId: "e", leaveTypeId: "lt-med", year: 2032 } }, data: { pending: { increment: 1 } } });
+    expect((await review(MGR, legacy.id, "APPROVED")).status).toBe(409);
+    expect((await review(HR, legacy.id, "APPROVED")).status).toBe(400);
+    as(HR);
+    const noted = await reviewLeave(send("PATCH", `/api/leave/requests/${legacy.id}`, { status: "APPROVED", note: "Certificate seen on paper" }), { params: Promise.resolve({ id: legacy.id }) });
+    expect(noted.status, await noted.clone().text()).toBe(200);
+  });
+
+  it("never leaves a negative pending balance after a decision (B03)", async () => {
+    const request = await created(await apply(EMP, "lt-el", "2032-04-06"));
+    // A balance that missed the pending increment (an old seed) still ends at zero, not -1.
+    await shared.db.leaveBalance.update({ where: { employeeId_leaveTypeId_year: { employeeId: "e", leaveTypeId: "lt-el", year: 2032 } }, data: { pending: 0 } });
+    expect((await review(MGR, request.id, "REJECTED")).status).toBe(200);
+    expect(Number((await balance("e", "lt-el", 2032))!.pending)).toBe(0);
+  });
 });

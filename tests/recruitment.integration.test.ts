@@ -290,6 +290,27 @@ describe("recruitment (database)", () => {
     expect((await call(HR, patchInterview as Route, "PATCH", "/api/recruitment/interviews", { id: interviewId, action: "cancel" })).status).toBe(409);
   });
 
+  it("cancels pending rounds when a candidate is rejected and refuses feedback afterwards (A14)", async () => {
+    const at = new Date(Date.now() + 2 * 86400000).toISOString();
+    const first = await call(HR, scheduleRoute as Route, "POST", "/api/recruitment/interviews", { applicationId: ravi, scheduledAt: at, mode: "IN_PERSON", interviewerUserId: "u-mgr2" });
+    expect(first.status, JSON.stringify(first.body)).toBe(201);
+    expect((await call(MGR2, patchInterview as Route, "PATCH", "/api/recruitment/interviews", { id: first.body.interview.id, result: "PASS", rating: 3, feedback: "Fine on basics" })).status).toBe(200);
+    const second = await call(HR, scheduleRoute as Route, "POST", "/api/recruitment/interviews", { applicationId: ravi, scheduledAt: at, mode: "IN_PERSON", interviewerUserId: "u-mgr2" });
+    expect(second.status).toBe(201);
+    expect((await move(HR, ravi, "REJECTED", "Position filled internally")).body.application.stage).toBe("REJECTED");
+    // The pending round is gone and its interviewer told; the finished round stays as history.
+    expect(await db.interview.count({ where: { id: second.body.interview.id } })).toBe(0);
+    expect(await db.interview.count({ where: { id: first.body.interview.id } })).toBe(1);
+    expect(await db.notification.count({ where: { userId: "u-mgr2", title: { contains: "candidate was rejected" } } })).toBe(1);
+    const mine = await call(MGR2, listInterviews as Route, "GET", "/api/recruitment/interviews?mine=1");
+    const kept = mine.body.interviews.find((i: { id: string }) => i.id === first.body.interview.id);
+    expect(kept).toMatchObject({ canFeedback: false, canReschedule: false });
+    const detail = await call(HR, applicationDetail as Route, "GET", `/api/recruitment/applications/${ravi}`, undefined, ravi);
+    expect(detail.body.interviews.every((i: { canFeedback: boolean }) => !i.canFeedback)).toBe(true);
+    expect((await call(HR, patchInterview as Route, "PATCH", "/api/recruitment/interviews", { id: first.body.interview.id, result: "FAIL", rating: 2, feedback: "Changed my mind" })).status).toBe(409);
+    expect((await call(HR, patchInterview as Route, "PATCH", "/api/recruitment/interviews", { id: first.body.interview.id, scheduledAt: at })).status).toBe(409);
+  });
+
   let offerId = "";
 
   it("makes one live offer per candidate and sends it for approval", async () => {
@@ -405,6 +426,9 @@ describe("recruitment (database)", () => {
     const done = await convert(HR, offer.body.offer.id, { employeeCode: "EMP-NEW-2", firstName: "Meena", lastName: "Iyer", email: "meena@example.test", createLogin: false });
     expect(done.status, JSON.stringify(done.body)).toBe(201);
     expect(done.body.temporaryPassword).toBeUndefined();
+    // The round still pending at hiring is cancelled, not left open on the hired candidate.
+    expect(await db.interview.count({ where: { applicationId: id, result: "PENDING" } })).toBe(0);
+    expect(await db.auditLog.count({ where: { action: "INTERVIEW_CANCELLED", metaJson: { path: "$.applicationId", equals: id } } })).toBe(1);
     const requisition = await db.jobRequisition.findUniqueOrThrow({ where: { id: newPositionId } });
     expect([requisition.filledCount, requisition.status]).toEqual([2, "FILLED"]);
     expect(await db.jobOpening.count({ where: { requisitionId: newPositionId, isOpen: true } })).toBe(0);

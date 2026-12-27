@@ -8,6 +8,7 @@ import {
   salaryDeductions, taxRulesFor, taxableIncomeOf, type TaxRegimeName,
 } from "../income-tax";
 import { paidSettlementTax, settlementTotals } from "../settlement-tax";
+import { countedOpening } from "../tax-opening";
 
 /**
  * Form 16 for one employee and financial year.
@@ -57,7 +58,8 @@ export interface PartB {
   chapterVIA: { bySection: Record<string, number>; total: number };
   taxableIncome: number;
   tax: { onTotalIncome: number; rebate87A: number; surcharge: number; cess: number; total: number; relief89: number; netPayable: number };
-  tdsDeducted: { quarters: { quarter: string; months: string[]; amount: number }[]; total: number; previousEmployer: number };
+  /** `opening`: TDS of the opening YTD (months before payroll ran here), included in `total`. */
+  tdsDeducted: { quarters: { quarter: string; months: string[]; amount: number }[]; total: number; previousEmployer: number; opening?: { throughMonth: string; amount: number } };
   balance: number;
   rulesSource: string;
   notes: string[];
@@ -88,15 +90,17 @@ export async function buildPartB(tx: Tx, companyId: string, employeeId: string, 
   if (!rules) throw new ApiError(409, missingRuleMessage(fy, regime));
   // Only verified amounts reach a certificate.
   const verified = declaration?.status === "VERIFIED" ? countedItems(declaration) : [];
-  const pfPaid = round(slips.reduce((s, p) => s + payslipPfAndPt(p).pf, 0));
-  const ptPaid = round(slips.reduce((s, p) => s + payslipPfAndPt(p).pt, 0));
+  // Opening YTD: salary and TDS this company paid before its payroll ran here (tax-opening.ts).
+  const opening = await countedOpening(tx, companyId, fy, employeeId, slips.map((s) => s.payrollRun.month));
+  const pfPaid = round(slips.reduce((s, p) => s + payslipPfAndPt(p).pf, 0) + (opening?.pf ?? 0));
+  const ptPaid = round(slips.reduce((s, p) => s + payslipPfAndPt(p).pt, 0) + (opening?.pt ?? 0));
   // Employee PF counts under 80C and professional tax under 16(iii) where the rule allows them.
   const allowed = salaryDeductions(rules, { items: verified, employeePf: pfPaid, professionalTax: ptPaid });
   const previous = basis.counts ? basis.previous : null;
   const settled = settlementTotals(settlements);
 
   const fromSettlement = settled.gross;
-  const salary17_1 = round(slips.reduce((s, p) => s + payslipTaxableGross(p), 0) + fromSettlement);
+  const salary17_1 = round(slips.reduce((s, p) => s + payslipTaxableGross(p), 0) + fromSettlement + (opening?.salary ?? 0));
   const fromPrevious = round(previous?.income ?? 0);
   const totalSalary = round(salary17_1 + fromPrevious);
   const pick = (sections: readonly string[]) => Object.fromEntries(Object.entries(allowed.bySection).filter(([k, v]) => sections.includes(k) && v > 0));
@@ -128,12 +132,15 @@ export async function buildPartB(tx: Tx, companyId: string, employeeId: string, 
       amount: round(inQuarter.reduce((s, p) => s + payslipTds(p), 0) + fnf.reduce((s, t) => s + t.deducted, 0)),
     };
   });
-  const tdsTotal = round(quarters.reduce((s, q) => s + q.amount, 0));
+  // The opening TDS has no quarter split here: its own line, in the total.
+  const openingTds = opening ? { throughMonth: opening.throughMonth, amount: opening.tds } : null;
+  const tdsTotal = round(quarters.reduce((s, q) => s + q.amount, 0) + (openingTds?.amount ?? 0));
   const previousTds = round(previous?.tds ?? 0);
   const billing = employee.company.settings?.billingJson as { companyAddress?: unknown } | null | undefined;
   const start = Number(fy.slice(0, 4));
   const notes = [
     "Salary u/s 17(1) is gross earnings less loss of pay, late-arrival and unpaid gate-pass deductions and fine refunds, from payslips of completed or approved payroll runs; perquisites (17(2)) and profits in lieu of salary (17(3)) are not recorded by this system.",
+    ...(opening ? [`Includes the opening YTD HR entered for the months to ${opening.throughMonth}, before payroll ran in this system: salary INR ${opening.salary.toFixed(2)} and TDS INR ${opening.tds.toFixed(2)} (its quarters are not recorded here; check them against Part A).`] : []),
     ...(settlements.length ? [`Includes the paid full and final settlement: taxable components INR ${settled.gross.toFixed(2)} (exempt as entered by HR: gratuity INR ${settled.exemptGratuity.toFixed(2)}, leave encashment INR ${settled.exemptLeave.toFixed(2)}) and TDS INR ${settled.tds.toFixed(2)} deducted from it.`] : []),
     declaration?.status === "VERIFIED" ? "Deductions and exemptions are the amounts HR verified on the employee's declaration, limited by the tax rule." : "No verified declaration: no declared deductions or exemptions are included.",
     `Employee PF deducted by payroll (INR ${pfPaid.toFixed(2)}) is counted under section 80C and professional tax (INR ${ptPaid.toFixed(2)}) under section 16(iii) only where the tax rule allows them.`,
@@ -166,7 +173,7 @@ export async function buildPartB(tx: Tx, companyId: string, employeeId: string, 
     chapterVIA: { bySection: viaSections, total: viaTotal },
     taxableIncome: taxable,
     tax: { onTotalIncome: tax.tax, rebate87A: tax.rebate, surcharge: tax.surcharge, cess: tax.cess, total: tax.total, relief89: 0, netPayable: tax.total },
-    tdsDeducted: { quarters, total: tdsTotal, previousEmployer: previousTds },
+    tdsDeducted: { quarters, total: tdsTotal, previousEmployer: previousTds, ...(openingTds ? { opening: openingTds } : {}) },
     balance: round(tax.total - tdsTotal - previousTds),
     rulesSource: rules.source,
     notes,

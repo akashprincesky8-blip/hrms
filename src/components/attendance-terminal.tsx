@@ -209,6 +209,13 @@ export default function AttendanceTerminal({
   }
 
   async function punch(moment: "IN" | "OUT") {
+    // A check-out within 5 minutes of the check-in is usually a wrong button.
+    const since = today?.checkedInAt ? Date.now() - new Date(today.checkedInAt).getTime() : -1;
+    if (moment === "OUT" && since >= 0 && since < 5 * 60_000) {
+      const minutes = Math.floor(since / 60_000);
+      const ago = minutes < 1 ? "less than a minute" : `${minutes} minute${minutes === 1 ? "" : "s"}`;
+      if (!window.confirm(`You checked in ${ago} ago. Check out now? A day this short is not counted as worked.`)) return;
+    }
     setBusy("punch");
     setError("");
     try {

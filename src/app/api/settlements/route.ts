@@ -13,7 +13,7 @@ import {
 import { dateOnlySchema } from "@/lib/validation";
 import { closeSeparationForSettlement, settlementPrefill } from "@/lib/handlers/separation";
 import {
-  OVERRIDABLE_FIELDS, computeFnf, fnfPreview, missingOverrideReasons, reserveEncashmentDays, settleReservedDays, type OverridableField,
+  OVERRIDABLE_FIELDS, computeFnf, finalPayrollBlocker, fnfPreview, missingOverrideReasons, reserveEncashmentDays, settleReservedDays, type OverridableField,
 } from "@/lib/encashment";
 import { computeFnfTax, type StoredFnfTax } from "@/lib/settlement-tax";
 import { permissionScope, requirePermission } from "@/lib/permissions";
@@ -260,24 +260,13 @@ export const POST = handle(async (req) => {
           })
         )
           throw new ApiError(409, "Return assigned assets before clearance");
-        const lastDay = e.dateOfLeaving,
-          month = lastDay.toISOString().slice(0, 7);
-        const slip = await tx.payslip.findFirst({
-          where: {
-            employeeId: e.id,
-            payrollRun: { companyId, month, paidAt: { not: null } },
-          },
+        const lastDay = e.dateOfLeaving;
+        const blocker = await finalPayrollBlocker(tx, companyId, e.id, lastDay);
+        if (blocker) throw new ApiError(409, blocker);
+        const slip = await tx.payslip.findFirstOrThrow({
+          where: { employeeId: e.id, payrollRun: { companyId, month: lastDay.toISOString().slice(0, 7), paidAt: { not: null } } },
+          select: { id: true },
         });
-        if (
-          !slip ||
-          (await tx.payslip.count({
-            where: { employeeId: e.id, payrollRun: { paidAt: null } },
-          }))
-        )
-          throw new ApiError(
-            409,
-            "Complete final-month and pending payroll payments first. Enter only additional amounts here.",
-          );
         const dues = await tx.advanceDue.findMany({
           where: { employeeId: e.id, runId: null, settlementId: null },
         });

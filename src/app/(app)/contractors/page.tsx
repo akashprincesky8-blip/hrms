@@ -6,6 +6,7 @@ import { api, post, downloadCsv } from "@/lib/client";
 import { Card, EmptyState, Modal, Field, Spinner, Badge } from "@/components/ui";
 import ProviderLogins from "@/components/provider-logins";
 import { currentMonth, fmtDate, fmtMoney, fmtMinutes } from "@/lib/utils";
+import { SUPPLIER_INVOICE_GRACE_DAYS } from "@/lib/billing";
 
 type Provider = {
   id: string;
@@ -64,7 +65,7 @@ function SupplierInvoices({ contractorId, month }: { contractorId: string; month
     <details className="mt-3 text-sm"><summary className="cursor-pointer font-medium">Record a provider invoice</summary>
       <form className="mt-2 grid items-end gap-2 sm:grid-cols-3" onSubmit={async (e) => { e.preventDefault(); const form = e.currentTarget; const fd = new FormData(form); if (await act({ action: "create", contractorId, month, number: fd.get("number"), date: fd.get("date"), taxable: Number(fd.get("taxable")), gst: Number(fd.get("gst")), other: Number(fd.get("other") || 0), ...(String(fd.get("supplierGstin") || "").trim() ? { supplierGstin: String(fd.get("supplierGstin")).trim().toUpperCase() } : {}) })) form.reset(); }}>
         <Field label="Provider invoice number"><input name="number" required maxLength={60} className="input" /></Field>
-        <Field label="Invoice date"><input name="date" required type="date" className="input" /></Field>
+        <Field label="Invoice date" hint={`In ${month} or up to ${SUPPLIER_INVOICE_GRACE_DAYS} days after it`}><input name="date" required type="date" className="input" /></Field>
         <Field label="Taxable value (₹)"><input name="taxable" required type="number" step="0.01" min="0" className="input" /></Field>
         <Field label="GST (₹)"><input name="gst" required defaultValue="0" type="number" step="0.01" min="0" className="input" /></Field>
         <Field label="Other charges (₹)"><input name="other" defaultValue="0" type="number" step="0.01" min="0" className="input" /></Field>
@@ -73,10 +74,10 @@ function SupplierInvoices({ contractorId, month }: { contractorId: string; month
       </form></details>
     {(() => { const actionable = list.filter((r) => admin && (r.status === "APPROVED" || (r.status === "PENDING" && r.preparedBy !== me))); const waiting = list.filter((r) => r.status === "PENDING" && !actionable.includes(r)); return <>
     {waiting.length > 0 && <p className="mt-3 text-xs text-slate-500">{waiting.map((r) => r.number).join(", ")} — waiting for review by an administrator other than the one who recorded it.</p>}
-    {actionable.length > 0 && <div className="mt-3 grid gap-2">{actionable.map((r) => <form key={r.id} className="flex flex-wrap items-end gap-2 rounded-lg bg-slate-50 p-2 text-sm" onSubmit={async (e) => { e.preventDefault(); const fd = new FormData(e.currentTarget); const note = String(fd.get("note") || ""); if (r.status === "PENDING") { if (!admin) return setError("Only an administrator can review this invoice"); await act({ action: "review", id: r.id, approve: true, note: note || "Verified", supplementary: fd.get("supplementary") === "on" }); } else await act({ action: "pay", id: r.id, reference: String(fd.get("reference")), paidOn: String(fd.get("paidOn")) }); }}>
+    {actionable.length > 0 && <div className="mt-3 grid gap-2">{actionable.map((r) => <form key={r.id} className="flex flex-wrap items-end gap-2 rounded-lg bg-slate-50 p-2 text-sm" onSubmit={async (e) => { e.preventDefault(); const fd = new FormData(e.currentTarget); const note = String(fd.get("note") || ""); if (r.status === "PENDING") { if (!admin) return setError("Only an administrator can review this invoice"); const approve = ((e.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null)?.value !== "reject"; if (!approve && !window.confirm(`Reject ${r.number}? The provider sees it as rejected with your note.`)) return; await act({ action: "review", id: r.id, approve, note: note || "Verified", ...(approve ? { supplementary: fd.get("supplementary") === "on" } : {}) }); } else await act({ action: "pay", id: r.id, reference: String(fd.get("reference")), paidOn: String(fd.get("paidOn")) }); }}>
       <span className="font-medium">{r.number} · {r.status}</span>
       {r.status === "PENDING" ? <><Field label="Review note"><input name="note" className="input" minLength={3} required /></Field>{list.some((x) => x.id !== r.id && x.month === r.month && (x.status === "APPROVED" || x.status === "PAID")) && <label className="flex items-center gap-1.5 text-xs text-amber-800"><input type="checkbox" name="supplementary" /> Supplementary to the invoice already approved for this month</label>}</> : <><Field label="Bank reference"><input name="reference" required minLength={3} className="input" /></Field><Field label="Paid on"><input name="paidOn" type="date" required className="input" /></Field></>}
-      <button className="btn-secondary">{r.status === "PENDING" ? "Approve invoice" : "Record payment"}</button>
+      {r.status === "PENDING" ? <><button className="btn-secondary" value="approve">Approve invoice</button><button className="btn-secondary !text-red-700" value="reject">Reject invoice</button></> : <button className="btn-secondary">Record payment</button>}
     </form>)}</div>}</>; })()}
   </Card>;
 }

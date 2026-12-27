@@ -235,7 +235,7 @@ export function SecurityDesk({ caps }: { caps: Capabilities }) {
               <label className="flex items-start gap-2"><input type="checkbox" className="mt-0.5" checked={briefed} onChange={(e) => setBriefed(e.target.checked)} /> The visitor received the plant safety briefing and the PPE rules</label>
             </>
           )}
-          {pending?.kind === "check-out" && <p>{pending.pass.items.length ? "Check the items carried in leave with the visitor: " + pending.pass.items.map((i) => i.name).join(", ") : "Record that the visitor left."}</p>}
+          {pending?.kind === "check-out" && <p>{pending.pass.items.length ? "Check the items carried in leave with the visitor: " + pending.pass.items.map((i) => `${i.name}${i.qty > 1 ? ` ×${i.qty}` : ""}${i.serialNo ? ` (SN ${i.serialNo})` : ""}`).join(", ") : "Record that the visitor left."}</p>}
           {pending?.kind === "blacklist" && (
             <>
               <p>{pending.pass.visitor.blacklisted ? "The visitor may be invited again." : "The visitor is refused at every plant and their approved passes are cancelled."}</p>

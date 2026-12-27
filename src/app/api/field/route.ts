@@ -11,7 +11,7 @@ import {withTxRetry} from '@/lib/tx-retry';
 import {permissionScope,requirePermission,scopeAtLeast} from '@/lib/permissions';
 
 const text=z.string().trim().min(1).max(300);
-const location=z.object({lat:z.number().min(-90).max(90),lng:z.number().min(-180).max(180),accuracy:z.number().nonnegative()});
+const location=z.object({lat:z.number({message:'Enter the latitude'}).min(-90,'Latitude must be between -90 and 90').max(90,'Latitude must be between -90 and 90'),lng:z.number({message:'Enter the longitude'}).min(-180,'Longitude must be between -180 and 180').max(180,'Longitude must be between -180 and 180'),accuracy:z.number().nonnegative()});
 const event=z.discriminatedUnion('action',[
  location.extend({action:z.literal('site'),clientId:text,name:text,address:text,radius:z.number({message:'Enter the radius in metres'}).int('Radius must be a whole number of metres').min(1,'Radius must be 1 to 10000 metres').max(10000,'Radius must be 1 to 10000 metres')}).omit({accuracy:true}),
  z.object({action:z.literal('assign'),code:text,siteId:text,shiftId:text,start:dateOnlySchema,end:dateOnlySchema,supervisor:text,purpose:text}),
@@ -54,7 +54,9 @@ export const GET=handle(async req=>{
  return Response.json({admin,canReview,canRequest:requestScope!=='NONE',clients,sites,shifts,assignments,passes:passes.map(p=>({id:p.id,own:p.employeeId===employeeId,employee:p.attendance.employee,date:p.date,kind:p.kind,reason:p.reason,destination:p.destination,expectedAt:p.expectedAt,status:p.status,exitAt:p.exitAt,returnAt:p.returnAt,minutes:p.minutes,...(admin?{paid:p.paid,note:p.note,exitPoint:p.exitPoint,returnPoint:p.returnPoint,reviewer:p.reviewer}:{})}))});
 });
 export const POST=handle(async req=>{
- const parsed=event.safeParse(await req.json().catch(()=>null));if(!parsed.success){const radius=parsed.error.issues.find(i=>i.path[0]==='radius');return jsonError(radius?.message??'Check the site, dates, location and required details')}
+ const raw=await req.json().catch(()=>null);
+ // A site form gets the field that is wrong (radius, latitude, longitude); other actions the general message.
+ const parsed=event.safeParse(raw);if(!parsed.success){const fields=(raw as {action?:unknown}|null)?.action==='site'?['radius','lat','lng']:['radius'];const specific=parsed.error.issues.find(i=>fields.includes(String(i.path[0])));return jsonError(specific?.message??'Check the site, dates, location and required details')}
  const d=parsed.data;
  const session=await requireAuth(['site','assign','unassign','deactivate-site'].includes(d.action)?['ADMIN','HR']:undefined);
  const {companyId,sub,employeeId}=session;

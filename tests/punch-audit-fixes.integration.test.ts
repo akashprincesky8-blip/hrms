@@ -263,7 +263,16 @@ describe("punch pipeline audit fixes", () => {
     expect(asked.status).toBe(400);
     expect((await asked.json()).error).toMatch(/only records check-in/i);
 
-    // Check-out before any check-in: kept for HR review, nothing invented.
+    // Before the middle of the shift, an OUT scan with no check-in is someone
+    // who has not checked in yet: sent to the IN phone, no HR report.
+    vi.useFakeTimers({ toFake: ["Date"], now: at("2026-12-23", "08:50") });
+    const notYet = await scanAt(outPhone);
+    expect(notYet.status).toBe(409);
+    expect((await notYet.json()).error).toMatch(/check in at the check-in phone first/i);
+    expect(await shared.db.auditLog.count({ where: { action: "ATTENDANCE_MISSED_CHECK_IN" } })).toBe(0);
+
+    // Later in the day, a check-out before any check-in: kept for HR review, nothing invented.
+    vi.setSystemTime(at("2026-12-23", "14:00"));
     const early = await (await scanAt(outPhone)).json();
     expect(early.moment).toBe("OUT");
     const missed = await (await punchAt(outPhone, early)).json();

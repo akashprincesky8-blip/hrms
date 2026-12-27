@@ -56,21 +56,34 @@ export const GET = handle(async (req: Request) => {
 });
 
 const lineSchema = z.object({
-  description: z.string().min(1).max(200), hsnCode: z.string().max(20).optional().nullable(),
-  qty: z.number().positive().max(100000), rate: z.number().nonnegative(),
-  gstRate: z.number().refine((rate) => ALLOWED_GST_RATES.includes(rate), "Use a notified GST rate"),
+  description: z.string({ error: "Describe each invoice line" }).min(1, "Describe each invoice line").max(200, "A line description can have at most 200 characters"),
+  hsnCode: z.string().max(20, "HSN/SAC code can have at most 20 characters").optional().nullable(),
+  qty: z.number({ error: "Enter the quantity of each line" }).positive("Quantity must be more than zero").max(100000, "Quantity can be at most 100000"),
+  rate: z.number({ error: "Enter the rate of each line" }).nonnegative("Rate cannot be negative"),
+  gstRate: z.number({ error: "Choose the GST rate of each line" }).refine((rate) => ALLOWED_GST_RATES.includes(rate), "Use a notified GST rate"),
 });
 const createSchema = z.object({
   clientId: z.string().min(1), date: dateOnlySchema, dueDate: dateOnlySchema.optional().nullable(),
   discount: z.number().nonnegative().optional(), notes: z.string().max(500).optional().nullable(),
-  lines: z.array(lineSchema).min(1).max(MAX_LINES),
+  lines: z.array(lineSchema, { error: "Add at least one invoice line" }).min(1, "Add at least one invoice line").max(MAX_LINES, `An invoice can have at most ${MAX_LINES} lines`),
 });
+
+/** A line problem names the line ("Line 2: Enter the quantity of each line"); others read as issueMessage does. */
+function invoiceProblem(error: z.ZodError): string {
+  const issue = error.issues[0];
+  if (issue && !issue.path.length) return "Send the invoice details: client, invoice date and at least one line";
+  if (issue?.path[0] === "lines") {
+    const index = issue.path[1];
+    return typeof index === "number" ? `Line ${index + 1}: ${issue.message}` : issue.message;
+  }
+  return issueMessage(error, "Invalid invoice data");
+}
 
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR"]);
   await requirePermission(session, "invoices.view", "COMPANY");
   const parsed = createSchema.safeParse(await req.json().catch(() => null));
-  if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid invoice data"));
+  if (!parsed.success) return jsonError(invoiceProblem(parsed.error));
   const input = parsed.data;
   const client = await db.client.findFirst({ where: { id: input.clientId, companyId: session.companyId } });
   if (!client) return jsonError("Client not found", 404);

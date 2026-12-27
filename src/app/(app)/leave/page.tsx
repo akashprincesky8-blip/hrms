@@ -24,6 +24,7 @@ interface Request {
   reason: string;
   status: string;
   reviewNote: string | null;
+  attachmentUrl?: string | null;
   employee?: { firstName: string; lastName: string; employeeCode: string };
   leaveType: LeaveType;
 }
@@ -47,11 +48,14 @@ export default function LeavePage() {
   const [msg, setMsg] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [canOpenAttachments, setCanOpenAttachments] = useState(false);
+  // The supporting document is not kept in the draft: it is picked again after a reload.
+  const [attachment, setAttachment] = useState<File | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await api<{ leaveTypes: LeaveType[]; balances: Balance[]; requests: Request[]; total: number; pending: Request[]; pendingCount: number; isApprover: boolean; canReverseApproved: boolean; viewerEmployeeId: string | null; compOffExpiring?: CompOffExpiry[] }>(`/api/leave?page=${page}&pageSize=${PAGE_SIZE}`);
+      const data = await api<{ leaveTypes: LeaveType[]; balances: Balance[]; requests: Request[]; total: number; pending: Request[]; pendingCount: number; isApprover: boolean; canReverseApproved: boolean; viewerEmployeeId: string | null; compOffExpiring?: CompOffExpiry[]; canOpenAttachments?: boolean }>(`/api/leave?page=${page}&pageSize=${PAGE_SIZE}`);
       setTypes(data.leaveTypes);
       setBalances(data.balances);
       setRequests(data.requests);
@@ -62,6 +66,7 @@ export default function LeavePage() {
       setIsApprover(data.isApprover);
       setCanReverseApproved(data.canReverseApproved);
       setViewerEmployeeId(data.viewerEmployeeId);
+      setCanOpenAttachments(!!data.canOpenAttachments);
       setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load");
@@ -87,6 +92,7 @@ export default function LeavePage() {
 
   async function openApply() {
     setMsg(null);
+    setAttachment(null);
     const d = await loadDraft(DRAFT).catch(() => null);
     if (d) setForm({ leaveTypeId: d.leaveTypeId ?? "", startDate: d.startDate || todayISO(), endDate: d.endDate || todayISO(), isHalfDay: d.isHalfDay === "true", reason: d.reason ?? "" });
     setOpen(true);
@@ -95,11 +101,25 @@ export default function LeavePage() {
   async function apply() {
     if (busy) return;
     setMsg(null);
+    const type = types.find((t) => t.id === form.leaveTypeId);
+    if (type?.requiresDocument && !attachment) { setMsg(`${type.name} needs a supporting document. Attach it to apply.`); return; }
+    if (type?.requiresDocument && !navigator.onLine) { setMsg("Attaching a document needs a connection. Apply once you are back online."); return; }
     setBusy(true);
     try {
-      const result = await submitOrQueue("/api/leave", form, "Leave application");
+      let documentId: string | undefined;
+      if (type?.requiresDocument && attachment) {
+        const upload = new FormData();
+        upload.set("file", attachment);
+        upload.set("category", `Leave: ${type.name}`.slice(0, 80));
+        const res = await fetch("/api/documents", { method: "POST", body: upload });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || "The document could not be uploaded");
+        documentId = data.id;
+      }
+      const result = await submitOrQueue("/api/leave", documentId ? { ...form, documentId } : form, "Leave application");
       setOpen(false);
       setForm(blankForm());
+      setAttachment(null);
       await clearDraft(DRAFT).catch(() => {});
       setNotice(result.queued ? "You're offline: the leave application is saved on this device and will be sent when you reconnect. It is not submitted yet." : null);
       if (!result.queued) await load();
@@ -110,9 +130,15 @@ export default function LeavePage() {
     }
   }
 
-  async function review(id: string, status: "APPROVED" | "REJECTED") {
+  async function review(request: Request, status: "APPROVED" | "REJECTED") {
+    let note: string | undefined;
+    if (status === "APPROVED" && request.leaveType.requiresDocument && !request.attachmentUrl) {
+      const answer = window.prompt(`No document is attached to this ${request.leaveType.name}. Why are you approving it without one?`);
+      if (answer === null) return;
+      note = answer.trim();
+    }
     try {
-      await patch(`/api/leave/requests/${id}`, { status });
+      await patch(`/api/leave/requests/${request.id}`, note ? { status, note } : { status });
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed");
@@ -180,11 +206,18 @@ export default function LeavePage() {
                   <p className="text-xs text-slate-500">
                     {p.leaveType.name} · {fmtDate(p.startDate)} → {fmtDate(p.endDate)} ({p.days}d) · {p.reason}
                   </p>
+                  {p.leaveType.requiresDocument && (
+                    p.attachmentUrl
+                      ? canOpenAttachments
+                        ? <a className="text-xs font-medium text-brand-600 hover:underline" href={p.attachmentUrl}>Document attached · open</a>
+                        : <p className="text-xs text-slate-500">Document attached (HR checks it)</p>
+                      : <p className="text-xs text-amber-700">No document attached</p>
+                  )}
                 </div>
                 <Badge tone={statusTone(p.status)}>{p.status}</Badge>
                 <div className="flex gap-2">
-                  <button className="btn-primary !px-3 !py-1.5" aria-label={`Approve ${p.leaveType.name} for ${p.employee?.firstName ?? ""} ${p.employee?.lastName ?? ""}`} onClick={() => review(p.id, "APPROVED")}><Check size={14} /> Approve</button>
-                  <button className="btn-secondary !px-3 !py-1.5" aria-label={`Reject ${p.leaveType.name} for ${p.employee?.firstName ?? ""} ${p.employee?.lastName ?? ""}`} onClick={() => review(p.id, "REJECTED")}><X size={14} /> Reject</button>
+                  <button className="btn-primary !px-3 !py-1.5" aria-label={`Approve ${p.leaveType.name} for ${p.employee?.firstName ?? ""} ${p.employee?.lastName ?? ""}`} onClick={() => review(p, "APPROVED")}><Check size={14} /> Approve</button>
+                  <button className="btn-secondary !px-3 !py-1.5" aria-label={`Reject ${p.leaveType.name} for ${p.employee?.firstName ?? ""} ${p.employee?.lastName ?? ""}`} onClick={() => review(p, "REJECTED")}><X size={14} /> Reject</button>
                 </div>
               </div>
             ))}
@@ -259,9 +292,11 @@ export default function LeavePage() {
             </p>
           )}
           {types.find((t) => t.id === form.leaveTypeId)?.requiresDocument && (
-            <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
-              This leave type needs a supporting document (e.g. a medical certificate). Submit the document to HR; it is verified before approval.
-            </p>
+            <Field label="Supporting document (PDF, JPEG or PNG, up to 3 MB)">
+              <input type="file" className="input" aria-label="Supporting document" accept="application/pdf,image/jpeg,image/png"
+                onChange={(e) => setAttachment(e.target.files?.[0] ?? null)} />
+              <span className="mt-1 block text-xs text-amber-800">This leave type needs a document, for example a medical certificate. HR can open it before approving.</span>
+            </Field>
           )}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <Field label="From"><input type="date" className="input" aria-label="Leave from" value={form.startDate} onChange={(e) => setForm({ ...form, startDate: e.target.value, endDate: e.target.value > form.endDate ? e.target.value : form.endDate })} /></Field>

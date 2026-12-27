@@ -61,7 +61,7 @@ export default function SafetyPage() {
       <ErrorNote message={error} />
       {message && <p role="status" className="rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{message}</p>}
 
-      {viewer && (viewer.viewScope !== "NONE" || viewer.canManage) && <SummaryTiles from={filters.from} to={filters.to} locationId={filters.locationId} refreshKey={refreshKey} />}
+      {viewer && (viewer.viewScope !== "NONE" || viewer.canManage) && <SummaryTiles from={filters.from} to={filters.to} locationId={filters.locationId} refreshKey={refreshKey} rates={viewer.viewScope !== "OWN" || viewer.canManage} />}
 
       <div className="flex flex-wrap gap-2">
         <div className="relative min-w-[200px] flex-1">
@@ -104,7 +104,7 @@ export default function SafetyPage() {
                   <tr key={i.id} className="hover:bg-slate-50/60">
                     <td className="td">
                       <p className="font-medium">{i.incidentNo ?? "Unnumbered"}</p>
-                      <p className="text-[11px] text-slate-500">{i.typeLabel}{i.injured ? ` · ${personLabel(i.injured)}` : ""}{i.lostTime ? ` · ${i.lostDays} days lost` : ""}</p>
+                      <p className="text-[11px] text-slate-500">{i.typeLabel}{i.injured ? ` · ${personLabel(i.injured)}` : ""}{i.lostTime ? ` · ${i.lostDays} ${i.lostDays === 1 ? "day" : "days"} lost` : ""}</p>
                     </td>
                     <td className="td text-xs text-slate-600">{i.plant?.name ?? "No plant"}{i.area && <p className="text-[11px] text-slate-400">{i.area}</p>}</td>
                     <td className="td text-xs text-slate-600">{when(i.occurredAt ?? i.reportedAt)}</td>

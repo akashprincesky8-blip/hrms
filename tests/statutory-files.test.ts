@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   ECR_SEPARATOR, ESI_HEADERS, birthdayAt, buildEsiReturn, buildLwfReturn, buildPfEcr, buildPtReturn, earnedGross,
   employmentDays, exitReasonCode, findPtSlab, lineAmount, paidCalendarDays, resolveEsiRates, resolvePfRates, resolvePtSlabs,
-  rupees, slipState, toFilingSlip, type FilingEmployee, type FilingSlip,
+  rupees, slipState, stateFromPlantToday, toFilingSlip, type FilingEmployee, type FilingSlip,
 } from "../src/lib/statutory-files";
 import { DEFAULT_PAYROLL_RULES } from "../src/lib/rules";
 import { professionalTax, type PtPayload } from "../src/lib/statutory-rules";
@@ -69,8 +69,29 @@ describe("shared helpers", () => {
   });
   it("takes the state payroll recorded, else the current plant state", () => {
     expect(slipState(slip({ statutory: { state: "ka" } }))).toBe("KA");
-    expect(slipState(slip({ statutory: { state: null } }))).toBeNull();
+    expect(stateFromPlantToday(slip({ statutory: { state: "ka" } }))).toBe(false);
+    // Calculated while the plant had no state (audit C07): the plant's state today, flagged.
+    expect(slipState(slip({ statutory: { state: null } }))).toBe("MH");
+    expect(stateFromPlantToday(slip({ statutory: { state: null } }))).toBe(true);
+    expect(slipState(slip({ statutory: { state: null } }, { state: null }))).toBeNull();
     expect(slipState(slip())).toBe("MH");
+  });
+  it("takes NCP and ESI paid days from the unpaid days payroll stored (audit C03)", () => {
+    // November 2026: 30 days, 25 working days, payroll denominator 26.
+    const nov = { month: "2026-11", workingDaysPerMonth: 26 };
+    const joined = { dateOfJoining: new Date("2024-01-01T00:00:00Z") };
+    // 3 unpaid working days: LOP 3 x 26/25 = 3.12 used to give 4 NCP days; it is 3.
+    expect(paidCalendarDays(slip({ lopDays: 3.12, unpaidDays: 3 }, joined), nov)).toEqual({ paid: 27, ncp: 3, employed: 30 });
+    expect(paidCalendarDays(slip({ lopDays: 3.12 }, joined), nov)).toEqual({ paid: 26, ncp: 4, employed: 30 }); // old payslips: proration
+    // 5 unpaid days: ESI days paid 25.
+    expect(paidCalendarDays(slip({ lopDays: 5.2, unpaidDays: 5 }, joined), nov).paid).toBe(25);
+    // Never more NCP days than days employed.
+    const leaver = slip({ lopDays: 20, unpaidDays: 12 }, { ...joined, dateOfLeaving: new Date("2026-11-10T00:00:00Z") });
+    expect(paidCalendarDays(leaver, nov)).toEqual({ paid: 0, ncp: 10, employed: 10 });
+    // Read from componentsJson.inputs.unpaidDays.
+    const stored = toFilingSlip({ grossEarnings: 1, otPay: 0, lopDays: 3.12, componentsJson: { inputs: { unpaidDays: 3 } } }, emp(joined));
+    expect(stored.unpaidDays).toBe(3);
+    expect(toFilingSlip({ grossEarnings: 1, otPay: 0, lopDays: 0, componentsJson: {} }, emp()).unpaidDays).toBeNull();
   });
 });
 

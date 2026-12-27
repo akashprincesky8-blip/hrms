@@ -104,6 +104,13 @@ export interface LateRules {
   /** Late-mark count that triggers an HR notification */
   escalationAfterCount: number;
   allowRegularization: boolean;
+  /**
+   * A shift day with fewer worked minutes than this is ABSENT (flagged for HR
+   * review), never a paid HALF_DAY. Company policy; 0 means no minimum (a
+   * zero-minute day is still never a half day). Optional for stored rules
+   * saved before the setting existed (the default then applies).
+   */
+  minHalfDayMinutes?: number;
 }
 
 export const DEFAULT_OT_RULES: OvertimeRules = {
@@ -131,7 +138,28 @@ export const DEFAULT_LATE_RULES: LateRules = {
   lateMarkAmount: 100,
   escalationAfterCount: 5,
   allowRegularization: true,
+  // Product default (editable in Settings → Rule engines), not a statutory figure.
+  minHalfDayMinutes: 120,
 };
+
+/**
+ * Leave balances are stored to 2 decimals (Decimal(6,2)), so comp-off is
+ * credited to the nearest hundredth of a day: an 8-hour day's 60 minutes is
+ * 0.13 day (0.125 exactly), never floored to a tenth (which lost 12 minutes).
+ */
+export const COMP_OFF_STEPS_PER_DAY = 100;
+
+/** Comp-off minutes (times the comp-off rate) as leave days, to the nearest hundredth of a day. */
+export function compOffMinutesToDays(minutes: number, rate: number, hoursPerDay: number) {
+  const dayMinutes = Math.max(1, hoursPerDay) * 60;
+  return Math.round(((minutes * rate) / dayMinutes) * COMP_OFF_STEPS_PER_DAY) / COMP_OFF_STEPS_PER_DAY;
+}
+
+/** Minimum worked minutes for a half day (see LateRules.minHalfDayMinutes). */
+export function minHalfDayMinutes(rules: Pick<LateRules, "minHalfDayMinutes">): number {
+  const value = rules.minHalfDayMinutes;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : DEFAULT_LATE_RULES.minHalfDayMinutes!;
+}
 
 export const DEFAULT_PAYROLL_RULES: PayrollRules = {
   workingDaysPerMonth: 26,

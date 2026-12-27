@@ -13,7 +13,7 @@ import { monthSchema } from "@/lib/validation";
 import {
   ESTABLISHMENT_CODE_RE, ESTABLISHMENT_LABEL, buildEsiReturn, buildLwfReturn, buildPfEcr, buildPtReturn, establishmentOf,
   filingScopeKey, listEstablishments, payslipPlant, multipleEstablishmentsWarning, normalizeEstablishmentCode, parseFilingScope,
-  resolveEsiRates, resolvePfRates, resolvePtSlabs, scopesOverlap, slipState, toFilingSlip, unassignedWarning,
+  resolveEsiRates, resolvePfRates, resolvePtSlabs, scopesOverlap, slipState, stateFromPlantToday, toFilingSlip, unassignedWarning,
   type BuiltFile, type FilingSlip,
 } from "@/lib/statutory-files";
 import {
@@ -225,6 +225,9 @@ export const POST = handle(async (req) => {
     const unplaced = slips.filter((s) => !slipState(s)).length;
     if (unplaced) extra.push({ message: `${unplaced} employee(s) on this payroll have no plant state and are not in any state return. Assign their plant to include them.`, blocking: false });
     if (!allInState.length) return jsonError(`No employee on the ${month} payroll belongs to a plant in ${state}`, 422);
+    // Payslips calculated while their plant had no state: filed under the plant's state today.
+    const fromPlant = allInState.filter(stateFromPlantToday).map((s) => s.employee.employeeCode);
+    if (fromPlant.length) extra.push({ message: `${fromPlant.length} payslip(s) were calculated while their plant had no state (${fromPlant.slice(0, 20).join(", ")}${fromPlant.length > 20 ? ", ..." : ""}): they are included under the plant's state today, ${state}. Their deduction was worked out from the compensation schedule slabs; check the amounts against the ${state} rule before filing.`, blocking: false });
     const inState = narrow(allInState);
     if (!inState) return noneAt();
     if (kind === "PT_RETURN") {

@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { isTopFocusTrap, popFocusTrap, pushFocusTrap } from "@/lib/focus-trap-stack";
 
 // ---------- Shared toast notifications ----------
 //
@@ -123,22 +124,26 @@ export function focusableWithin(root: HTMLElement): HTMLElement[] {
   return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((el) => !el.hasAttribute("inert") && el.getAttribute("aria-hidden") !== "true" && (el.offsetParent !== null || el === document.activeElement));
 }
 
+// Nested traps: only the innermost acts (src/lib/focus-trap-stack.ts).
+export { isTopFocusTrap, popFocusTrap, pushFocusTrap };
+
 /**
  * Keep keyboard focus inside `ref` while `active`: Tab and Shift+Tab wrap
  * around, and focus that escapes (a click on the page behind, a script) is
  * pulled back. Focus moves into the container when the trap starts (onto
  * the container itself when it is focusable, e.g. a dialog with
  * tabIndex={-1}, else its first control) and back to whatever had it before
- * when it ends.
+ * when it ends. When traps are nested only the innermost one acts.
  */
 export function useFocusTrap(ref: RefObject<HTMLElement | null>, active: boolean) {
   useEffect(() => {
     const root = ref.current;
     if (!active || !root) return;
     const previouslyFocused = document.activeElement as HTMLElement | null;
-    if (!root.contains(document.activeElement)) (root.hasAttribute("tabindex") ? root : focusableWithin(root)[0] ?? root).focus();
+    pushFocusTrap(root);
+    if (isTopFocusTrap(root) && !root.contains(document.activeElement)) (root.hasAttribute("tabindex") ? root : focusableWithin(root)[0] ?? root).focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Tab") return;
+      if (e.key !== "Tab" || !isTopFocusTrap(root)) return;
       const items = focusableWithin(root);
       if (items.length === 0) { e.preventDefault(); root.focus(); return; }
       const first = items[0];
@@ -148,6 +153,7 @@ export function useFocusTrap(ref: RefObject<HTMLElement | null>, active: boolean
       else if (!e.shiftKey && (current === last || !root.contains(current))) { e.preventDefault(); first.focus(); }
     };
     const onFocusIn = (e: FocusEvent) => {
+      if (!isTopFocusTrap(root)) return;
       if (e.target instanceof Node && !root.contains(e.target)) (focusableWithin(root)[0] ?? root).focus();
     };
     document.addEventListener("keydown", onKey);
@@ -155,6 +161,7 @@ export function useFocusTrap(ref: RefObject<HTMLElement | null>, active: boolean
     return () => {
       document.removeEventListener("keydown", onKey);
       document.removeEventListener("focusin", onFocusIn);
+      popFocusTrap(root);
       previouslyFocused?.focus?.();
     };
   }, [ref, active]);

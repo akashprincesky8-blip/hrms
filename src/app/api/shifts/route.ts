@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
+import { ApiError, handle, requireAuth, jsonError, issueMessage } from "@/lib/api";
 import { parsePagination, paginationMeta, dateOnlySchema } from "@/lib/validation";
 import { addCalendarDays, dateOnlyInTimeZone, parseDateOnly } from "@/lib/utils";
 import { getCompanySettings, isRangeInLockedPayroll, PAYROLL_LOCKED_MESSAGE } from "@/lib/attendance";
@@ -46,14 +46,29 @@ export const GET = handle(async (req: Request) => {
   return Response.json({ shiftTypes, assignments, isApprover, canManage, hasEmployee: !!session.employeeId, ...paginationMeta(total,page.page,page.pageSize) });
 });
 
+/** Upper bound for a shift's late grace (a sanity limit; the grace must also be shorter than the shift). */
+const MAX_GRACE_MINUTES = 240;
+
+/**
+ * Why a shift's timings cannot work, or null: the unpaid break must be
+ * shorter than the shift (overnight shifts included) and the late grace
+ * shorter than the time actually worked.
+ */
+function shiftTimingProblem(t: { startTime: string; endTime: string; breakMinutes: number; graceMinutes: number }): string | null {
+  const { scheduledMinutes } = shiftWindow(t.startTime, t.endTime, t.breakMinutes);
+  if (t.startTime === t.endTime || !scheduledMinutes) return "Shift length must exceed its unpaid break";
+  if (t.graceMinutes >= scheduledMinutes) return `Grace minutes must be shorter than the shift's working time (${scheduledMinutes} minutes after the break)`;
+  return null;
+}
+
 const createSchema = z.object({
   action: z.literal("create"),
   name: z.string().min(1),
   code: z.string().min(1),
   startTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "Use HH:MM 24-hour format"),
   endTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "Use HH:MM 24-hour format"),
-  graceMinutes: z.number().int().min(0).default(10),
-  breakMinutes: z.number().int().min(0).default(60),
+  graceMinutes: z.number().int().min(0).max(MAX_GRACE_MINUTES).default(10),
+  breakMinutes: z.number().int().min(0).max(1440).default(60),
   isNightShift: z.boolean().default(false),
   workingDays: z.number().int().min(1).max(7).default(6),
   color: z.string().default("#4F46E5"),
@@ -76,8 +91,8 @@ const updateSchema = z.object({
   name: z.string().trim().min(1).optional(),
   startTime: time.optional(),
   endTime: time.optional(),
-  graceMinutes: z.number().int().min(0).optional(),
-  breakMinutes: z.number().int().min(0).optional(),
+  graceMinutes: z.number().int().min(0).max(MAX_GRACE_MINUTES).optional(),
+  breakMinutes: z.number().int().min(0).max(1440).optional(),
   isNightShift: z.boolean().optional(),
   workingDays: z.number().int().min(1).max(7).optional(),
   color: z.string().optional(),
@@ -101,11 +116,12 @@ export const POST = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR"]);
   await requirePermission(session, "shifts.manage", "PLANT");
   const parsed = bodySchema.safeParse(await req.json().catch(() => null));
-  if (!parsed.success) return jsonError("Invalid data");
+  if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid data"));
 
   const d = parsed.data;
   if (d.action === "create") {
-    if (d.startTime === d.endTime || !shiftWindow(d.startTime, d.endTime, d.breakMinutes).scheduledMinutes) return jsonError("Shift length must exceed its unpaid break");
+    const timing = shiftTimingProblem(d);
+    if (timing) return jsonError(timing);
     if (!(await ownPlant(session.companyId, d.locationId))) return jsonError("The plant does not belong to this company", 400);
     await assertPlant(session, d.locationId);
     const shiftType = await db.$transaction(async (tx) => {
@@ -195,7 +211,8 @@ async function updateShiftType(session: Session, d: z.infer<typeof updateSchema>
     startTime: d.startTime ?? current.startTime, endTime: d.endTime ?? current.endTime, breakMinutes: d.breakMinutes ?? current.breakMinutes,
     graceMinutes: d.graceMinutes ?? current.graceMinutes, workingDays: d.workingDays ?? current.workingDays, isNightShift: d.isNightShift ?? current.isNightShift,
   };
-  if (next.startTime === next.endTime || !shiftWindow(next.startTime, next.endTime, next.breakMinutes).scheduledMinutes) return jsonError("Shift length must exceed its unpaid break");
+  const timing = shiftTimingProblem(next);
+  if (timing) return jsonError(timing);
   if (!(await ownPlant(session.companyId, d.locationId))) return jsonError("The plant does not belong to this company", 400);
   await assertPlant(session, d.locationId);
   const timingChanged = (Object.keys(next) as (keyof typeof next)[]).some((key) => next[key] !== current[key]);

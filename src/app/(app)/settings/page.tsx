@@ -21,6 +21,7 @@ interface LateRules {
   graceMinutes: number; lateMarksBeforeHalfDay: number;
   deductionType: string; perMinuteAmount: number; lateMarkAmount: number;
   escalationAfterCount: number; allowRegularization: boolean;
+  minHalfDayMinutes?: number;
 }
 interface PayrollRules {
   workingDaysPerMonth: number; hoursPerDay: number; countryPreset: "IN" | "NONE";
@@ -37,16 +38,17 @@ interface PayrollRules {
 interface Dept { id: string; name: string; code: string; _count: { employees: number } }
 interface Designation { id: string; title: string; level: number }
 interface Holiday { id: string; name: string; date: string; isPaid: boolean; region: string | null }
-interface WorkLocation { id: string; name: string; address: string | null; geoLat?: number | null; geoLng?: number | null; geoFenceRadiusM: number; employeeCount: number; hasGeoFence: boolean }
+interface WorkLocation { id: string; name: string; address: string | null; state?: string | null; geoLat?: number | null; geoLng?: number | null; geoFenceRadiusM: number; employeeCount: number; hasGeoFence: boolean }
+interface StateOption { code: string; name: string }
 interface LeaveTypeRow {
   id: string; name: string; code: string; annualQuota: number; accrualPerMonth: number;
   isCarryForward: boolean; maxCarryForward: number; isEncashable: boolean; requiresDocument: boolean; isPaid: boolean;
   sandwichRule: boolean; accrualMode: "ANNUAL" | "MONTHLY";
   requestCount: number; balanceCount: number;
 }
-type LocationForm = { name: string; address: string; geoLat: string; geoLng: string; geoFenceRadiusM: number };
+type LocationForm = { name: string; address: string; state: string; geoLat: string; geoLng: string; geoFenceRadiusM: number };
 type LeaveTypeForm = Omit<LeaveTypeRow, "id" | "requestCount" | "balanceCount">;
-const EMPTY_LOCATION: LocationForm = { name: "", address: "", geoLat: "", geoLng: "", geoFenceRadiusM: 200 };
+const EMPTY_LOCATION: LocationForm = { name: "", address: "", state: "", geoLat: "", geoLng: "", geoFenceRadiusM: 200 };
 const EMPTY_LEAVE_TYPE: LeaveTypeForm = { name: "", code: "", annualQuota: 12, accrualPerMonth: 0, isCarryForward: false, maxCarryForward: 0, isEncashable: false, requiresDocument: false, isPaid: true, sandwichRule: false, accrualMode: "ANNUAL" };
 interface Announcement { id: string; title: string; body: string; publishedAt: string }
 interface AppUser { id: string; email: string; role: string; isActive: boolean; mustChangePassword: boolean; employee?: { firstName: string; lastName: string; employeeCode: string } | null }
@@ -90,6 +92,10 @@ export default function SettingsPage() {
   const [isAdmin, setIsAdmin] = useState(false);
   const [users, setUsers] = useState<AppUser[]>([]);
   const [locations, setLocations] = useState<WorkLocation[]>([]);
+  const [states, setStates] = useState<StateOption[]>([]);
+  // The device and PIN sections call APIs that refuse roles without the permission.
+  const [canManageDevices, setCanManageDevices] = useState(false);
+  const [canManagePins, setCanManagePins] = useState(false);
   const [leaveTypes, setLeaveTypes] = useState<LeaveTypeRow[]>([]);
   const [locationModal, setLocationModal] = useState<{ id: string | null } | null>(null);
   const [locationForm, setLocationForm] = useState<LocationForm>(EMPTY_LOCATION);
@@ -119,7 +125,7 @@ export default function SettingsPage() {
         settings: { otRules: OtRules; lateRules: LateRules; payrollRules: PayrollRules; enforceGeoFence: boolean };
         billing: Billing;
         attendanceLock?: { attendanceLockRequired: boolean; duplicatePunchMinutes: number };
-        viewer: { role: string };
+        viewer: { role: string; canManageDevices?: boolean; canManagePins?: boolean };
       }>("/api/settings");
       setIndianEntity(data.company.country === "IN");
       setCompanyName(data.company.name);
@@ -134,15 +140,20 @@ export default function SettingsPage() {
       setBilling(data.billing ?? {});
       setIsEditor(["ADMIN", "HR"].includes(data.viewer.role));
       setIsAdmin(data.viewer.role === "ADMIN");
+      setCanManageDevices(data.viewer.canManageDevices === true);
+      setCanManagePins(data.viewer.canManagePins === true);
+      // A deep link to a section this role cannot open falls back to the rules.
+      setSection((s) => (s === "devices" && !data.viewer.canManageDevices) || (s === "terminal" && !data.viewer.canManagePins) ? "rules" : s);
 
       const [org, hol, ann, loc, lt] = await Promise.all([
         api<{ departments: Dept[]; designations: Designation[] }>("/api/departments"),
         api<{ holidays: Holiday[]; year: number }>("/api/holidays"),
         api<{ announcements: Announcement[] }>("/api/announcements"),
-        api<{ locations: WorkLocation[] }>("/api/locations"),
+        api<{ locations: WorkLocation[]; states?: StateOption[] }>("/api/locations"),
         api<{ leaveTypes: LeaveTypeRow[] }>("/api/leave/types"),
       ]);
       setLocations(loc.locations);
+      setStates(loc.states ?? []);
       setLeaveTypes(lt.leaveTypes);
       setDepartments(org.departments);
       setDesignations(org.designations);
@@ -163,6 +174,19 @@ export default function SettingsPage() {
   useEffect(() => {
     load();
   }, [load]);
+
+  // Deep link: /settings?section=devices (or terminal) opens that tab.
+  const [deepLinked, setDeepLinked] = useState(false);
+  useEffect(() => {
+    const wanted = new URLSearchParams(window.location.search).get("section");
+    if (wanted === "devices" || wanted === "terminal") {
+      setSection(wanted);
+      setDeepLinked(true);
+    }
+  }, []);
+  useEffect(() => {
+    if (deepLinked && !loading) document.getElementById("settings-sections")?.scrollIntoView({ block: "start" });
+  }, [deepLinked, loading]);
 
   async function save() {
     setSaving(true);
@@ -274,7 +298,7 @@ export default function SettingsPage() {
   function openLocation(l?: WorkLocation) {
     setModalMsg(null);
     setLocationForm(l
-      ? { name: l.name, address: l.address ?? "", geoLat: l.geoLat != null ? String(l.geoLat) : "", geoLng: l.geoLng != null ? String(l.geoLng) : "", geoFenceRadiusM: l.geoFenceRadiusM }
+      ? { name: l.name, address: l.address ?? "", state: l.state ?? "", geoLat: l.geoLat != null ? String(l.geoLat) : "", geoLng: l.geoLng != null ? String(l.geoLng) : "", geoFenceRadiusM: l.geoFenceRadiusM }
       : EMPTY_LOCATION);
     setLocationModal({ id: l?.id ?? null });
   }
@@ -301,6 +325,8 @@ export default function SettingsPage() {
     const body = {
       name: locationForm.name,
       address: locationForm.address || null,
+      // State/UT drives state-wise PT, LWF and minimum wages (same field as Settings → Plants).
+      state: locationForm.state || null,
       geoLat: lat ? Number(lat) : null,
       geoLng: lng ? Number(lng) : null,
       geoFenceRadiusM: Math.round(locationForm.geoFenceRadiusM),
@@ -385,6 +411,25 @@ export default function SettingsPage() {
     }
   }
 
+  /**
+   * Changes that grant administrator/HR rights, take them away, lock a user
+   * out or reset their password ask first. A cancelled role change leaves the
+   * select on the stored role (it is controlled by `user.role`).
+   */
+  function confirmUserChange(user: AppUser, change: { role?: string; isActive?: boolean; resetPassword?: boolean }) {
+    const who = user.employee ? `${user.employee.firstName} ${user.employee.lastName} (${user.email})` : user.email;
+    let question: string | null = null;
+    if (change.role && change.role !== user.role && [change.role, user.role].some((role) => role === "ADMIN" || role === "HR")) {
+      question = `Change the role of ${who} from ${user.role} to ${change.role}? ${change.role === "ADMIN" || change.role === "HR" ? "They get access to employee, pay and company data at their next request." : "They lose their current access at their next request."}`;
+    } else if (change.isActive === false) {
+      question = `Deactivate ${who}? They are signed out and cannot sign in until reactivated.`;
+    } else if (change.resetPassword) {
+      question = `Reset the password of ${who}? Their sessions end now and they must sign in with a one-time password shown next.`;
+    }
+    if (question && !window.confirm(question)) return;
+    void updateUser(user.id, change);
+  }
+
   const num = (label: string, value: number, onChange: (v: number) => void, step = 1, hint?: string) => (
     <Field label={label} hint={hint}>
       <input type="number" className="input" step={step} value={value} onChange={(e) => onChange(Number(e.target.value))} />
@@ -419,6 +464,8 @@ export default function SettingsPage() {
       {msg && <p className="rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{msg}</p>}
       {err && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{err}</p>}
 
+      {/* Read-only roles see the policy but cannot type into it (it would be silently lost: there is no Save for them). */}
+      <fieldset disabled={!isAdmin} className="min-w-0">
       <Card title="Company">
         <div className="grid gap-3 sm:grid-cols-2">
           <Field label="Company name"><input className="input" value={companyName} onChange={(e) => setCompanyName(e.target.value)} /></Field>
@@ -435,6 +482,7 @@ export default function SettingsPage() {
           </label>
         </div>
       </Card>
+      </fieldset>
 
       <Card title="Attendance lock & punches" subtitle="Month-end attendance sign-off before payroll" action={isEditor ? <Link href="/attendance/lock" className="text-xs font-medium text-brand-700 hover:underline">Open attendance lock</Link> : undefined}>
         <div className="grid gap-3 sm:grid-cols-2">
@@ -530,7 +578,7 @@ export default function SettingsPage() {
               {locations.map((l) => (
                 <div key={l.id} className="flex items-start justify-between gap-2 rounded-lg border border-slate-100 bg-slate-50 px-3 py-2">
                   <div className="min-w-0">
-                    <p className="text-sm font-medium text-slate-700">{l.name}</p>
+                    <p className="text-sm font-medium text-slate-700">{l.name}{l.state ? <span className="ml-1.5 text-[11px] font-normal text-slate-400">{l.state}</span> : null}</p>
                     {l.address && <p className="truncate text-[11px] text-slate-500">{l.address}</p>}
                     <p className="text-[11px] text-slate-500">
                       {l.hasGeoFence ? `${l.geoLat?.toFixed(4)}, ${l.geoLng?.toFixed(4)} · ${l.geoFenceRadiusM} m radius` : "No coordinates — geo-fence not applied"} · {l.employeeCount} employee{l.employeeCount === 1 ? "" : "s"}
@@ -639,10 +687,10 @@ export default function SettingsPage() {
         <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">Rules & policies</h2>
         <p className="text-xs text-slate-400">Overtime, late-arrival, payroll and billing rules — saved with the Save settings button</p>
       </div>
-      <nav className="flex gap-2" aria-label="Settings section">
+      <nav id="settings-sections" className="flex scroll-mt-20 gap-2" aria-label="Settings section">
         <button className={section === "rules" ? "btn-primary" : "btn-secondary"} onClick={() => setSection("rules")}>Rule engines</button>
-        <button className={section === "devices" ? "btn-primary" : "btn-secondary"} onClick={() => setSection("devices")}>Face attendance & devices</button>
-        <button className={section === "terminal" ? "btn-primary" : "btn-secondary"} onClick={() => setSection("terminal")}>Attendance terminal</button>
+        {canManageDevices && <button className={section === "devices" ? "btn-primary" : "btn-secondary"} onClick={() => setSection("devices")}>Face attendance & devices</button>}
+        {canManagePins && <button className={section === "terminal" ? "btn-primary" : "btn-secondary"} onClick={() => setSection("terminal")}>Attendance terminal</button>}
       </nav>
       {section === "devices" ? <BiometricsPanel canManage={isAdmin} /> : section === "terminal" ? <>
         <Card title="Shared attendance terminal" subtitle="Install this app on the office phone/tablet kept at the door — no smartphone needed by employees.">
@@ -657,6 +705,8 @@ export default function SettingsPage() {
         <TerminalPinsPanel canManage={isEditor} />
       </> : <>
 
+      {/* Rule cards are read-only for roles that cannot save them. */}
+      <fieldset disabled={!isAdmin} className="min-w-0 space-y-5">
       <Card title="Overtime engine" subtitle="Applies to every punch beyond the shift — the manufacturing-grade OT engine">
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <label className="flex items-center gap-2 text-sm text-slate-600">
@@ -692,6 +742,7 @@ export default function SettingsPage() {
           {num("Per-minute amount", late.perMinuteAmount, (v) => setLate({ ...late, perMinuteAmount: v }), 1)}
           {num("Per late-mark amount", late.lateMarkAmount, (v) => setLate({ ...late, lateMarkAmount: v }), 10)}
           {num("Escalate after N marks", late.escalationAfterCount, (v) => setLate({ ...late, escalationAfterCount: v }), 1, "HR notification threshold")}
+          {num("Minimum minutes for a half day", late.minHalfDayMinutes ?? 120, (v) => setLate({ ...late, minHalfDayMinutes: Math.max(0, Math.round(v)) }), 15, "Less worked time than this marks the day absent for HR review, not a paid half day")}
           <label className="flex items-center gap-2 text-sm text-slate-600">
             <input type="checkbox" checked={late.allowRegularization} onChange={(e) => setLate({ ...late, allowRegularization: e.target.checked })} /> Allow regularization requests
           </label>
@@ -728,6 +779,7 @@ export default function SettingsPage() {
         </label>
         <p className="mt-3 text-xs text-slate-500">Indian statutory terms are read-only here. Verify rates and eligibility against applicable notifications before payment. Defaults are estimates, not a compliance certification.</p>
       </Card>
+      </fieldset>
 
       {/* ---- Billing & Tally ERP ---- (saved with company settings: admin only) */}
       {isAdmin && (
@@ -814,12 +866,12 @@ export default function SettingsPage() {
                   // Provider logins are managed from Contractors → Provider logins.
                   <span className="w-36 text-xs text-slate-500">Labour provider</span>
                 ) : (
-                  <select aria-label={`Role of ${user.email}`} className="input !w-36" value={user.role} onChange={(e) => updateUser(user.id, { role: e.target.value })}>
+                  <select aria-label={`Role of ${user.email}`} className="input !w-36" value={user.role} onChange={(e) => confirmUserChange(user, { role: e.target.value })}>
                     {["ADMIN", "HR", "MANAGER", "EMPLOYEE"].map((role) => <option key={role}>{role}</option>)}
                   </select>
                 )}
-                <label className="flex items-center gap-1.5 text-xs text-slate-600"><input type="checkbox" checked={user.isActive} onChange={(e) => updateUser(user.id, { isActive: e.target.checked })} /> Active</label>
-                <button className="btn-secondary !px-2.5 !py-1.5" onClick={() => updateUser(user.id, { resetPassword: true })}>Reset password</button>
+                <label className="flex items-center gap-1.5 text-xs text-slate-600"><input type="checkbox" checked={user.isActive} onChange={(e) => confirmUserChange(user, { isActive: e.target.checked })} /> Active</label>
+                <button className="btn-secondary !px-2.5 !py-1.5" onClick={() => confirmUserChange(user, { resetPassword: true })}>Reset password</button>
               </div>
             ))}
           </div>
@@ -890,6 +942,12 @@ export default function SettingsPage() {
         <div className="space-y-3">
           <Field label="Location name"><input className="input" value={locationForm.name} onChange={(e) => setLocationForm({ ...locationForm, name: e.target.value })} placeholder="Pune Plant" /></Field>
           <Field label="Address"><input className="input" value={locationForm.address} onChange={(e) => setLocationForm({ ...locationForm, address: e.target.value })} placeholder="MIDC Bhosari, Pune" /></Field>
+          <Field label="State / UT" hint="Drives state-wise PT, LWF and minimum wages">
+            <select className="input" value={locationForm.state} onChange={(e) => setLocationForm({ ...locationForm, state: e.target.value })}>
+              <option value="">Not set</option>
+              {states.map((s) => <option key={s.code} value={s.code}>{s.code} · {s.name}</option>)}
+            </select>
+          </Field>
           <div className="grid grid-cols-2 gap-3">
             <Field label="Latitude"><input className="input" inputMode="decimal" value={locationForm.geoLat} onChange={(e) => setLocationForm({ ...locationForm, geoLat: e.target.value })} placeholder="18.6298" /></Field>
             <Field label="Longitude"><input className="input" inputMode="decimal" value={locationForm.geoLng} onChange={(e) => setLocationForm({ ...locationForm, geoLng: e.target.value })} placeholder="73.7997" /></Field>

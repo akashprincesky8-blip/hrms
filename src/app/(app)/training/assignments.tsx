@@ -5,7 +5,7 @@ import { ExternalLink, RefreshCcw, Search, UserPlus } from "lucide-react";
 import { api, patch, post } from "@/lib/client";
 import { Badge, Card, EmptyState, Field, Modal, Spinner } from "@/components/ui";
 import { fmtDate, fmtInstantDate, todayISO } from "@/lib/utils";
-import { CERT_LABELS, certTone, Notice, personName, STATUS_LABELS, statusTone, Table, useSubmit, type Assignment, type Program, type TrainingSession, type Viewer } from "./shared";
+import { CERT_LABELS, certTone, Notice, personName, seats, STATUS_LABELS, statusTone, Table, useSubmit, type Assignment, type Program, type TrainingSession, type Viewer } from "./shared";
 
 const FILTERS = [["", "All"], ["NOMINATED", "Awaiting approval"], ["ASSIGNED", "Assigned"], ["FAILED", "Failed"], ["ABSENT", "Absent"], ["COMPLETED", "Completed"], ["REJECTED", "Rejected"], ["CANCELLED", "Cancelled"]] as const;
 
@@ -134,7 +134,7 @@ function AssignDialog({ programs, canManage, onClose, onDone }: { programs: Prog
           <Field label="Session (optional)">
             <select className="input" value={sessionId} onChange={(e) => setSessionId(e.target.value)} disabled={!programId}>
               <option value="">Book later</option>
-              {sessions.map((s) => <option key={s.id} value={s.id} disabled={!s.seatsLeft}>{fmtInstantDate(s.startsAt)} · {s.location?.name ?? "All plants"} · {s.seatsLeft} seats</option>)}
+              {sessions.map((s) => <option key={s.id} value={s.id} disabled={!s.seatsLeft}>{fmtInstantDate(s.startsAt)} · {s.location?.name ?? "All plants"} · {seats(s.seatsLeft ?? 0)}</option>)}
             </select>
           </Field>
           <Field label="Complete by (optional)"><input type="date" className="input" min={todayISO()} value={dueDate} onChange={(e) => setDueDate(e.target.value)} /></Field>
@@ -176,7 +176,7 @@ function ScheduleDialog({ row, onClose, onDone }: { row: Assignment; onClose: ()
         <Field label="Session">
           <select className="input" value={sessionId} onChange={(e) => setSessionId(e.target.value)}>
             <option value="">No session</option>
-            {sessions.map((s) => <option key={s.id} value={s.id} disabled={!s.seatsLeft && s.id !== row.sessionId}>{fmtInstantDate(s.startsAt)} · {s.location?.name ?? "All plants"} · {s.seatsLeft} seats</option>)}
+            {sessions.map((s) => <option key={s.id} value={s.id} disabled={!s.seatsLeft && s.id !== row.sessionId}>{fmtInstantDate(s.startsAt)} · {s.location?.name ?? "All plants"} · {seats(s.seatsLeft ?? 0)}</option>)}
           </select>
         </Field>
         {errorView}

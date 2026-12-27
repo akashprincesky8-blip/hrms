@@ -20,7 +20,38 @@ export const ifscSchema = z.string().trim().toUpperCase().max(20)
   .refine((value) => value === "" || IFSC_RE.test(value), "Bank IFSC must look like HDFC0001234 (4 letters, 0, then 6 letters or digits)");
 export const uanSchema = z.string().trim().max(30)
   .refine((value) => value === "" || UAN_RE.test(value), "UAN number must be 12 digits");
-export const bankAccountSchema = z.string().trim().max(50);
+export const BANK_ACCOUNT_RE = /^\d{9,18}$/;
+// Indian bank account numbers are 9 to 18 digits; spaces and dashes typed
+// while copying from a passbook are dropped first.
+export const bankAccountSchema = z.string().trim().max(50).transform((value) => value.replace(/[\s-]/g, ""))
+  .refine((value) => value === "" || BANK_ACCOUNT_RE.test(value), "Bank account must be 9 to 18 digits");
+
+const ageOn = (dateOfBirth: string, day: string) => {
+  const years = Number(day.slice(0, 4)) - Number(dateOfBirth.slice(0, 4));
+  return day.slice(5) < dateOfBirth.slice(5) ? years - 1 : years;
+};
+
+/**
+ * Date of birth against the date of joining (both YYYY-MM-DD) and today in
+ * the company time zone. Clearly impossible values are refused: a date in
+ * the future, on or after the joining date, or before 1900. HRMS has no
+ * company minimum-age rule, so a joiner under 18 is only warned about: the
+ * law restricts employing children and adolescents, and HR must confirm the
+ * employment is permitted.
+ */
+export function dateOfBirthCheck(dateOfBirth: string, dateOfJoining: string, today: string): { error?: string; warning?: string } {
+  if (dateOfBirth > today) return { error: "Date of birth cannot be in the future" };
+  if (dateOfBirth < "1900-01-01") return { error: "Date of birth is before 1900; check the year" };
+  if (dateOfBirth >= dateOfJoining) return { error: "Date of birth must be before the date of joining" };
+  const age = ageOn(dateOfBirth, dateOfJoining);
+  if (age < 18) {
+    return {
+      warning: `This employee is ${age} on the date of joining (under 18). The law restricts the employment of children and adolescents `
+        + "(in India, the Child and Adolescent Labour (Prohibition and Regulation) Act, 1986, and the Factories Act, 1948): confirm the work is permitted for their age.",
+    };
+  }
+  return {};
+}
 /** Skill category the published MIN_WAGE rule is looked up by (DB CHECK holds the same list). */
 export const skillCategorySchema = z.enum(SKILL_CATEGORIES, { error: `Skill category must be one of ${SKILL_CATEGORIES.join(", ")}` });
 

@@ -15,6 +15,7 @@ interface Snapshot {
   workedMinutes: number;
   otMinutes: number;
 }
+interface PendingRegularization { id: string; checkInAt: string; checkOutAt: string; reason: string }
 interface Current extends Snapshot { id: string; shift: { name: string; startTime: string; endTime: string } | null }
 interface Correction {
   id: string;
@@ -49,6 +50,9 @@ export default function AttendanceCorrectionsPage() {
   const [timezone, setTimezone] = useState("Asia/Kolkata");
   const [current, setCurrent] = useState<Current | null | undefined>(undefined);
   const [suspension, setSuspension] = useState<{ caseNo: string } | null>(null);
+  // Why the day cannot be changed (locked attendance or payroll month), and a regularization still pending for it.
+  const [locked, setLocked] = useState<string | null>(null);
+  const [pendingReg, setPendingReg] = useState<PendingRegularization | null>(null);
   const [dayHistory, setDayHistory] = useState<Correction[]>([]);
   const [history, setHistory] = useState<Correction[]>([]);
   const [month, setMonth] = useState(currentMonth());
@@ -89,14 +93,15 @@ export default function AttendanceCorrectionsPage() {
   const loadDay = useCallback(async () => {
     if (!employeeId || !date) return;
     setError(null);
-    setMsg(null);
     try {
-      const data = await api<{ current: Current | null; corrections: Correction[]; timezone: string; suspension?: { caseNo: string } | null }>(
+      const data = await api<{ current: Current | null; corrections: Correction[]; timezone: string; suspension?: { caseNo: string } | null; locked?: string | null; pendingRegularization?: PendingRegularization | null }>(
         `/api/attendance/corrections?employeeId=${encodeURIComponent(employeeId)}&date=${date}`,
       );
       setTimezone(data.timezone);
       setCurrent(data.current);
       setSuspension(data.suspension ?? null);
+      setLocked(data.locked ?? null);
+      setPendingReg(data.pendingRegularization ?? null);
       setDayHistory(data.corrections);
       setForm({ checkIn: clock(data.current?.checkInAt, data.timezone), checkOut: clock(data.current?.checkOutAt, data.timezone), status: "", reason: "" });
     } catch (e) {
@@ -106,6 +111,8 @@ export default function AttendanceCorrectionsPage() {
   }, [employeeId, date]);
 
   useEffect(() => {
+    // A message about the previous person or day no longer applies; after a save it stays.
+    setMsg(null);
     if (employeeId && date) void loadDay();
   }, [employeeId, date, loadDay]);
 
@@ -150,7 +157,14 @@ export default function AttendanceCorrectionsPage() {
       </div>
 
       {msg && <p role="status" className="rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{msg}</p>}
-      {error && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
+      {error && (
+        <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">
+          {error}
+          {current === undefined && employeeId && date && (
+            <button type="button" className="ml-2 font-medium underline" onClick={() => void loadDay()}>Try again</button>
+          )}
+        </p>
+      )}
 
       <Card title="Find the day">
         <div className="grid gap-3 md:grid-cols-[1fr_1fr_auto] md:items-end">
@@ -186,7 +200,15 @@ export default function AttendanceCorrectionsPage() {
               Under disciplinary suspension on this day (case {suspension.caseNo}). The day cannot have punches or be marked present, late or half day; clear the punches or mark it absent.
             </p>
           )}
-          <div className="grid gap-3 sm:grid-cols-3">
+          {locked && (
+            <p role="alert" className="mb-3 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{locked} This day cannot be corrected.</p>
+          )}
+          {pendingReg && !locked && (
+            <p role="note" className="mb-3 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800">
+              The employee&apos;s regularization request for this day is still pending ({clock(pendingReg.checkInAt, timezone)} → {clock(pendingReg.checkOutAt, timezone)}: “{pendingReg.reason}”). Saving a correction closes that request.
+            </p>
+          )}
+          <fieldset disabled={!!locked} className="grid gap-3 disabled:opacity-60 sm:grid-cols-3">
             <Field label="Check-in" hint="Empty = no check-in">
               <input type="time" className="input" value={form.checkIn} onChange={(e) => setForm({ ...form, checkIn: e.target.value })} />
             </Field>
@@ -199,14 +221,14 @@ export default function AttendanceCorrectionsPage() {
                 {STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
               </select>
             </Field>
-          </div>
+          </fieldset>
           <div className="mt-3">
             <Field label="Reason (required, at least 10 characters)" hint="e.g. Machine at gate 2 was offline; IN time confirmed by supervisor">
-              <textarea className="input" rows={2} maxLength={500} value={form.reason} onChange={(e) => setForm({ ...form, reason: e.target.value })} />
+              <textarea className="input" rows={2} maxLength={500} disabled={!!locked} value={form.reason} onChange={(e) => setForm({ ...form, reason: e.target.value })} />
             </Field>
           </div>
           <div className="mt-3 flex justify-end">
-            <button className="btn-primary" disabled={!reasonOk || !changed || saving} onClick={() => void save()}>
+            <button className="btn-primary" disabled={!!locked || !reasonOk || !changed || saving} onClick={() => void save()}>
               <Save size={15} /> {saving ? "Saving…" : "Save correction"}
             </button>
           </div>

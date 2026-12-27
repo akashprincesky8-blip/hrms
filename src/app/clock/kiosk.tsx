@@ -90,11 +90,11 @@ export default function KioskScreen() {
   const loadKiosk = useCallback(async (key: string) => {
     setMessage("");
     try {
-      const [infoRes, rows] = await Promise.all([
-        fetch("/api/punch", { headers: { "x-device-key": key } }),
-        loadEnrolled(key),
-      ]);
+      // The device check first: a wrong or disabled key must show the
+      // server's "not registered" reason, not a roster loading error.
+      const infoRes = await fetch("/api/punch", { headers: { "x-device-key": key } });
       if (!infoRes.ok) throw new Error((await infoRes.json().catch(() => ({}))).error || "This device is not registered");
+      const rows = await loadEnrolled(key);
       setInfo((await infoRes.json()) as KioskInfo);
       setRoster(rows);
       setDeviceKey(key);
@@ -123,6 +123,42 @@ export default function KioskScreen() {
     };
     timer = window.setTimeout(refresh, 30 * 60 * 1000);
     return () => window.clearTimeout(timer);
+  }, [deviceKey]);
+
+  useEffect(() => {
+    // Heartbeat while /clock is open, so HR sees this phone as online on the
+    // Attendance devices page even when nobody has scanned for a while. A
+    // phone that is switched off, closed or offline stops sending it.
+    if (!deviceKey) return;
+    let timer: number | undefined;
+    let stopped = false;
+    let sending = false;
+    const beat = async () => {
+      if (sending) return;
+      sending = true;
+      window.clearTimeout(timer);
+      let everyMin = 5;
+      try {
+        const res = await fetch("/api/devices/heartbeat", { method: "POST", headers: { "x-device-key": deviceKey } });
+        const body = res.ok ? ((await res.json()) as { heartbeatIntervalMin?: number }) : null;
+        // Twice per interval: one lost beat never shows the phone offline.
+        if (body?.heartbeatIntervalMin) everyMin = Math.min(5, Math.max(1, body.heartbeatIntervalMin / 2));
+      } catch {
+        // No network: try again on the next beat.
+      }
+      sending = false;
+      if (!stopped) timer = window.setTimeout(() => void beat(), everyMin * 60 * 1000);
+    };
+    const onWake = () => { if (document.visibilityState === "visible") void beat(); };
+    void beat();
+    document.addEventListener("visibilitychange", onWake);
+    window.addEventListener("online", onWake);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onWake);
+      window.removeEventListener("online", onWake);
+    };
   }, [deviceKey]);
 
   useEffect(() => () => { if (videoRef.current) stopCamera(videoRef.current); }, []);

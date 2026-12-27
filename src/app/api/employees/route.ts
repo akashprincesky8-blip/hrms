@@ -10,8 +10,8 @@ import { parseDateOnly } from "@/lib/utils";
 import { isPermission, requirePermission } from "@/lib/permissions";
 import { createEmployeeTx } from "@/lib/employee-create";
 import type { Prisma } from "@prisma/client";
-import { LIFECYCLES, isLifecycle, lifecycleMap, lifecycleWhere } from "@/lib/lifecycle";
-import { bankAccountSchema, ifscSchema, panSchema, skillCategorySchema, stripForManager, uanSchema } from "./_lib";
+import { LIFECYCLES, companyDay, isLifecycle, lifecycleMap, lifecycleWhere } from "@/lib/lifecycle";
+import { bankAccountSchema, dateOfBirthCheck, ifscSchema, panSchema, skillCategorySchema, stripForManager, uanSchema } from "./_lib";
 
 const EMPLOYEE_STATUSES = ["ACTIVE", "ON_LEAVE", "SUSPENDED", "EXITED"] as const;
 
@@ -121,6 +121,12 @@ export const POST = handle(async (req: Request) => {
   const parsed = createSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid data"));
   const input = parsed.data;
+  const warnings: string[] = [];
+  if (input.dateOfBirth) {
+    const check = dateOfBirthCheck(input.dateOfBirth, input.dateOfJoining, (await companyDay(session.companyId)).toISOString().slice(0, 10));
+    if (check.error) return jsonError(check.error);
+    if (check.warning) warnings.push(check.warning);
+  }
 
   const temporaryPassword = input.createLogin ? `Np!${randomBytes(9).toString("base64url")}` : undefined;
   const passwordHash = temporaryPassword ? await bcrypt.hash(temporaryPassword, 12) : null;
@@ -135,5 +141,5 @@ export const POST = handle(async (req: Request) => {
     confirmedOn: input.confirmedOn ? parseDateOnly(input.confirmedOn) : null,
     passwordHash,
   }));
-  return Response.json({ employee, temporaryPassword }, { status: 201 });
+  return Response.json({ employee, temporaryPassword, warnings }, { status: 201 });
 });

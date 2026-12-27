@@ -41,7 +41,7 @@ export default function FieldWork({self=false}:{self?:boolean}){
  {p.exitAt&&<p>{time(p.exitAt)} → {time(p.returnAt)} {p.returnAt&&fmtMinutes(p.minutes)}</p>}
  {data.admin&&<>{p.note&&<p>{p.note} {p.status==='APPROVED'&&(p.paid?'· Paid':'· Unpaid')}</p>}{[p.exitPoint,p.returnPoint].map((pt,i)=>pt&&<p key={i} className="text-xs">{i?'Return':'Exit'}: {pt.lat}, {pt.lng} ± {Math.round(pt.accuracy)} m</p>)}</>}
  {p.own&&p.status==='APPROVED'&&!p.returnAt&&<button className="btn-primary" onClick={()=>save(async()=>post('/api/field',{id:p.id,action:p.exitAt?'return':'exit',...await point()}))}>{p.exitAt?'Return':'Exit'} with GPS</button>}
- {p.own&&!p.exitAt&&['APPROVED','PENDING'].includes(p.status)&&<button className="btn-secondary" onClick={()=>save({id:p.id,action:'cancel'})}>Cancel pass</button>}
+ {p.own&&!p.exitAt&&['APPROVED','PENDING'].includes(p.status)&&<button className="btn-secondary" onClick={()=>{if(window.confirm('Cancel this gate pass? You will need a new pass to leave the premises.'))void save({id:p.id,action:'cancel'})}}>Cancel pass</button>}
  {(data.canReview??data.admin)&&!p.own&&p.status==='PENDING'&&<Entry compact label="Review pass" submit={v=>save({...v,id:p.id,action:'review'})}><Input name="decision" label="Decision" options={['PAID',...(['Personal','Medical','Other'].includes(p.kind)?['UNPAID']:[]),'REJECT']}/><Input name="note" label="Internal note"/></Entry>}
  </div>)}
  </Card></fieldset>}

@@ -20,6 +20,8 @@ interface DatasetInfo {
   columns: { key: string; label: string; type: ColumnType; sensitive: boolean; groupable: boolean }[];
   filters: { key: string; label: string; type: FilterType; ops: FilterOp[]; options?: string[] }[];
   defaultColumns: string[];
+  /** Roles allowed to use this dataset's pay fields. */
+  payRoles?: string[];
 }
 interface BuilderMeta { datasets: DatasetInfo[]; rowCap: number; presets: string[] }
 type Period = { kind: "dates"; from: string; to: string } | { kind: "relative"; preset: string } | { kind: "month"; month: string };
@@ -120,19 +122,22 @@ export default function ReportBuilderPage() {
   const loadSaved = useCallback(async () => {
     const data = await api<{ reports: Saved[]; canBuild: boolean }>("/api/reports/saved");
     setSaved(data.reports);
-    return data.reports;
+    return data;
   }, []);
 
   useEffect(() => {
     (async () => {
       try {
-        const builder = await api<BuilderMeta>("/api/reports/builder").catch(() => null);
+        const savedData = await loadSaved().catch((e: Error) => { setError(e.message); return null; });
+        const reports = savedData?.reports ?? [];
+        // Without reports.build (managers by default) the page only lists saved
+        // reports: skip the builder request, which would just answer 403.
+        const builder = savedData && !savedData.canBuild ? null : await api<BuilderMeta>("/api/reports/builder").catch(() => null);
         setCanBuild(!!builder);
         if (builder) {
           setMeta(builder);
           if (builder.datasets[0]) setConfig(emptyConfig(builder.datasets[0]));
         }
-        const reports = await loadSaved().catch((e: Error) => { setError(e.message); return [] as Saved[]; });
         // Notification links: /reports/builder?report=<id>&snapshot=<id>
         const params = new URLSearchParams(window.location.search);
         const target = reports.find((r) => r.id === params.get("report"));
@@ -222,8 +227,8 @@ export default function ReportBuilderPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <Link href="/reports" className="mb-1 inline-flex items-center gap-1 text-xs text-slate-500 hover:text-slate-700"><ArrowLeft size={12} /> Reports</Link>
-          <h1 className="text-xl font-bold text-slate-800">Report builder</h1>
-          <p className="text-sm text-slate-500">Pick a dataset, columns and filters. Reports only ever show data you are allowed to see.</p>
+          <h1 className="text-xl font-bold text-slate-800">{canBuild ? "Report builder" : "Saved reports"}</h1>
+          <p className="text-sm text-slate-500">{canBuild ? "Pick a dataset, columns and filters. Reports only ever show data you are allowed to see." : "Reports shared with you. Each run shows only data you are allowed to see."}</p>
         </div>
         {canBuild && config && (
           <div className="flex flex-wrap gap-2">
@@ -286,7 +291,7 @@ export default function ReportBuilderPage() {
 
       {saveOpen && config && (
         <SaveModal
-          config={config} editing={editing}
+          config={config} editing={editing} dataset={ds}
           onClose={() => setSaveOpen(false)}
           onSaved={async (report, warnings) => {
             setSaveOpen(false);
@@ -555,8 +560,8 @@ function ResultTable({ title, result, onClose }: { title: string; result: Result
   );
 }
 
-function SaveModal({ config, editing, onClose, onSaved, requestBody }: {
-  config: Config; editing: Saved | null; onClose: () => void; onSaved: (r: Saved, warnings: string[]) => void; requestBody: (c: Config) => { config: unknown };
+function SaveModal({ config, editing, dataset, onClose, onSaved, requestBody }: {
+  config: Config; editing: Saved | null; dataset: DatasetInfo | null; onClose: () => void; onSaved: (r: Saved, warnings: string[]) => void; requestBody: (c: Config) => { config: unknown };
 }) {
   const [name, setName] = useState(editing?.name ?? "");
   const [roles, setRoles] = useState<string[]>(editing?.sharedRoles ?? []);
@@ -590,6 +595,12 @@ function SaveModal({ config, editing, onClose, onSaved, requestBody }: {
     setBusy(false);
   }
 
+  // Pay, bank and statutory fields this report uses, and the chosen roles
+  // whose grants do not include them: those people could not run it.
+  const payFields = dataset ? [...new Set([...config.columns, ...(config.groupBy?.fields ?? []), ...(config.groupBy?.aggregates.map((a) => a.column ?? "") ?? []), ...config.filters.map((f) => f.field)])]
+    .map((key) => dataset.columns.find((c) => c.key === key && c.sensitive)?.label).filter((l): l is string => !!l) : [];
+  const payBlocked = payFields.length && dataset?.payRoles ? roles.filter((r) => !dataset.payRoles!.includes(r)) : [];
+
   const shown = people.filter((p) => !q || `${p.name} ${p.email} ${p.employeeCode ?? ""}`.toLowerCase().includes(q.toLowerCase())).slice(0, 50);
 
   return (
@@ -605,6 +616,11 @@ function SaveModal({ config, editing, onClose, onSaved, requestBody }: {
               </label>
             ))}
           </div>
+          {payBlocked.length > 0 && (
+            <p role="alert" className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
+              {payBlocked.join(", ")} cannot see pay, bank and statutory fields ({payFields.join(", ")}), so they will not be able to run this report. Remove those fields or share it only with roles that may see pay.
+            </p>
+          )}
         </Field>
         <div className="grid gap-4 md:grid-cols-2">
           <Field label="Schedule">

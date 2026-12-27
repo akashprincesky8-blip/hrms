@@ -43,6 +43,8 @@ export const GET = handle(async (req) => {
         OR: [
           { payslips: { some: { payrollRun: { companyId: session.companyId, status: { in: [...TAX_RUN_STATUSES] }, month: { gte: startMonth, lte: endMonth } } } } },
           { settlements: { some: { status: "CLOSED", lastDay: { gte: fyRange(fy).startDate, lte: fyRange(fy).endDate } } } },
+          // Opening YTD entered before the first payroll run here.
+          { taxOpeningBalances: { some: { fy } } },
         ],
       },
     ),
@@ -84,8 +86,10 @@ export const GET = handle(async (req) => {
       months: monthly,
       // Paid full and final settlement of the year (taxable after the exemptions HR entered, TDS deducted).
       settlement: gross.settlement.gross ? gross.settlement : null,
+      // Opening YTD (paid before payroll ran here), already inside the taxable and TDS totals.
+      opening: gross.opening,
       totals: {
-        gross: Math.round((monthly.reduce((s, m) => s + (m.gross ?? 0), 0) + gross.settlement.gross) * 100) / 100,
+        gross: Math.round((monthly.reduce((s, m) => s + (m.gross ?? 0), 0) + gross.settlement.gross + (gross.opening?.salary ?? 0)) * 100) / 100,
         taxable: Math.round(gross.ytdGross * 100) / 100,
         tds: Math.round(gross.ytdTds * 100) / 100,
       },
@@ -109,6 +113,7 @@ export const GET = handle(async (req) => {
       Regime: r.regime, Declaration: r.declarationStatus ?? "None",
       ...Object.fromEntries(r.months.flatMap((m) => [[`${label(m.month)} taxable`, m.taxable ?? ""], [`${label(m.month)} TDS`, m.tds ?? ""]])),
       "Settlement taxable": r.settlement?.taxable ?? "", "Settlement TDS": r.settlement?.tds ?? "",
+      "Opening YTD up to": r.opening?.throughMonth ?? "", "Opening YTD taxable": r.opening?.salary ?? "", "Opening YTD TDS": r.opening?.tds ?? "",
       "Gross (FY)": r.totals.gross, "Taxable gross (FY)": r.totals.taxable, "TDS deducted (FY)": r.totals.tds,
       "Previous employer income": r.previousEmployer?.income ?? 0, "Previous employer TDS": r.previousEmployer?.tds ?? 0,
       "Projected annual gross (estimate)": r.projectedAnnualGross, "Projected annual tax (estimate)": r.projectedTax ?? "Not computed",
@@ -125,5 +130,5 @@ export const GET = handle(async (req) => {
     });
   }
 
-  return Response.json({ fy, current, months, rows, sources, note: "Projected tax and balance are estimates: unpaid months use each employee's current monthly gross salary. Totals include the paid full and final settlement." }, { headers: { "Cache-Control": "private, no-store" } });
+  return Response.json({ fy, current, months, rows, sources, note: "Projected tax and balance are estimates: unpaid months use each employee's current monthly gross salary. Totals include the paid full and final settlement and any opening YTD (salary and TDS paid before payroll ran here)." }, { headers: { "Cache-Control": "private, no-store" } });
 });

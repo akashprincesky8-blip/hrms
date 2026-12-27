@@ -22,7 +22,7 @@ Until that push or bridge is configured, you can upload the machine's export fil
 
 ## Registering a machine
 
-Settings → Attendance devices → **Register device** (Admin). Choose the device type, the direction, and optionally the vendor, model, serial number (unique within the company), IP address (IPv4 or IPv6) and the heartbeat interval in minutes (default 15). The device key is shown **once**. Store it in the machine or bridge configuration. Only a hash of it is kept, and you can issue a new key at any time with "New key", which stops the old one immediately.
+Settings → Face attendance & devices → **Register device** (Admin; `/settings?section=devices` opens that tab, and the Attendance devices page links to it). Choose the device type, the direction, and optionally the vendor, model, serial number (unique within the company), IP address (IPv4 or IPv6) and the heartbeat interval in minutes (default 15). The device key is shown **once**. Store it in the machine or bridge configuration. Only a hash of it is kept, and you can issue a new key at any time with "New key", which stops the old one immediately.
 
 ### Direction
 
@@ -116,9 +116,13 @@ x-device-key: pdev_…
 
 The response is `{ ok, device, serverTime, heartbeatIntervalMin }`. Any device type may send heartbeats, and every push also counts as one. A device is **offline** when no heartbeat, push or kiosk request has arrived within **2 × its heartbeat interval**. "Never connected" devices are shown but never alerted.
 
+A face phone sends this heartbeat itself while `/clock` is open: every 5 minutes (or every half heartbeat interval, if that is shorter), when the screen wakes up and when the network comes back. Opening `/clock` also counts. So a gate phone shows **online** while it is ready to scan, and **offline** when it is switched off, `/clock` is closed or it has no internet. If the gate phones are switched off every night, set their heartbeat interval to cover the night (for example 720 minutes) to avoid a daily offline alert.
+
 `POST /api/devices/health/check` is the scheduled check. Call it from a cron job with `Authorization: Bearer $CRON_SECRET`, the same secret as `/api/tasks/reminders` (at least 24 characters). Every few minutes is enough. ADMIN and HR users are notified **once per outage**. The alert time is stored on the device and cleared as soon as the device is seen again, so the next outage alerts again.
 
-`GET /api/devices/health` (HR and Admin) lists the devices with their status, last heartbeat, last activity and the last 24 hours of punch counts.
+`GET /api/devices/health` (HR and Admin) lists the devices with their status, last heartbeat, last activity and the last 24 hours of punch counts: `last24h` by status, and `recorded24h` = `{ IN, OUT }`, the applied check-ins and check-outs.
+
+The **Attendance devices** page (HR and Admin) shows the same: which device records what (check-in only, check-out only, in & out), whether it is online, when it was last seen and the last day's check-ins and check-outs. It also lists the month's punch exceptions to fix before payroll (a check-in with no check-out usually means someone did not scan on the check-out phone) and the raw punch log. The CSV import and the unknown-codes list appear only when an attendance machine (biometric, RFID or PIN terminal) is registered.
 
 ## Reports and corrections
 

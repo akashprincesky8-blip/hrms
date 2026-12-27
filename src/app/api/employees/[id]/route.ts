@@ -11,7 +11,7 @@ import { writeAudit } from "@/lib/audit";
 import type { Prisma } from "@prisma/client";
 import { applyExitCleanup } from "@/lib/handlers/separation";
 import { applyExitEffects, assertExitAllowed, assertNoOpenSeparation, companyDay, exitEmployee, lastWorkingDay, lifecycleMap, noticeShortfallDays, recordStatusChange } from "@/lib/lifecycle";
-import { assertUniqueIdentity, assertValidManager, auditChanges, bankAccountSchema, ifscSchema, panSchema, skillCategorySchema, stripForManager, uanSchema } from "../_lib";
+import { assertUniqueIdentity, assertValidManager, auditChanges, bankAccountSchema, dateOfBirthCheck, ifscSchema, panSchema, skillCategorySchema, stripForManager, uanSchema } from "../_lib";
 import { lockKey } from "@/lib/db-lock";
 
 type Ctx = { params: Promise<{ id: string }> };
@@ -162,6 +162,12 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
     const value = d[field];
     if (value && value < isoDay(existing.dateOfJoining)) return jsonError(`${label} cannot be before the date of joining`);
   }
+  const warnings: string[] = [];
+  if (d.dateOfBirth) {
+    const check = dateOfBirthCheck(d.dateOfBirth, isoDay(existing.dateOfJoining), isoDay(await companyDay(session.companyId)));
+    if (check.error) return jsonError(check.error);
+    if (check.warning) warnings.push(check.warning);
+  }
 
   // A plant-limited user keeps the employee at one of their plants.
   if (d.locationId !== undefined) {
@@ -268,7 +274,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
       meta: { previousLeavingDate: existing.dateOfLeaving ? isoDay(existing.dateOfLeaving) : null, status: employee.status } }, tx);
     return employee;
   });
-  return Response.json({ employee });
+  return Response.json({ employee, warnings });
 });
 
 const exitSchema = z.object({ lastWorkingDay: dateOnlySchema.optional() });

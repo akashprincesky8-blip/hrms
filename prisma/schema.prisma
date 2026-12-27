@@ -218,6 +218,7 @@ model Company {
   leaveEncashments     LeaveEncashment[]
   statutoryFilings     StatutoryFiling[]
   taxDeclarations      TaxDeclaration[]
+  taxOpeningBalances   TaxOpeningBalance[]
   form16s              Form16[]
   benefitPlans         BenefitPlan[]
   benefitEnrolments    BenefitEnrolment[]
@@ -315,6 +316,8 @@ model CompanySettings {
   alertPolicyJson      Json?
   /// Stage 6: fines cap and suspension subsistence policy (see src/lib/discipline-pay.ts).
   disciplinePolicyJson Json?
+  /// User ids of the administrators who may approve compensation schedules (with COMPLIANCE_REVIEWERS from the env).
+  complianceReviewerIds Json?
 }
 
 model User {
@@ -507,6 +510,7 @@ model Employee {
   salaryHolds          SalaryHold[]
   leaveEncashments     LeaveEncashment[]
   taxDeclarations      TaxDeclaration[]
+  taxOpeningBalances   TaxOpeningBalance[]
   form16s              Form16[]
   benefitEnrolments    BenefitEnrolment[]
   canteenConsumptions  CanteenConsumption[]
@@ -2496,6 +2500,33 @@ model TaxDeclaration {
 
   @@unique([employeeId, fy])
   @@index([companyId, fy, status])
+}
+
+/// Salary and tax this company already paid an employee in a financial year
+/// before its payroll ran in this system ("opening YTD"), for months up to
+/// and including `throughMonth`. Entered by HR (tax.verify) and added to the
+/// year-to-date figures of the TDS projection (src/lib/tax-opening.ts).
+model TaxOpeningBalance {
+  id              String   @id @default(cuid())
+  companyId       String
+  company         Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  employeeId      String
+  employee        Employee @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  fy              String
+  /// Last month ("YYYY-MM") of the financial year these amounts cover.
+  throughMonth    String
+  /// Taxable salary paid (gross less loss of pay), as payroll counts it.
+  taxableSalary   Decimal  @default(0) @db.Decimal(14, 2)
+  tds             Decimal  @default(0) @db.Decimal(14, 2)
+  employeePf      Decimal  @default(0) @db.Decimal(14, 2)
+  professionalTax Decimal  @default(0) @db.Decimal(14, 2)
+  note            String?  @db.Text
+  updatedById     String
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@unique([employeeId, fy])
+  @@index([companyId, fy])
 }
 
 enum Form16Status {

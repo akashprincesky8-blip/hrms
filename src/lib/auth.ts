@@ -1,5 +1,5 @@
 import { SignJWT, jwtVerify } from "jose";
-import { cookies } from "next/headers";
+import { cookies, headers } from "next/headers";
 import { NextResponse } from "next/server";
 import { db } from "./db";
 import { sessionSecret } from "./session-secret";
@@ -111,14 +111,23 @@ export async function getSession(): Promise<SessionPayload | null> {
   return claims?.loginMethod === "code" ? null : claims;
 }
 
+/** Header the shared terminal page (/attendance-app) sends on every API call. */
+export const TERMINAL_HEADER = "x-nypun-terminal";
+
 /**
- * The session that authorises *attendance only*: the terminal cookie first, then
- * a normal session. Used solely by the punch APIs and the terminal page.
+ * The session that authorises *attendance only*. The terminal cookie counts only
+ * for requests made by the terminal page itself (TERMINAL_HEADER): an employee
+ * signing in at /attendance-app in a browser where HR is also signed in must
+ * never turn HR's own HRMS pages into that employee's. Everything else uses the
+ * normal session. Used solely by the punch APIs and the terminal page, whose
+ * server render passes `terminalPage` (a page navigation sends no header).
  */
-export async function getPunchSession(): Promise<SessionPayload | null> {
+export async function getPunchSession(options?: { terminalPage?: boolean }): Promise<SessionPayload | null> {
   const store = await cookies();
   const terminal = store.get(TERMINAL_COOKIE)?.value;
-  if (terminal) {
+  // The terminal page's own server render (a navigation) carries no custom header.
+  const fromTerminal = options?.terminalPage === true || (await headers()).get(TERMINAL_HEADER) === "1";
+  if (terminal && fromTerminal) {
     const claims = await verifySessionToken(terminal);
     if (claims?.loginMethod === "code") return claims;
   }

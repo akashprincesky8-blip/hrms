@@ -7,6 +7,7 @@ import { monthStart } from "@/lib/utils";
 import { policyTerms } from "@/lib/compensation";
 import { requirePermission } from "@/lib/permissions";
 import { allOf, approverEmployeeWhere } from "@/lib/plant-scope";
+import { isComplianceReviewer } from "@/lib/compliance-reviewers";
 const change = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("propose"),
@@ -22,11 +23,21 @@ const change = z.discriminatedUnion("action", [
     note: z.string().trim().min(3).max(500),
   }),
 ]);
-function authorized(sub: string) {
-  return (process.env.COMPLIANCE_REVIEWERS ?? "")
-    .split(",")
-    .map((s) => s.trim())
-    .includes(sub);
+/** Labels of the schedule fields, for validation messages people can act on. */
+const TERM_LABELS: Record<string, string> = {
+  state: "State", category: "Category", source: "Notification reference", eligibility: "Eligibility",
+  minimum: "Minimum monthly basic", pfWageCeiling: "PF ceiling", pfEmployeeRate: "Employee PF (%)", pfEmployerRate: "Employer PF (%)",
+  esiGrossCeiling: "ESI ceiling", esiEmployeeRate: "Employee ESI (%)", esiEmployerRate: "Employer ESI (%)", ptAnnualSlabs: "Professional tax slabs",
+  insurance: "Insurance", mediclaim: "Mediclaim", transport: "Transport", food: "Food", gratuityProvision: "Gratuity provision",
+  welfareEmployee: "Employee welfare fund", welfareEmployer: "Employer welfare fund", start: "From month", end: "To month", code: "Employee code", note: "Verification details",
+};
+function friendlyIssue(issue: z.core.$ZodIssue) {
+  const field = [...issue.path].reverse().find((p) => typeof p === "string" && TERM_LABELS[p]) as string | undefined;
+  const label = field ? TERM_LABELS[field] : "This value";
+  if (issue.code === "too_big") return `${label} must be ${issue.maximum} or less`;
+  if (issue.code === "too_small") return issue.origin === "string" ? `${label} is required` : `${label} must be ${issue.inclusive ? "at least" : "more than"} ${issue.minimum}`;
+  if (issue.code === "invalid_type") return `${label} is required`;
+  return `${label}: ${issue.message}`;
 }
 /**
  * Compensation schedules hold pay terms: listing needs employees.pay.view and
@@ -49,7 +60,9 @@ export const GET = handle(async () => {
   return Response.json({
     rows,
     sub,
-    canReview: role === "ADMIN" && authorized(sub),
+    employeeId: session.employeeId ?? null,
+    canReview: role === "ADMIN" && (await isComplianceReviewer(companyId, sub)),
+    isAdmin: role === "ADMIN",
   });
 });
 export const POST = handle(async (req) => {
@@ -58,12 +71,10 @@ export const POST = handle(async (req) => {
   const plantWhere = await approverEmployeeWhere(session);
   const parsed = change.safeParse(await req.json().catch(() => null));
   if (!parsed.success)
-    return jsonError(
-      `Invalid policy: ${parsed.error.issues[0].path.join(".")} — ${parsed.error.issues[0].message}`,
-    );
+    return jsonError(friendlyIssue(parsed.error.issues[0]));
   const d = parsed.data;
   if (d.action === "propose") await requirePermission(session, "compensation.manage");
-  if (d.action === "review" && (role !== "ADMIN" || !authorized(sub))) {
+  if (d.action === "review" && (role !== "ADMIN" || !(await isComplianceReviewer(companyId, sub)))) {
     await writeAudit({
       companyId,
       userId: sub,
@@ -71,7 +82,7 @@ export const POST = handle(async (req) => {
       entity: "CompensationPolicy",
       entityId: d.id,
     });
-    return jsonError("Designated compliance reviewer required", 403);
+    return jsonError("Designated compliance reviewer required: an administrator chooses the reviewers in Settings → Permissions", 403);
   }
   await db.$transaction(
     async (tx) => {
@@ -109,11 +120,9 @@ export const POST = handle(async (req) => {
         const row = await tx.compensationPolicy.findFirst({
           where: { id, status: "PENDING", employee: allOf({ companyId }, plantWhere) },
         });
-        if (!row || row.proposedBy === sub || row.employeeId === employeeId)
-          throw new ApiError(
-            409,
-            "A different authorized reviewer and pending proposal are required",
-          );
+        if (!row) throw new ApiError(409, "This proposal is no longer pending");
+        if (row.proposedBy === sub) throw new ApiError(409, "You proposed this schedule: another compliance reviewer decides it");
+        if (employeeId && row.employeeId === employeeId) throw new ApiError(409, "This is your own schedule: another compliance reviewer decides it");
         // A new approved schedule supersedes an earlier version from its first month.
         // Payroll never falls back to an older version after the latest one expires.
         await tx.compensationPolicy.update({

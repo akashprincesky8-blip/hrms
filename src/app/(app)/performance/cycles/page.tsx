@@ -42,6 +42,13 @@ function payload(form: Form) {
   };
 }
 
+/** Appraisals of a cycle that have not reached a final (approved) result, and the total. */
+function progress(cycle: Cycle) {
+  const counts = cycle.appraisals ?? {};
+  const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
+  return { total, unfinished: total - (counts.APPROVED ?? 0) };
+}
+
 export default function CyclesPage() {
   const [view, setView] = useState<View | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -49,6 +56,10 @@ export default function CyclesPage() {
   const [busy, setBusy] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [phase, setPhase] = useState<Cycle | null>(null);
+  // Closing with unfinished appraisals needs an explicit acknowledgement.
+  const [closeAck, setCloseAck] = useState(false);
+  useEffect(() => { setCloseAck(false); }, [phase]);
+  const closing = phase?.status === "CALIBRATION" ? progress(phase) : null;
 
   const load = useCallback(async () => {
     try {
@@ -220,9 +231,21 @@ export default function CyclesPage() {
         {phase && (
           <div className="space-y-3 text-sm text-slate-600">
             <p>{NEXT_PHASE[phase.status]?.hint}</p>
+            {closing && closing.unfinished > 0 && (
+              <div role="alert" className="space-y-2 rounded-lg bg-amber-50 px-3 py-2 text-amber-800">
+                <p>
+                  <b>{closing.unfinished} of {closing.total}</b> appraisal{closing.total === 1 ? " is" : "s are"} not finished (no approved final score).
+                  After closing, they cannot be reviewed, calibrated or given an increment in this cycle.
+                </p>
+                <label className="flex items-start gap-2">
+                  <input type="checkbox" className="mt-0.5" checked={closeAck} onChange={(e) => setCloseAck(e.target.checked)} />
+                  <span>Close the cycle anyway</span>
+                </label>
+              </div>
+            )}
             <div className="flex justify-end gap-2">
               <button className="btn-secondary" disabled={busy} onClick={() => setPhase(null)}>Back</button>
-              <button className="btn-primary" disabled={busy} onClick={() => movePhase(phase)}>Confirm</button>
+              <button className="btn-primary" disabled={busy || (!!closing && closing.unfinished > 0 && !closeAck)} onClick={() => movePhase(phase)}>Confirm</button>
             </div>
           </div>
         )}

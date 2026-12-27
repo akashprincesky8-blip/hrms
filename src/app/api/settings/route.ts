@@ -1,7 +1,8 @@
 import { encashmentPolicySchema, fnfPolicySchema } from "@/lib/encashment";
 import { assetPolicySchema } from "@/lib/assets";
 import { disciplinePolicySchema, readDisciplinePolicy } from "@/lib/discipline-pay";
-import { ALLOWED_GST_RATES } from "@/lib/billing";
+import { ALLOWED_GST_RATES, gstinProblem, stateCodeFromGstin } from "@/lib/billing";
+import { issueMessage } from "@/lib/validation";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { handle, requireAuth, jsonError } from "@/lib/api";
@@ -10,13 +11,28 @@ import { DEFAULT_OT_RULES, DEFAULT_LATE_RULES, DEFAULT_PAYROLL_RULES } from "@/l
 import { statutoryTerms } from "@/lib/payroll-inputs";
 import { writeAudit } from "@/lib/audit";
 import { biometricPolicySchema, resolveBiometricPolicy } from "@/lib/biometrics";
-import { requirePermission } from "@/lib/permissions";
+import { permissionScope, requirePermission, scopeAtLeast } from "@/lib/permissions";
 import { assertCompanyWide } from "@/lib/plant-scope";
 import { publicLocation } from "../locations/_lib";
 
 /** Monthly attendance lock and punch de-duplication (defaults when the company has no settings row). */
 function attendanceLockSettings(row?: { attendanceLockRequired: boolean; duplicatePunchMinutes: number } | null) {
   return { attendanceLockRequired: row?.attendanceLockRequired ?? false, duplicatePunchMinutes: row?.duplicatePunchMinutes ?? 2 };
+}
+
+/**
+ * What the settings page may offer this viewer. The device and PIN sections
+ * call APIs that refuse roles without the permission, so their tabs are
+ * hidden instead of failing with 403.
+ */
+async function viewerOf(session: Awaited<ReturnType<typeof requireAuth>>) {
+  const devices = await permissionScope(session, "attendance.devices.manage");
+  return {
+    role: session.role,
+    email: session.email,
+    canManageDevices: scopeAtLeast(devices, "PLANT"),
+    canManagePins: session.role === "ADMIN" || session.role === "HR",
+  };
 }
 
 export const GET = handle(async () => {
@@ -47,7 +63,7 @@ export const GET = handle(async () => {
       attendanceLock: attendanceLockSettings(companySettings),
       disciplinePolicy: readDisciplinePolicy(companySettings?.disciplinePolicyJson),
       billing: {},
-      viewer: { role: session.role, email: session.email },
+      viewer: await viewerOf(session),
     });
   }
   return Response.json({
@@ -57,7 +73,7 @@ export const GET = handle(async () => {
     attendanceLock: attendanceLockSettings(company?.settings),
     disciplinePolicy: readDisciplinePolicy(company?.settings?.disciplinePolicyJson),
     billing: company?.settings?.billingJson ?? {},
-    viewer: { role: session.role, email: session.email },
+    viewer: await viewerOf(session),
   });
 });
 
@@ -88,6 +104,8 @@ const lateRulesSchema = z.object({
   lateMarkAmount: z.number().min(0),
   escalationAfterCount: z.number().min(1).max(30),
   allowRegularization: z.boolean(),
+  // Below this many worked minutes a shift day is ABSENT, not a half day.
+  minHalfDayMinutes: z.number().int().min(0).max(720).optional(),
 });
 
 const payrollRulesSchema = z.object({
@@ -118,11 +136,15 @@ const leadDays = z.number().int().min(0).max(3650);
 
 const timezoneSchema = z.string().min(1).max(80).refine((value) => {
   try { new Intl.DateTimeFormat("en", { timeZone: value }).format(); return true; } catch { return false; }
-}, "Invalid IANA timezone");
+}, "Company timezone: use an IANA name such as Asia/Kolkata");
 
 const billingSchema = z.object({
-  companyGstin: z.string().max(15).optional(),
-  companyStateCode: z.string().max(2).optional(),
+  // Printed on every invoice and exported to Tally: refuse a malformed GSTIN
+  // (blank is allowed until the company is registered).
+  companyGstin: z.string().trim().toUpperCase().max(15).optional()
+    .refine((value) => !value || gstinProblem(value) === null, "Company GSTIN: enter a valid 15-character GSTIN (2-digit state code, PAN, entity number, Z, check character)"),
+  companyStateCode: z.string().trim().optional()
+    .refine((value) => !value || /^\d{2}$/.test(value), "Company state code: use the 2-digit GST state code, e.g. 27"),
   companyAddress: z.string().max(300).optional(),
   companyBank: z.string().max(200).optional(),
   invoicePrefix: z.string().max(10).optional(),
@@ -137,6 +159,13 @@ const billingSchema = z.object({
   roundOffLedger: z.string().max(80).optional(),
   defaultGstRate: z.number().refine((rate) => ALLOWED_GST_RATES.includes(rate), "Use a notified GST rate").optional(),
   termsText: z.string().max(1000).optional(),
+}).superRefine((billing, ctx) => {
+  // The GSTIN starts with the state code; a mismatch would pick IGST vs
+  // CGST+SGST the wrong way on every invoice.
+  const fromGstin = stateCodeFromGstin(billing.companyGstin);
+  if (fromGstin && billing.companyStateCode && billing.companyStateCode !== fromGstin) {
+    ctx.addIssue({ code: "custom", path: ["companyStateCode"], message: `Company state code ${billing.companyStateCode} does not match the GSTIN, which is registered in state ${fromGstin}` });
+  }
 });
 
 const patchSchema = z.object({
@@ -165,7 +194,8 @@ export const PATCH = handle(async (req: Request) => {
   await requirePermission(session, "settings.manage", "COMPANY");
   if (session.role !== "ADMIN") await assertCompanyWide(session, "Company settings");
   const parsed = patchSchema.safeParse(await req.json().catch(() => null));
-  if (!parsed.success) return jsonError("Invalid settings");
+  // Name the field and the rule, as the other settings APIs do.
+  if (!parsed.success) return jsonError(issueMessage(parsed.error, "Invalid settings"));
 
   const d = parsed.data;
   // The Tally endpoint is a server-side connection target: administrators only.

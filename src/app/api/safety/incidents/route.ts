@@ -1,5 +1,6 @@
 import type { IncidentSeverity, IncidentType, Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
+import { getCompanySettings } from "@/lib/attendance";
 import { handle, issueMessage, jsonError, requireAuth } from "@/lib/api";
 import { companyToday } from "@/lib/approvals";
 import { writeAudit } from "@/lib/audit";
@@ -99,7 +100,7 @@ export const POST = handle(async (req) => {
     if (!(await employeesInScope(session, scope, { id: d.injuredEmployeeId, take: 1 })).length) return jsonError("Injured employee not found", 404);
   }
   const now = new Date();
-  const fieldError = incidentFieldError({ ...d, occurredAt: d.occurredAt ?? null, lostDays: d.lostDays ?? null, reportedAt: now, actionDueOn: null }, now);
+  const fieldError = incidentFieldError({ ...d, occurredAt: d.occurredAt ?? null, lostDays: d.lostDays ?? null, reportedAt: now, actionDueOn: null }, now, (await getCompanySettings(session.companyId)).timezone);
   if (fieldError) return jsonError(fieldError);
 
   const incident = await db.$transaction(async (tx) => {

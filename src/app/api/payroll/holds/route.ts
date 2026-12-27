@@ -27,7 +27,8 @@ export const GET = handle(async (req) => {
   const where: Prisma.SalaryHoldWhereInput = {
     companyId: session.companyId, employee: { AND: [{ companyId: session.companyId }, employeeWhere] },
     ...(month ? { month } : {}),
-    ...(status ? { status: status as SalaryHoldStatus } : live ? { status: { in: [...LIVE_HOLD_STATUSES] } } : {}),
+    // "Withheld or waiting" also keeps a released hold until its payment is recorded.
+    ...(status ? { status: status as SalaryHoldStatus } : live ? { OR: [{ status: { in: [...LIVE_HOLD_STATUSES] } }, { status: "RELEASED", paidOn: null }] } : {}),
   };
   const rows = await db.salaryHold.findMany({
     where,
