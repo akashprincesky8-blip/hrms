@@ -6,7 +6,7 @@ import { dateOnlySchema } from "@/lib/validation";
 import { parseDateOnly } from "@/lib/utils";
 import { permissionScope, requirePermission } from "@/lib/permissions";
 import { scopedEmployeeWhere } from "@/lib/plant-scope";
-import { assignStructure } from "@/lib/salary";
+import { STRUCTURE_ASSIGNMENT_REF, assignStructure } from "@/lib/salary";
 import { applyDueIncrements } from "@/lib/handlers/increment";
 
 /**
@@ -47,11 +47,19 @@ export const GET = handle(async (req) => {
     db.employee.count({ where }),
   ]);
   const showPay = payScope !== "NONE";
+  // Structure changes scheduled behind an earlier month's payroll (assignStructure).
+  const scheduledRows = rows.length ? await db.salaryIncrement.findMany({
+    where: { companyId: session.companyId, employeeId: { in: rows.map((row) => row.id) }, status: "APPROVED", sourceRef: STRUCTURE_ASSIGNMENT_REF, newStructureId: { not: null } },
+    select: { employeeId: true, effectiveFrom: true, newStructureId: true },
+  }) : [];
+  const scheduledNames = new Map((scheduledRows.length ? await db.salaryStructure.findMany({ where: { companyId: session.companyId, id: { in: scheduledRows.map((r) => r.newStructureId!) } }, select: { id: true, name: true } }) : []).map((s) => [s.id, s.name]));
+  const scheduledOf = new Map(scheduledRows.map((r) => [r.employeeId, { effectiveFrom: r.effectiveFrom, structureName: scheduledNames.get(r.newStructureId!) ?? null }]));
   const employees = rows.map((row) => ({
     id: row.id, employeeCode: row.employeeCode, name: `${row.firstName} ${row.lastName}`.trim(), dateOfJoining: row.dateOfJoining,
     designation: row.designation?.title ?? null, location: row.location?.name ?? null,
     structureId: row.salary?.structureId ?? null, structureName: row.salary?.structure.name ?? null, effectiveFrom: row.salary?.effectiveFrom ?? null,
     basic: showPay ? Number((row.salary?.basicAmount ?? row.baseSalary).toString()) : null,
+    scheduled: scheduledOf.get(row.id) ?? null,
   }));
   return Response.json({ employees, total, viewer: { showPay } });
 });
@@ -72,7 +80,7 @@ export const POST = handle(async (req) => {
   const d = parsed.data;
   const visible = await db.employee.findFirst({ where: { AND: [{ id: d.employeeId, companyId: session.companyId }, await scopedEmployeeWhere(session, scope)] }, select: { id: true } });
   if (!visible) return jsonError("Employee not found", 404);
-  const salary = await db.$transaction(async (tx) => {
+  const { salary, scheduled } = await db.$transaction(async (tx) => {
     // Finish increments that took effect first, so this change starts from today's salary.
     await applyDueIncrements(tx, session.companyId);
     return assignStructure(tx, {
@@ -80,5 +88,6 @@ export const POST = handle(async (req) => {
       basic: d.basic ?? null, actorUserId: session.sub, reason: d.reason ?? null,
     });
   });
-  return Response.json({ salary: { id: salary.id, structureId: salary.structureId, effectiveFrom: salary.effectiveFrom } });
+  // `scheduled`: the move waits until payroll for `waitsFor` is calculated (that month is paid on the current structure).
+  return Response.json({ salary: salary ? { id: salary.id, structureId: salary.structureId, effectiveFrom: salary.effectiveFrom } : null, scheduled });
 });

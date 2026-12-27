@@ -65,6 +65,16 @@ describe("field rules", () => {
     expect(incidentFieldError({ ...base, authorityReportedOn: d("2026-12-20") }, now)).toMatch(/future/);
     expect(incidentFieldError({ ...base, authorityReportedOn: d("2026-12-03") }, now)).toBeNull();
   });
+  it("refuses an authority report dated tomorrow in the company time zone (audit B15)", () => {
+    // 26 Dec 12:00 IST: 27 Dec is tomorrow (the old 36-hour allowance let it through).
+    const noonIst = new Date("2026-12-26T06:30:00Z");
+    expect(incidentFieldError({ ...base, authorityReportedOn: d("2026-12-27") }, noonIst, "Asia/Kolkata")).toMatch(/future/);
+    expect(incidentFieldError({ ...base, authorityReportedOn: d("2026-12-26") }, noonIst, "Asia/Kolkata")).toBeNull();
+    // 27 Dec 00:30 IST is still 26 Dec in UTC: the company's own day decides.
+    const afterMidnightIst = new Date("2026-12-26T19:00:00Z");
+    expect(incidentFieldError({ ...base, authorityReportedOn: d("2026-12-27") }, afterMidnightIst, "Asia/Kolkata")).toBeNull();
+    expect(incidentFieldError({ ...base, authorityReportedOn: d("2026-12-27") }, afterMidnightIst, "UTC")).toMatch(/future/);
+  });
   it("closing needs root cause and corrective action", () => {
     expect(closeError({ rootCause: null, correctiveAction: "Guard fitted" })).toMatch(/root cause/);
     expect(closeError({ rootCause: "No guard", correctiveAction: "  " })).toMatch(/corrective action/);

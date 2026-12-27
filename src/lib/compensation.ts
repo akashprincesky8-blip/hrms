@@ -47,6 +47,10 @@ export interface EmployerOverrides {
  esiContinuing?:boolean;
  /** false: the employee is not a PF member (Employee.pfApplicable), so no employer PF. */
  pfMember?:boolean;
+ /** Employer share of benefit premiums this month (payroll employerBenefits): part of employer cost. */
+ benefitsEmployer?:number;
+ /** EDLI contribution and PF administrative charges under a published PF rule: part of employer cost. */
+ pfExtras?:number;
 }
 /**
  * Employer cost of one month. `pfBase`/`earnedPfBase` are PF wages (basic +
@@ -66,5 +70,10 @@ export function employerCosts(t:Terms,pfBase:number,gross:number,earnedPfBase:nu
  const fixed=round(t.insurance+t.mediclaim+t.food+t.transport+welfare+t.gratuityProvision);
  const monthly=round(gross+pf(pfBase)+esi(gross)+fixed);
  const earnedEsi=esi(earnedGross);
- return {monthly,annual:round(monthly*12),pf:pf(earnedPfBase),esi:earnedEsi,fixed,employerCost:round(earnedGross+(o.nonWage??0)+pf(earnedPfBase)+earnedEsi+fixed)};
+ // employerCost is the month's cost to company, the same total the payslip
+ // shows (payslip-view.ts ctc): earned wages, one-off earnings, employer PF
+ // (with EDLI and admin charges), ESI, provisions and benefit premiums.
+ const benefits=round(o.benefitsEmployer??0),pfExtras=round(o.pfExtras??0);
+ return {monthly,annual:round(monthly*12),pf:pf(earnedPfBase),esi:earnedEsi,fixed,...(benefits?{benefits}:{}),
+  employerCost:round(earnedGross+(o.nonWage??0)+pf(earnedPfBase)+pfExtras+earnedEsi+fixed+benefits)};
 }

@@ -8,14 +8,22 @@ import { accountLedgerDefinitions, fetchTallyCompanies, fetchTallyLedgerNames, l
 /**
  * GET: Tally connection status + effective configuration, so the UI can show
  * whether the XML server is reachable before attempting a sync.
+ *
+ * Opening the Tally tab must not contact Tally: without `?probe=1` nothing
+ * is sent to the Tally endpoint; the answer carries the last recorded check
+ * (`lastCheck`, from the STATUS log) and `probed: false`. Only an explicit
+ * "Check connection" (`?probe=1`) opens the TCP connection, reads the open
+ * companies and ledger names, and records a STATUS log row.
  */
-export const GET = handle(async () => {
+export const GET = handle(async (req: Request) => {
   const session = await requireAuth(["ADMIN", "HR"]);
+  const probe = new URL(req.url).searchParams.get("probe") === "1";
   const billing = await getBillingConfig(session.companyId);
   const endpoint = billing.tallyEndpoint || DEFAULT_TALLY_ENDPOINT;
 
-  const [reachability, clientCount, invoiceCount, unsyncedCount, claims, logs] = await Promise.all([
-    checkTallyPort(endpoint),
+  const [reachability, lastStatus, clientCount, invoiceCount, unsyncedCount, claims, logs] = await Promise.all([
+    probe ? checkTallyPort(endpoint) : Promise.resolve(null),
+    probe ? Promise.resolve(null) : db.tallySyncLog.findFirst({ where: { companyId: session.companyId, kind: "STATUS" }, orderBy: { createdAt: "desc" }, select: { status: true, message: true, createdAt: true, endpoint: true } }),
     db.client.count({ where: { companyId: session.companyId, isActive: true } }),
     db.invoice.count({ where: { companyId: session.companyId, status: { in: ["ISSUED", "PARTIALLY_PAID", "PAID"] } } }),
     db.invoice.count({ where: { companyId: session.companyId, status: { in: ["ISSUED", "PARTIALLY_PAID", "PAID"] }, tallySyncedAt: null, tallySyncClaimId: null } }),
@@ -28,7 +36,7 @@ export const GET = handle(async () => {
   // plus the Sales/GST/Round Off ledgers).
   let tallyCompanies: string[] | null = null;
   let missingLedgers: string[] | null = null;
-  if (reachability.reachable) {
+  if (reachability?.reachable) {
     const [companies, ledgerNames, activeClients] = await Promise.all([
       fetchTallyCompanies(endpoint),
       fetchTallyLedgerNames(endpoint, billing.tallyCompany),
@@ -41,23 +49,33 @@ export const GET = handle(async () => {
     }
   }
 
-  await db.tallySyncLog.create({
-    data: {
-      companyId: session.companyId,
-      endpoint,
-      version: billing.tallyVersion || "prime2.1",
-      kind: "STATUS",
-      status: reachability.reachable ? "SUCCESS" : "ERROR",
-      message: reachability.detail,
-      initiatedById: session.sub,
-    },
-  });
+  if (reachability) {
+    await db.tallySyncLog.create({
+      data: {
+        companyId: session.companyId,
+        endpoint,
+        version: billing.tallyVersion || "prime2.1",
+        kind: "STATUS",
+        status: reachability.reachable ? "SUCCESS" : "ERROR",
+        message: reachability.detail,
+        initiatedById: session.sub,
+      },
+    });
+  }
+  const lastCheck = lastStatus ? { at: lastStatus.createdAt, reachable: lastStatus.status === "SUCCESS", detail: lastStatus.message, endpoint: lastStatus.endpoint } : null;
 
   return Response.json({
     endpoint,
-    reachable: reachability.reachable,
-    detail: reachability.detail,
-    address: reachability.address ?? null,
+    probed: !!reachability,
+    // Without a probe nothing is claimed: reachable stays false until "Check connection".
+    reachable: reachability?.reachable ?? false,
+    detail: reachability
+      ? reachability.detail
+      : lastCheck
+        ? `Not checked now: the last check found Tally ${lastCheck.reachable ? "reachable" : "not reachable"}. Click "Check connection" to contact it again.`
+        : 'Not checked yet. Click "Check connection" to contact Tally; opening this tab does not contact it.',
+    lastCheck,
+    address: reachability?.address ?? null,
     version: billing.tallyVersion || "prime2.1",
     educationMode: billing.tallyEducationMode === true,
     tallyCompany: billing.tallyCompany ?? null,

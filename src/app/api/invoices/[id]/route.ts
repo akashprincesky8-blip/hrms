@@ -27,6 +27,8 @@ const patchSchema = z.object({
   status: z.enum(["DRAFT", "ISSUED", "PARTIALLY_PAID", "PAID", "CANCELLED"]).optional(),
   amountPaid: z.number().nonnegative().optional(), notes: z.string().max(500).optional().nullable(),
   dueDate: dateOnlySchema.optional().nullable(),
+  /** Why an issued invoice is cancelled (kept in the audit trail for the GST credit note). */
+  cancelReason: z.string().trim().max(300).optional(),
 });
 const ALLOWED_TRANSITIONS: Record<string, string[]> = {
   DRAFT: ["ISSUED", "CANCELLED"],
@@ -64,6 +66,9 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
   }
   if (desiredStatus === "PAID" && nextPaid < total) return jsonError("A paid invoice must have its full amount recorded");
   if (desiredStatus === "PARTIALLY_PAID" && !(nextPaid > 0 && nextPaid < total)) return jsonError("A partially paid invoice needs an amount between zero and the total");
+  if (desiredStatus === "CANCELLED" && invoice.status !== "CANCELLED" && invoice.status !== "DRAFT" && (input.cancelReason ?? "").length < 3) {
+    return jsonError("Give a reason for cancelling an issued invoice");
+  }
   if (desiredStatus && desiredStatus !== invoice.status) {
     if (!ALLOWED_TRANSITIONS[invoice.status]?.includes(desiredStatus)) {
       return jsonError(`Cannot change status from ${invoice.status} to ${desiredStatus}`);
@@ -94,7 +99,7 @@ export const PATCH = handle<Ctx>(async (req, ctx) => {
       data.number = nextInvoiceNumber(fresh.date, prefix, existing.map((item) => item.number));
     }
     const updated = await tx.invoice.update({ where: { id }, data });
-    await tx.auditLog.create({ data: { companyId: session.companyId, userId: session.sub, action: "INVOICE_UPDATED", entity: "Invoice", entityId: id, metaJson: { fields: Object.keys(data), status: updated.status } } });
+    await tx.auditLog.create({ data: { companyId: session.companyId, userId: session.sub, action: "INVOICE_UPDATED", entity: "Invoice", entityId: id, metaJson: { fields: Object.keys(data), status: updated.status, ...(data.status === "CANCELLED" && input.cancelReason ? { cancelReason: input.cancelReason } : {}) } } });
     return updated;
   }, { isolationLevel: "Serializable" })).catch((error: unknown) => {
     if (error instanceof Error && error.message === "INVOICE_CONFLICT") {

@@ -44,6 +44,12 @@ export const statusTone = (status: string): Tone =>
   status === "COMPLETED" ? "green" : status === "FAILED" || status === "ABSENT" ? "red" : status === "NOMINATED" ? "amber" : status === "ASSIGNED" ? "brand" : "slate";
 export const certTone = (state: string): Tone => (state === "VALID" ? "green" : state === "DUE" ? "amber" : state === "EXPIRED" ? "red" : "slate");
 export const CERT_LABELS: Record<string, string> = { VALID: "Valid", DUE: "Renewal due", EXPIRED: "Expired", SUPERSEDED: "Superseded" };
+/** Display names for the skill category codes (SKILL_CATEGORIES in src/lib/training.ts). */
+export const SKILL_CATEGORY_LABELS: Record<string, string> = {
+  MACHINE_OPS: "Machine operation", SAFETY: "Safety", QUALITY: "Quality", IT: "IT", SOFT: "Soft skills", GENERAL: "General",
+};
+export const categoryLabel = (code: string) => SKILL_CATEGORY_LABELS[code] ?? code;
+export const seats = (n: number) => `${n} ${n === 1 ? "seat" : "seats"}`;
 export const personName = (e: { firstName: string; lastName: string }) => `${e.firstName} ${e.lastName}`;
 
 export function useSubmit(onDone: () => void) {

@@ -143,7 +143,7 @@ describe("letter templates and issued letters", () => {
 
     res = await preview(send("POST", "/api/letters/templates/preview", { kind: "SHOW_CAUSE", body, employeeId: "e-emp", vars: { caseNo: "DC/2026/0042" } }), undefined);
     out = await res.json();
-    expect(out.body).toContain("Dear e-emp Person (Fitter, Plant One), joined 2021-06-01. Case DC/2026/0042");
+    expect(out.body).toContain("Dear e-emp Person (Fitter, Plant One), joined 01 Jun 2021. Case DC/2026/0042");
     expect(out.missing).toEqual(["replyBy", "mystery"]);
     expect(await shared.db.issuedLetter.count({ where: { kind: "SHOW_CAUSE" } })).toBe(0);
     // HR limited to plant two cannot preview with a plant-one employee.

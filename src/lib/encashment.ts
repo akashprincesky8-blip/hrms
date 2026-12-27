@@ -124,7 +124,7 @@ export interface DayRateInput {
   days: number;
 }
 
-/** Wage per day × days, rounded to paise; the rate is rounded first so the working can be re-checked by hand. */
+/** Wage × days ÷ divisor, rounded to paise once; the day rate is shown (rounded) for the working only. */
 export function dayRateAmount(input: DayRateInput) {
   if (!(input.basic > 0)) throw new ApiError(409, "Verify the employee's basic salary before computing this amount");
   if (!(input.days >= 0)) throw new ApiError(400, "Days must be zero or more");
@@ -132,7 +132,7 @@ export function dayRateAmount(input: DayRateInput) {
   const divisor = resolveDivisor(input.divisor, input.workingDaysPerMonth, input.monthDays);
   if (!(divisor.value > 0)) throw new ApiError(409, "The configured day divisor must be more than zero");
   const ratePerDay = round2(wage / divisor.value);
-  const amount = round2(ratePerDay * input.days);
+  const amount = round2((wage * input.days) / divisor.value);
   return {
     ratePerDay,
     amount,
@@ -144,7 +144,7 @@ export function dayRateAmount(input: DayRateInput) {
       days: input.days,
       ratePerDay,
       // ASCII only: the working is stored in JSON and printed on PDFs.
-      formula: `${BASIS_LABELS[input.basis]} INR ${wage.toFixed(2)} / ${divisor.label} = INR ${ratePerDay.toFixed(2)} a day x ${input.days} day(s) = INR ${amount.toFixed(2)}`,
+      formula: `${BASIS_LABELS[input.basis]} INR ${wage.toFixed(2)} x ${input.days} day(s) / ${divisor.label} = INR ${amount.toFixed(2)} (INR ${ratePerDay.toFixed(2)} a day)`,
     },
   };
 }
@@ -633,6 +633,20 @@ export function missingOverrideReasons(computed: FnfComputed, entered: Record<Ov
  * Read-only F&F preview: the statutory gratuity preview (unchanged fields) plus
  * the separation terms and the computed figures. Callers check scope first.
  */
+/**
+ * Why the settlement cannot be prepared yet: the final month's payroll must be
+ * paid and no other payslip left unpaid (the F&F carries only additional amounts).
+ */
+export async function finalPayrollBlocker(tx: Pick<Tx, "payslip">, companyId: string, employeeId: string, lastDay: Date): Promise<string | null> {
+  const month = lastDay.toISOString().slice(0, 7);
+  const paidFinal = await tx.payslip.count({ where: { employeeId, payrollRun: { companyId, month, paidAt: { not: null } } } });
+  const unpaid = await tx.payslip.count({ where: { employeeId, payrollRun: { paidAt: null } } });
+  if (paidFinal && !unpaid) return null;
+  return paidFinal
+    ? `Record the payment of ${unpaid} pending payroll(s) for this employee first. Enter only additional amounts here.`
+    : `Run, approve and pay the ${month} payroll (the final month) first. Enter only additional amounts here.`;
+}
+
 export async function fnfPreview(companyId: string, code: string, client: FnfClient = db) {
   const tx = client as Tx;
   const gratuity = await gratuityPreview(companyId, code, tx);
@@ -640,5 +654,6 @@ export async function fnfPreview(companyId: string, code: string, client: FnfCli
   if (!employee?.dateOfLeaving) throw new ApiError(404, "Select an exited employee with a recorded last working day");
   const separation = await settlementPrefill(tx, companyId, employee.id);
   const computed = await computeFnf(tx, { companyId, employeeId: employee.id, lastDay: employee.dateOfLeaving, separation, gratuity });
-  return { ...gratuity, separation, computed };
+  const blocker = await finalPayrollBlocker(tx, companyId, employee.id, employee.dateOfLeaving);
+  return { ...gratuity, separation, computed, blocker };
 }

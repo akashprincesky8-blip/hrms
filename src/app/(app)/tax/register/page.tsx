@@ -5,6 +5,7 @@ import { Download, FileSpreadsheet } from "lucide-react";
 import { api } from "@/lib/client";
 import { Badge, Card, EmptyState, Spinner } from "@/components/ui";
 import { fmtMoney } from "@/lib/utils";
+import { OpeningYtd } from "./opening-ytd";
 
 interface MonthCell { month: string; gross: number | null; taxable: number | null; tds: number | null; status: string | null }
 interface Row {
@@ -14,6 +15,8 @@ interface Row {
   previousEmployer: { income: number; tds: number } | null;
   /** Paid full and final settlement of the year. */
   settlement: { gross: number; exemptGratuity: number; exemptLeave: number; taxable: number; tds: number } | null;
+  /** Opening YTD (paid before payroll ran here), included in the totals. */
+  opening: { throughMonth: string; salary: number; tds: number; pf: number; pt: number } | null;
   projectedAnnualGross: number; projectedTax: number | null; balance: number | null; source: string;
 }
 interface Data { fy: string; current: string; months: string[]; rows: Row[]; sources: { OLD: string | null; NEW: string | null }; note: string }
@@ -99,6 +102,7 @@ export default function TdsRegisterPage() {
                                 ))}
                               </div>
                               {r.settlement && <p className="mt-2 text-xs text-slate-600">Full and final settlement: taxable {fmtMoney(r.settlement.taxable)} (of {fmtMoney(r.settlement.gross)}; exempt gratuity {fmtMoney(r.settlement.exemptGratuity)}, leave {fmtMoney(r.settlement.exemptLeave)}), TDS {fmtMoney(r.settlement.tds)}. Included in the totals.</p>}
+                              {r.opening && <p className="mt-2 text-xs text-slate-600">Opening YTD to {r.opening.throughMonth} (paid before payroll ran here): taxable salary {fmtMoney(r.opening.salary)}, TDS {fmtMoney(r.opening.tds)}. Included in the totals.</p>}
                               {r.previousEmployer && <p className="mt-2 text-xs text-slate-600">Previous employer: salary {fmtMoney(r.previousEmployer.income)}, TDS {fmtMoney(r.previousEmployer.tds)}</p>}
                               <p className="mt-1 text-[11px] text-slate-400">{r.source}</p>
                             </td>
@@ -114,6 +118,7 @@ export default function TdsRegisterPage() {
               </div>
             )}
           </Card>
+          <OpeningYtd fy={data.fy} onChange={() => void load()} />
         </>
       )}
     </div>

@@ -28,6 +28,7 @@ vi.mock("next/headers", () => ({
   cookies: async () => ({
     get: (name: string) => (name === "nupurhrms_terminal" && shared.cookie ? { name, value: shared.cookie } : undefined),
   }),
+  headers: async () => new Headers({ "x-nypun-terminal": "1" }),
 }));
 vi.mock("@/lib/auth", async () => {
   const actual = await vi.importActual<typeof import("@/lib/auth")>("@/lib/auth");

@@ -42,6 +42,9 @@ interface ClientRow {
 
 interface TallyStatus {
   endpoint: string;
+  /** false: Tally was not contacted for this answer (tab opened); `lastCheck` is the last recorded check. */
+  probed: boolean;
+  lastCheck: { at: string; reachable: boolean; detail: string | null } | null;
   reachable: boolean;
   detail: string;
   version: string;
@@ -59,12 +62,15 @@ interface TallyStatus {
 interface LineDraft {
   description: string;
   hsnCode: string;
-  qty: number;
-  rate: number;
+  /** Kept as typed ("" while the field is being cleared and retyped); read with num(). */
+  qty: string;
+  rate: string;
   gstRate: number;
 }
 
-const emptyLine: LineDraft = { description: "", hsnCode: "998514", qty: 1, rate: 0, gstRate: 18 };
+const num = (value: string) => (value.trim() === "" ? 0 : Number(value) || 0);
+
+const emptyLine: LineDraft = { description: "", hsnCode: "998514", qty: "1", rate: "", gstRate: 18 };
 
 type Tab = "invoices" | "clients" | "tally";
 
@@ -151,6 +157,7 @@ export default function InvoicesPage() {
     setLoading(false);
   }, []);
 
+  // Cached status only: opening the tab never contacts Tally (checkTally does, on request).
   const loadTally = useCallback(async () => {
     setTally(await api<TallyStatus>("/api/tally/status").catch(() => null));
   }, []);
@@ -162,9 +169,9 @@ export default function InvoicesPage() {
     load();
   }, [load]);
 
-  const subtotal = lines.reduce((a, l) => a + l.qty * l.rate, 0);
+  const subtotal = lines.reduce((a, l) => a + num(l.qty) * num(l.rate), 0);
   const taxable = Math.max(subtotal - discount, 0);
-  const totalGst = lines.reduce((a, l) => a + (l.qty * l.rate * l.gstRate) / 100, 0) * (subtotal > 0 ? taxable / subtotal : 1);
+  const totalGst = lines.reduce((a, l) => a + (num(l.qty) * num(l.rate) * l.gstRate) / 100, 0) * (subtotal > 0 ? taxable / subtotal : 1);
   const companyGstin = tally?.config.companyGstin || billingDefaults.companyGstin;
   const companyStateCode = billingDefaults.companyStateCode || (companyGstin ? companyGstin.slice(0, 2) : null);
   const defaultGst = billingDefaults.defaultGstRate ?? 18;
@@ -178,9 +185,14 @@ export default function InvoicesPage() {
       setModalError("Select a client first");
       return;
     }
-    const valid = lines.filter((l) => l.description.trim() && l.rate > 0);
+    const valid = lines.filter((l) => l.description.trim() && num(l.rate) > 0);
     if (valid.length === 0) {
       setModalError("Add at least one line with a description and rate");
+      return;
+    }
+    const noQty = valid.findIndex((l) => !(num(l.qty) > 0));
+    if (noQty >= 0) {
+      setModalError(`Enter a quantity of more than zero on line ${lines.indexOf(valid[noQty]) + 1}`);
       return;
     }
     if (discount > subtotal) {
@@ -196,7 +208,7 @@ export default function InvoicesPage() {
         dueDate: dueDate || null,
         discount,
         notes: notes || null,
-        lines: valid.map((l) => ({ description: l.description.trim(), hsnCode: l.hsnCode || null, qty: Number(l.qty), rate: Number(l.rate), gstRate: l.gstRate })),
+        lines: valid.map((l) => ({ description: l.description.trim(), hsnCode: l.hsnCode || null, qty: num(l.qty), rate: num(l.rate), gstRate: l.gstRate })),
       });
       setSuccess(`Invoice ${res.invoice.number} created (draft) — ${fmtMoney(res.invoice.total)}`);
       setShowCreate(false);
@@ -264,9 +276,17 @@ export default function InvoicesPage() {
 
 
   async function updateInvoiceStatus(id: string, status: string) {
+    let cancelReason: string | undefined;
+    if (status === "CANCELLED") {
+      const number = invoices.find((i) => i.id === id)?.number ?? "this invoice";
+      const answer = window.prompt(`Cancel ${number}? It stays on record as cancelled. Reason (for the GST credit note):`);
+      if (answer === null) return;
+      cancelReason = answer.trim();
+      if (cancelReason.length < 3) { setError("Give a reason for cancelling an issued invoice"); return; }
+    }
     setError(null);
     try {
-      await patch(`/api/invoices/${id}`, { status });
+      await patch(`/api/invoices/${id}`, cancelReason ? { status, cancelReason } : { status });
       setSuccess(`Invoice marked ${status.replace("_", " ").toLowerCase()}`);
       await load();
     } catch (e) {
@@ -293,6 +313,7 @@ export default function InvoicesPage() {
   async function markPaid(id: string) {
     const inv = invoices.find((i) => i.id === id);
     if (!inv) return;
+    if (!window.confirm(`Mark ${inv.number} fully paid (₹${Number(inv.total).toLocaleString("en-IN")})?`)) return;
     setError(null);
     try {
       await patch(`/api/invoices/${id}`, { amountPaid: Number(inv.total) });
@@ -314,10 +335,11 @@ export default function InvoicesPage() {
     }
   }
 
+  /** Contacts the Tally endpoint (TCP check, open companies, ledger names): only on an explicit click or after a push. */
   async function checkTally() {
     setError(null);
     try {
-      const st = await api<TallyStatus>("/api/tally/status");
+      const st = await api<TallyStatus>("/api/tally/status?probe=1");
       setTally(st);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Status check failed");
@@ -590,10 +612,11 @@ export default function InvoicesPage() {
           <div className="grid gap-3 md:grid-cols-2">
             <Card title="Connection">
               <div className="flex items-start gap-3">
-                {tally.reachable ? <CheckCircle2 size={22} className="mt-0.5 shrink-0 text-green-600" /> : <XCircle size={22} className="mt-0.5 shrink-0 text-red-500" />}
+                {!tally.probed ? <AlertTriangle size={22} className="mt-0.5 shrink-0 text-slate-400" /> : tally.reachable ? <CheckCircle2 size={22} className="mt-0.5 shrink-0 text-green-600" /> : <XCircle size={22} className="mt-0.5 shrink-0 text-red-500" />}
                 <div className="min-w-0">
                   <p className="text-sm font-medium text-slate-700">{tally.endpoint}</p>
                   <p className="mt-1 text-xs text-slate-500">{tally.detail}</p>
+                  {!tally.probed && tally.lastCheck && <p className="mt-1 text-xs text-slate-400">Last checked {fmtInstantDate(tally.lastCheck.at)}{tally.lastCheck.detail ? ` · ${tally.lastCheck.detail}` : ""}</p>}
                   {tally.reachable && tally.tallyCompanies && (
                     <p className="mt-1 text-xs text-slate-600">
                       Open in Tally: <b>{tally.tallyCompanies.length ? tally.tallyCompanies.join(", ") : "no company loaded"}</b>
@@ -623,7 +646,7 @@ export default function InvoicesPage() {
                   )}
                   <div className="mt-3 flex flex-wrap gap-2">
                     <button onClick={checkTally} className="flex items-center gap-1.5 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50">
-                      <RefreshCw size={13} /> Re-check connection
+                      <RefreshCw size={13} /> {tally.probed ? "Re-check connection" : "Check connection"}
                     </button>
                     {isAdmin && tally.reachable && (
                       <button onClick={pushMasters} disabled={pushingMasters} className="flex items-center gap-1.5 rounded-lg border border-brand-300 bg-brand-50 px-3 py-1.5 text-xs font-medium text-brand-700 hover:bg-brand-100 disabled:opacity-60">
@@ -767,7 +790,7 @@ export default function InvoicesPage() {
                     step="0.5"
                     aria-label={`Line ${i + 1} quantity`}
                     value={l.qty}
-                    onChange={(e) => setLines(lines.map((x, j) => (j === i ? { ...x, qty: Number(e.target.value) } : x)))}
+                    onChange={(e) => setLines(lines.map((x, j) => (j === i ? { ...x, qty: e.target.value } : x)))}
                     className="w-full rounded-lg border border-slate-300 px-2 py-1.5 text-sm"
                   />
                 </div>
@@ -777,7 +800,8 @@ export default function InvoicesPage() {
                     min={0}
                     aria-label={`Line ${i + 1} rate`}
                     value={l.rate}
-                    onChange={(e) => setLines(lines.map((x, j) => (j === i ? { ...x, rate: Number(e.target.value) } : x)))}
+                    placeholder="0"
+                    onChange={(e) => setLines(lines.map((x, j) => (j === i ? { ...x, rate: e.target.value } : x)))}
                     className="w-full rounded-lg border border-slate-300 px-2 py-1.5 text-sm"
                   />
                 </div>

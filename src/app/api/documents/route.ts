@@ -19,6 +19,7 @@ import { permissionScope, requirePermission } from "@/lib/permissions";
 import { plantEmployeeFilter, scopedEmployeeWhere } from "@/lib/plant-scope";
 import { applicationWhere, assertManage, lockRow, recruitViewer } from "@/lib/recruitment";
 import { requireModule } from "@/lib/modules";
+import { approvalPeople } from "@/lib/approvals";
 
 function key() {
   const value = process.env.DOCUMENT_KEY_HEX ?? "";
@@ -126,11 +127,24 @@ async function mayRead(session: Session, row: { id: string; ownerKind: string; e
   }
 }
 
-const listSelect = (hr: boolean) => ({
+const listSelect = {
   id: true, category: true, type: true, uploadedAt: true, status: true, expiryDate: true, verifiedAt: true, ownerKind: true,
-  verifiedBy: hr, remarks: hr,
+  verifiedBy: true, remarks: true,
   employee: { select: { employeeCode: true, firstName: true, lastName: true } },
-}) satisfies Prisma.DocumentSelect;
+} satisfies Prisma.DocumentSelect;
+type ListRow = Prisma.DocumentGetPayload<{ select: typeof listSelect }>;
+
+/**
+ * Review details as the viewer may see them. HR sees who reviewed (by name,
+ * not user id) and the remarks; the owner sees why a document was rejected,
+ * so they can upload a corrected copy, and nothing else of the review.
+ */
+async function presentRows(companyId: string, rows: ListRow[], hr: boolean) {
+  const people = hr ? await approvalPeople(companyId, rows.map((row) => row.verifiedBy)) : {};
+  return rows.map(({ verifiedBy, remarks, ...row }) => (hr
+    ? { ...row, verifiedBy: verifiedBy ? people[verifiedBy]?.name ?? "a former user" : null, remarks }
+    : { ...row, remarks: row.status === "REJECTED" ? remarks : null }));
+}
 
 export const GET = handle(async (req) => {
   const session = await requireAuth();
@@ -173,10 +187,10 @@ export const GET = handle(async (req) => {
       // Part A not released yet; counted after hiding so nothing leaks.
       const own = await db.document.findMany({
         where: { AND: [{ ownerKind: "EMPLOYEE", employeeId: employeeId ?? "", encrypted: { not: null } }, companyDocs(companyId)] },
-        select: listSelect(false), orderBy: { uploadedAt: "desc" }, take: 2000,
+        select: listSelect, orderBy: { uploadedAt: "desc" }, take: 2000,
       });
       const hidden = await hiddenFromEmployee(db, own);
-      const visible = own.filter((row) => !hidden.has(row.id)).map((row) => ({ ...row, expiryStatus: documentExpiryStatus(row.expiryDate, today) }));
+      const visible = (await presentRows(companyId, own.filter((row) => !hidden.has(row.id)), false)).map((row) => ({ ...row, expiryStatus: documentExpiryStatus(row.expiryDate, today) }));
       return Response.json({
         rows: visible.slice(pagination.skip, pagination.skip + pagination.take),
         pagination: paginationMeta(visible.length, pagination.page, pagination.pageSize),
@@ -211,13 +225,13 @@ export const GET = handle(async (req) => {
   const where: Prisma.DocumentWhereInput = { AND: [scope, { encrypted: { not: null } }, companyDocs(companyId)] };
   const soon = addCalendarDays(today, EXPIRY_WARNING_DAYS);
   const [rows, total, expired, expiring] = await Promise.all([
-    db.document.findMany({ where, select: listSelect(admin), orderBy: { uploadedAt: "desc" }, skip: pagination.skip, take: pagination.take }),
+    db.document.findMany({ where, select: listSelect, orderBy: { uploadedAt: "desc" }, skip: pagination.skip, take: pagination.take }),
     db.document.count({ where }),
     db.document.count({ where: { AND: [where, { expiryDate: { lt: today } }] } }),
     db.document.count({ where: { AND: [where, { expiryDate: { gte: today, lte: soon } }] } }),
   ]);
   return Response.json({
-    rows: rows.map((row) => ({ ...row, expiryStatus: documentExpiryStatus(row.expiryDate, today) })),
+    rows: (await presentRows(companyId, rows, admin)).map((row) => ({ ...row, expiryStatus: documentExpiryStatus(row.expiryDate, today) })),
     pagination: paginationMeta(total, pagination.page, pagination.pageSize),
     expiring, expired, admin, configured,
   }, { headers: privateHeaders });

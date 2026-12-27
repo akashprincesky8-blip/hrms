@@ -92,6 +92,12 @@ export interface FilingSlip {
   grossEarnings: number;
   otPay: number;
   lopDays: number;
+  /**
+   * Unpaid working days while employed, as payroll counted them
+   * (componentsJson.inputs.unpaidDays); absent on payslips calculated before
+   * it was stored, which fall back to the LOP proration.
+   */
+  unpaidDays?: number | null;
   lines: FilingLine[];
   basic: number;
   components: SalaryComponent[];
@@ -174,15 +180,28 @@ export function employmentDays(e: Pick<FilingEmployee, "dateOfJoining" | "dateOf
 }
 
 /**
- * Whole calendar days paid in the month. Payroll stores LOP on its working-day
- * denominator (e.g. 26) for the whole month, joiners' and leavers' missing
- * days included, so the paid share of the month is (wd - LOP) / wd. That share
- * of the calendar month, rounded to whole days and capped at the days
- * employed, is the days paid; the rest of the employed days are NCP days.
+ * Whole calendar days paid in the month and NCP (non-contributory) days.
+ *
+ * Payroll stores the unpaid working days of the employment period on the
+ * payslip (`unpaidDays`): NCP days are those days, rounded to whole days and
+ * capped at the days employed, and the rest of the employed calendar days are
+ * paid. (Prorating LOP from the payroll denominator, e.g. 26, over a month of
+ * 25 working days would overstate NCP days.)
+ *
+ * Older payslips without `unpaidDays`: payroll stored LOP on its working-day
+ * denominator for the whole month, joiners' and leavers' missing days
+ * included, so the paid share of the month is (wd - LOP) / wd. That share of
+ * the calendar month, rounded to whole days and capped at the days employed,
+ * is the days paid; the rest of the employed days are NCP days.
  */
-export function paidCalendarDays(slip: Pick<FilingSlip, "lopDays" | "employee">, ctx: FilingContext) {
+export function paidCalendarDays(slip: Pick<FilingSlip, "lopDays" | "employee" | "unpaidDays">, ctx: FilingContext) {
   const { daysInMonth } = monthBounds(ctx.month);
   const employed = employmentDays(slip.employee, ctx.month);
+  const unpaid = num(slip.unpaidDays);
+  if (unpaid !== null) {
+    const ncp = Math.min(employed, Math.max(0, Math.round(unpaid)));
+    return { paid: employed - ncp, ncp, employed };
+  }
   const wd = ctx.workingDaysPerMonth > 0 ? ctx.workingDaysPerMonth : daysInMonth;
   const share = Math.max(0, Math.min(1, (wd - slip.lopDays) / wd));
   const paid = Math.min(employed, Math.round(daysInMonth * share));
@@ -629,7 +648,7 @@ type JsonSlip = {
 export function toFilingSlip(slip: JsonSlip, employee: FilingEmployee): FilingSlip {
   const json = (slip.componentsJson ?? {}) as {
     lines?: { code?: unknown; amount?: unknown }[];
-    inputs?: { basic?: unknown; components?: SalaryComponent[] };
+    inputs?: { basic?: unknown; components?: SalaryComponent[]; unpaidDays?: unknown };
     statutory?: StoredStatutory | null;
     cost?: { pf?: number | null; esi?: number | null } | null;
   };
@@ -638,6 +657,7 @@ export function toFilingSlip(slip: JsonSlip, employee: FilingEmployee): FilingSl
     grossEarnings: Number(slip.grossEarnings ?? 0),
     otPay: Number(slip.otPay ?? 0),
     lopDays: Number(slip.lopDays ?? 0),
+    unpaidDays: num(json.inputs?.unpaidDays),
     lines: (json.lines ?? []).filter((l) => typeof l.code === "string").map((l) => ({ code: String(l.code), amount: Number(l.amount ?? 0) })),
     basic: Number(json.inputs?.basic ?? 0),
     components: Array.isArray(json.inputs?.components) ? json.inputs.components : [],
@@ -646,10 +666,26 @@ export function toFilingSlip(slip: JsonSlip, employee: FilingEmployee): FilingSl
   };
 }
 
-/** State the payslip was computed for (payroll's record), else the employee's current plant state. */
+/** The state payroll recorded on the payslip, when it recorded one. */
+function recordedState(slip: FilingSlip): string | null {
+  const s = slip.statutory?.state;
+  return typeof s === "string" && s.trim() ? s.trim().toUpperCase() : null;
+}
+
+/**
+ * State the payslip was computed for (payroll's record), else the current
+ * state of the payslip's plant: a payslip calculated while its plant had no
+ * state can still be filed once the state is set (see stateFromPlantToday,
+ * which callers report as a warning).
+ */
 export function slipState(slip: FilingSlip): string | null {
-  const s = slip.statutory && "state" in slip.statutory ? slip.statutory.state ?? null : slip.employee.state ?? null;
+  const s = recordedState(slip) ?? slip.employee.state ?? null;
   return s ? s.trim().toUpperCase() : null;
+}
+
+/** True when slipState comes from the plant's current state because payroll recorded none. */
+export function stateFromPlantToday(slip: FilingSlip): boolean {
+  return !recordedState(slip) && !!slip.employee.state?.trim();
 }
 
 // ---------- Establishments ----------

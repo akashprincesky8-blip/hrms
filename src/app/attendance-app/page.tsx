@@ -7,7 +7,7 @@ import AttendanceTerminal from "@/components/attendance-terminal";
  * one it asks for the next employee's code and PIN.
  */
 export default async function AttendanceTerminalPage() {
-  const session = await getPunchSession();
+  const session = await getPunchSession({ terminalPage: true });
   return (
     <AttendanceTerminal
       initialSession={

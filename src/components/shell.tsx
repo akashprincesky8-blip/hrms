@@ -44,6 +44,8 @@ export interface SessionUser {
   company: string;
   /** Modules the platform administrator enabled for this organization. */
   modules?: { contractors?: boolean };
+  /** Temporary password not yet changed: every other API answers 403. */
+  mustChangePassword?: boolean;
 }
 
 const NAV = [
@@ -141,8 +143,15 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
   const pathname = usePathname();
   const router = useRouter();
   const [open, setOpen] = useState(false);
-  const items = NAV.filter((n) => n.roles.includes(user.role) && (!("module" in n && n.module) || user.modules?.contractors));
+  // Managers do not build reports by default (reports.build is HR/admin); for
+  // them the builder page is the list of reports shared with them.
+  const items = NAV.filter((n) => n.roles.includes(user.role) && (!("module" in n && n.module) || user.modules?.contractors))
+    .map((n) => (n.href === "/reports/builder" && user.role === "MANAGER" ? { ...n, label: "Saved reports" } : n));
   const isProvider = user.role === "CONTRACTOR";
+  // Until the temporary password is changed every other API answers 403, so
+  // skip the background calls (badge, push, assistant) that would only fail.
+  const locked = !!user.mustChangePassword;
+  const showAssistant = !isProvider && !locked;
   // Highlight only the most specific matching entry (/attendance/lock, not also /attendance).
   const activeHref = items.map((n) => n.href).filter((href) => pathname === href || pathname.startsWith(`${href}/`)).sort((x, y) => y.length - x.length)[0];
   const bottom = (BOTTOM[user.role] ?? []).map((href) => items.find((n) => n.href === href)).filter((n): n is (typeof items)[number] => !!n);
@@ -176,13 +185,13 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
   // App icon badge = unread notifications (where the platform supports it).
   useEffect(() => {
     const nav = navigator as Navigator & { setAppBadge?: (n?: number) => Promise<void>; clearAppBadge?: () => Promise<void> };
-    if (!nav.setAppBadge || isProvider) return;
+    if (!nav.setAppBadge || isProvider || locked) return;
     fetch("/api/notifications?unread=true").then((r) => (r.ok ? r.json() : null)).then((d: { unreadCount?: number } | null) => {
       if (!d) return;
       if (d.unreadCount) nav.setAppBadge?.(d.unreadCount).catch(() => {});
       else nav.clearAppBadge?.().catch(() => {});
     }).catch(() => {});
-  }, [pathname, isProvider]);
+  }, [pathname, isProvider, locked]);
 
   async function logout() {
     // Forget this device's push subscription and offline data while the
@@ -247,7 +256,7 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
         >
           <KeyRound size={15} /> Change password
         </Link>
-        {!isProvider && <PushToggle className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-brand-100 hover:bg-white/10 disabled:opacity-60" />}
+        {!isProvider && !locked && <PushToggle className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-brand-100 hover:bg-white/10 disabled:opacity-60" />}
         <button
           onClick={logout}
           className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-brand-100 hover:bg-white/10"
@@ -285,8 +294,11 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
             </button>
           </div>
         </header>
-        <main className={cn("mx-auto max-w-6xl p-4 md:p-6", bottom.length > 0 && "pb-[calc(env(safe-area-inset-bottom)+5.5rem)] md:pb-6")}>{children}</main>
-        <AiAssistant role={user.role} />
+        {/* Bottom padding keeps the last rows and buttons clear of the mobile
+            bottom bar and of the floating AI launcher (mobile: above the bar;
+            desktop: bottom-right corner). */}
+        <main className={cn("mx-auto max-w-6xl p-4 md:p-6", showAssistant ? "pb-[calc(env(safe-area-inset-bottom)+8.5rem)] md:pb-24" : bottom.length > 0 && "pb-[calc(env(safe-area-inset-bottom)+5.5rem)] md:pb-6")}>{children}</main>
+        {showAssistant && <AiAssistant role={user.role} />}
       </div>
 
       {/* Mobile bottom navigation */}

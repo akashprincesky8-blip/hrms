@@ -155,6 +155,8 @@ describe("industrial attendance pipeline", () => {
     expect((await call(kioskRoster, json("GET", "/api/punch/roster", undefined, { "x-device-key": KEYS.in }))).status).toBe(403);
     expect((await call(kioskInfo, json("GET", "/api/punch", undefined, { "x-device-key": KEYS.in }))).status).toBe(403);
     expect((await call(kioskInfo, json("GET", "/api/punch", undefined, { "x-device-key": KEYS.kiosk }))).status).toBe(200);
+    // Opening /clock on a face phone counts as the phone being seen.
+    expect((await shared.db.punchDevice.findUniqueOrThrow({ where: { id: ids.kiosk } })).lastSeenAt).not.toBeNull();
   });
 
   it("IN and OUT readers build the attendance day and a re-sent batch is not stored twice", async () => {
@@ -305,6 +307,15 @@ describe("industrial attendance pipeline", () => {
     await shared.db.punchDevice.update({ where: { id: ids.in }, data: { lastHeartbeatAt: old, lastSeenAt: old } });
     expect(await (await cron()).json()).toMatchObject({ alerted: 1 });
     expect(await shared.db.notification.count({ where: { title: { contains: "offline" } } })).toBe(6);
+
+    // The last day's applied punches are also counted by direction (check-ins / check-outs).
+    const recent = new Date(Date.now() - 60_000).toISOString();
+    await push(KEYS.in, [{ employeeCode: "NYP001", punchedAt: recent }, { employeeCode: "NYP404", punchedAt: recent }]);
+    const counted = await (await call(health, json("GET", "/api/devices/health"))).json();
+    const gateIn = counted.devices.find((d: { code: string }) => d.code === "GATE-IN");
+    expect(gateIn.recorded24h).toEqual({ IN: 1, OUT: 0 });
+    expect(gateIn.last24h).toMatchObject({ PROCESSED: 1, UNMATCHED: 1 });
+    expect(counted.devices.find((d: { code: string }) => d.code === "GATE-OUT").recorded24h).toEqual({ IN: 0, OUT: 0 });
   });
 
   it("lets HR correct a day with a reason, keeping before/after values, within plant and tenant scope", async () => {

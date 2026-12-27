@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Plus } from "lucide-react";
 import { api, patch, post } from "@/lib/client";
 import { Badge, Card, EmptyState, Field, Modal, Spinner } from "@/components/ui";
-import { Notice, Table, useSubmit, type Named, type Program } from "./shared";
+import { categoryLabel, Notice, Table, useSubmit, type Named, type Program } from "./shared";
 
 interface Data { programs: Program[]; skills: { id: string; name: string; targetLevel: number }[]; locations: Named[]; viewer: { canManage: boolean; canEditMaster: boolean } }
 
@@ -30,7 +30,7 @@ export function ProgrammesTab() {
               <tr key={p.id} className="hover:bg-slate-50/60">
                 <td className="td">
                   <p className="font-medium">{p.title} {p.isMandatory && <Badge tone="amber">Mandatory</Badge>} {!p.isActive && <Badge>Inactive</Badge>}</p>
-                  <p className="text-[11px] text-slate-500">{p.category} · {p.durationHrs} h{p.provider ? ` · ${p.provider}` : ""}</p>
+                  <p className="text-[11px] text-slate-500">{categoryLabel(p.category)} · {p.durationHrs} h{p.provider ? ` · ${p.provider}` : ""}</p>
                 </td>
                 <td className="td text-xs">{p.validityMonths ? `${p.validityMonths} months` : "Does not expire"}</td>
                 <td className="td text-xs">{p.skill ? `${p.skill.name} (target ${p.skill.targetLevel})` : "—"}</td>

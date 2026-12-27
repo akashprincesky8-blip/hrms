@@ -23,6 +23,7 @@ import { GET as raiseCandidates } from "../src/app/api/disciplinary/employees/ro
 import { GET as listLetters } from "../src/app/api/letters/route";
 import { GET as getLetter } from "../src/app/api/letters/[id]/route";
 import { naturalJustice, stageBeforeProposal, validateActionTerms } from "../src/lib/disciplinary";
+import { letterDate } from "../src/lib/letters";
 import { addCalendarDays, dateOnlyInTimeZone } from "../src/lib/utils";
 
 const send = (method: string, path: string, data?: unknown) => new Request(`http://localhost${path}`, { method, headers: { "content-type": "application/json" }, body: data === undefined ? undefined : JSON.stringify(data) });
@@ -178,9 +179,11 @@ describe("disciplinary cases", () => {
     const letter = await shared.db.issuedLetter.findUniqueOrThrow({ where: { id: letterId } });
     expect(letter).toMatchObject({ kind: "SHOW_CAUSE", employeeId: employee.id, entityType: "DisciplinaryCase", entityId: kase.id });
     expect(letter.refNo).toMatch(new RegExp(`^SHOW_CAUSE/${today.getUTCFullYear()}/\\d{4}$`));
-    expect(letter.body).toContain(letter.refNo);
+    // The letter page prints Ref, Date and To: the body no longer repeats them.
+    expect(letter.subject).toContain(letter.refNo);
+    expect(letter.body).not.toMatch(/^Ref:/m);
     expect(letter.body).toContain(kase.caseNo);
-    expect(letter.body).toContain(iso(addCalendarDays(today, 7))!); // default reply window
+    expect(letter.body).toContain(letterDate(addCalendarDays(today, 7))!); // default reply window, as "02 Jan 2027"
     expect(letter.body).toContain("absent from the night shift");
     expect((await row(kase.id)).status).toBe("SHOW_CAUSE");
 
@@ -275,7 +278,8 @@ describe("disciplinary cases", () => {
     const letter = await shared.db.issuedLetter.findFirstOrThrow({ where: { entityId: kase.id, kind: "WARNING" } });
     expect(letter.refNo).toMatch(new RegExp(`^WARNING/${today.getUTCFullYear()}/\\d{4}$`));
     expect(letter.body).toContain("250.00");
-    expect(letter.body).toContain(iso(addCalendarDays(today, 10))!); // appeal window chosen at proposal
+    expect(letter.body).toContain(letterDate(addCalendarDays(today, 10))!); // appeal window chosen at proposal
+    expect(letter.body).toContain("Action: Fine of INR 250.00.");
     const appealBy = await shared.db.disciplinaryEvent.findFirstOrThrow({ where: { caseId: kase.id, kind: "APPEAL_BY" } });
     expect(iso(appealBy.on)).toBe(iso(addCalendarDays(today, 10)));
     expect(await shared.db.notification.count({ where: { userId: who.sub, link: `/disciplinary/${kase.id}`, title: { startsWith: "Decision" } } })).toBe(1);
@@ -333,7 +337,7 @@ describe("disciplinary cases", () => {
     expect((await act(kase.id, { action: "close" })).status).toBe(200);
   });
 
-  it("appeal: one per case, decided by someone other than the original decider, only to a lesser action, with a letter", async () => {
+  it("appeal: one per case, decided by someone other than the original decider or proposer, only to a lesser action, with a letter", async () => {
     const { employee, who } = await worker();
     const kase = await openCase(employee.id);
     await act(kase.id, { action: "show_cause" });
@@ -346,7 +350,7 @@ describe("disciplinary cases", () => {
     expect(res.status).toBe(200);
     await decide(ADMIN, (await res.json()).approvalRequestId, "APPROVE");
     const suspension = await shared.db.issuedLetter.findFirstOrThrow({ where: { entityId: kase.id, kind: "SUSPENSION" } });
-    expect(suspension.body).toContain(`${from} to ${to}`);
+    expect(suspension.body).toContain(`${letterDate(from)} to ${letterDate(to)}`);
     // The case cannot be closed while the appeal window is open.
     expect((await act(kase.id, { action: "close" })).status).toBe(409);
 
@@ -360,11 +364,18 @@ describe("disciplinary cases", () => {
     // The partial unique index allows only one pending appeal.
     await expect(shared.db.disciplinaryAppeal.create({ data: { caseId: kase.id, filedOn: today, grounds: "dup" } })).rejects.toMatchObject({ code: "P2002" });
 
-    // The original decider cannot decide the appeal; a harsher action is refused.
+    // The original decider cannot decide the appeal, nor can the person who
+    // proposed the action (HR here); a harsher action is refused.
     as(ADMIN);
     res = await act(kase.id, { action: "decide_appeal", outcome: "REJECTED", decision: "x" });
     expect(res.status).toBe(403);
     as(HR);
+    expect((await (await detail(kase.id)).json()).viewer.canDecideAppeal).toBe(false);
+    res = await act(kase.id, { action: "decide_appeal", outcome: "REJECTED", decision: "x" });
+    expect(res.status).toBe(403);
+    expect((await res.json()).error).toMatch(/proposed/);
+    as(ADMIN2);
+    expect((await (await detail(kase.id)).json()).viewer.canDecideAppeal).toBe(true);
     expect((await act(kase.id, { action: "decide_appeal", outcome: "MODIFIED", newAction: "TERMINATION", decision: "x" })).status).toBe(400);
     expect((await act(kase.id, { action: "decide_appeal", outcome: "MODIFIED", decision: "x" })).status).toBe(400);
     res = await act(kase.id, { action: "decide_appeal", outcome: "MODIFIED", newAction: "WRITTEN_WARNING", decision: "First offence; reduced to a warning." });
@@ -376,7 +387,7 @@ describe("disciplinary cases", () => {
     expect(letter.body).toContain("Written warning");
     const after = await row(kase.id);
     expect(after).toMatchObject({ status: "DECIDED", action: "WRITTEN_WARNING", actionFrom: null, actionTo: null });
-    expect(await shared.db.disciplinaryAppeal.findFirstOrThrow({ where: { caseId: kase.id } })).toMatchObject({ status: "MODIFIED", newAction: "WRITTEN_WARNING", decidedById: "u-hr" });
+    expect(await shared.db.disciplinaryAppeal.findFirstOrThrow({ where: { caseId: kase.id } })).toMatchObject({ status: "MODIFIED", newAction: "WRITTEN_WARNING", decidedById: "u-admin2" });
     as(who);
     const seen = (await (await detail(kase.id)).json()).case;
     expect(seen.appeals[0]).toMatchObject({ status: "MODIFIED", newAction: "WRITTEN_WARNING" });
@@ -412,7 +423,7 @@ describe("disciplinary cases", () => {
     const res = await act(kase.id, { action: "show_cause", replyBy: iso(addCalendarDays(today, 5)) });
     const letter = await shared.db.issuedLetter.findUniqueOrThrow({ where: { id: (await res.json()).letterId } });
     expect(letter.subject).toBe(`Notice ${letter.refNo}`);
-    expect(letter.body).toContain(`Reply by ${iso(addCalendarDays(today, 5))}.`);
+    expect(letter.body).toContain(`Reply by ${letterDate(addCalendarDays(today, 5))}.`);
     expect(letter.templateId).not.toBeNull();
     as(who);
     await act(kase.id, { action: "reply", text: "Sorry." });

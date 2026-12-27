@@ -17,6 +17,8 @@ interface StructuresView { structures: Structure[]; viewer: { canEdit: boolean }
 interface Assignment {
   id: string; employeeCode: string; name: string; dateOfJoining: string; designation: string | null; location: string | null;
   structureId: string | null; structureName: string | null; effectiveFrom: string | null; basic: number | null;
+  /** A structure change waiting for an earlier month's payroll. */
+  scheduled?: { effectiveFrom: string; structureName: string | null } | null;
 }
 interface AssignView { employees: Assignment[]; total: number; viewer: { showPay: boolean } }
 
@@ -150,11 +152,13 @@ export default function SalaryStructuresPage() {
     setBusy(true);
     setActionError(null);
     try {
-      await post("/api/payroll/structures/assign", {
+      const result = await post<{ scheduled: { effectiveFrom: string; waitsFor: string; structureName: string } | null }>("/api/payroll/structures/assign", {
         employeeId: assigning.id, structureId: assignForm.structureId, effectiveFrom: assignForm.effectiveFrom,
         basic: assignForm.basic.trim() ? Number(assignForm.basic) : null, reason: assignForm.reason.trim() || null,
       });
-      toast.success("Salary structure assigned");
+      toast.success(result.scheduled
+        ? `Scheduled: ${result.scheduled.structureName} from ${fmtDate(result.scheduled.effectiveFrom)}. ${result.scheduled.waitsFor} is still paid on the current structure; the change applies once ${result.scheduled.waitsFor} payroll is calculated.`
+        : "Salary structure assigned");
       setAssigning(null);
       await Promise.all([load(), loadAssignments()]);
     } catch (e) {
@@ -255,7 +259,7 @@ export default function SalaryStructuresPage() {
                     <tr key={e.id}>
                       <td className="py-2 pr-3">{e.name} <span className="text-xs text-slate-400">{e.employeeCode}</span>
                         <p className="text-xs text-slate-500">{[e.designation, e.location].filter(Boolean).join(" · ") || "—"}</p></td>
-                      <td className="py-2 pr-3">{e.structureName ?? <Badge tone="amber">None</Badge>}</td>
+                      <td className="py-2 pr-3">{e.structureName ?? <Badge tone="amber">None</Badge>}{e.scheduled && <p className="text-xs text-amber-700">Scheduled: {e.scheduled.structureName ?? "new structure"} from {fmtDate(e.scheduled.effectiveFrom)}</p>}</td>
                       <td className="py-2 pr-3">{e.effectiveFrom ? fmtDate(e.effectiveFrom) : "—"}</td>
                       {assignments.viewer.showPay && <td className="py-2 pr-3">{e.basic != null ? fmtMoney(e.basic) : "—"}</td>}
                       <td className="py-2 text-right"><button className="btn-secondary" disabled={!active.length} onClick={() => openAssign(e)}><UserCog size={14} /> Assign</button></td>

@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { UserPlus, Pencil, Search, Eye, UserMinus, Download, KeyRound, Copy } from "lucide-react";
 import { api, post, patch, downloadCsv } from "@/lib/client";
-import { Card, Badge, Spinner, Modal, Field, EmptyState, statusTone } from "@/components/ui";
+import { Card, Badge, Spinner, Modal, Field, EmptyState, statusTone, toast } from "@/components/ui";
 import { fmtDate, fmtMoney, todayISO } from "@/lib/utils";
 import { LIFECYCLE_OPTIONS, lifecycleTone } from "../separations/tone";
 import { SKILL_CATEGORIES, SKILL_LABELS } from "@/lib/statutory-rules";
@@ -238,7 +238,9 @@ export default function EmployeesPage() {
   async function saveAdd() {
     setMsg(null);
     try {
-      const result = await post<{ temporaryPassword?: string }>("/api/employees", { ...form, baseSalary: Number(form.baseSalary), skillCategory: form.skillCategory || undefined });
+      const result = await post<{ temporaryPassword?: string; warnings?: string[] }>("/api/employees", { ...form, baseSalary: Number(form.baseSalary), skillCategory: form.skillCategory || undefined });
+      // Saved, but HR must check something (for example a joiner under 18).
+      result.warnings?.forEach((warning) => toast.info(warning));
       setAddOpen(false);
       if (result.temporaryPassword) {
         setCopied(false);
@@ -258,7 +260,10 @@ export default function EmployeesPage() {
       // without touching (and being refused for) salary or status.
       const next = editPayload(form, extra, editStatus);
       const changes = Object.fromEntries(Object.entries(next).filter(([k, v]) => v !== original[k]));
-      if (Object.keys(changes).length) await patch(`/api/employees/${editEmp.id}`, changes);
+      if (Object.keys(changes).length) {
+        const result = await patch<{ warnings?: string[] }>(`/api/employees/${editEmp.id}`, changes);
+        result.warnings?.forEach((warning) => toast.info(warning));
+      }
       setEditEmp(null);
       await load();
     } catch (e) {
@@ -597,6 +602,10 @@ export default function EmployeesPage() {
 
             <div className="rounded-lg border border-slate-100 bg-slate-50 p-3">
               <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">Bank & statutory</p>
+              {/* Managers never receive these fields: say so instead of showing dashes that read as missing data. */}
+              {!canEdit ? (
+                <p className="text-xs text-slate-500">Hidden for your role. HR and administrators manage bank and statutory details.</p>
+              ) : (
               <div className="grid gap-x-6 gap-y-2 sm:grid-cols-2">
                 <p className="text-slate-500">Bank: <b className="text-slate-700">{detail.bankName ?? "—"}</b></p>
                 <p className="text-slate-500">A/C: <b className="text-slate-700">{detail.bankAccount ?? "—"}</b></p>
@@ -606,6 +615,7 @@ export default function EmployeesPage() {
                 <p className="text-slate-500">PF: <b className="text-slate-700">{detail.pfNumber ?? "—"}</b></p>
                 <p className="text-slate-500">ESI: <b className="text-slate-700">{detail.esiNumber ?? "—"}</b></p>
               </div>
+              )}
             </div>
 
             {detail.salary && (

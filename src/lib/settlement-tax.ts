@@ -3,6 +3,7 @@ import {
   annualTax, fyOf, fyPayslips, fyRange, loadDeclarationBasis, missingRuleMessage, payslipPfAndPt, payslipTaxableGross, payslipTds,
   salaryDeductions, taxRulesFor, taxableIncomeOf, type TaxRegimeName,
 } from "./income-tax";
+import { countedOpening } from "./tax-opening";
 
 /**
  * Income tax (TDS u/s 192) on a full and final settlement.
@@ -159,8 +160,11 @@ export async function computeFnfTax(tx: Db, input: {
     paidSettlementTax(tx, companyId, [employeeId], fy, input.excludeExitCaseId),
   ]);
   const sum = (f: (s: (typeof slips)[number]) => number) => r2(slips.reduce((t, s) => t + f(s), 0));
-  const ytdGross = sum(payslipTaxableGross), ytdTds = sum(payslipTds);
-  const ytdPf = sum((s) => payslipPfAndPt(s).pf), ytdPt = sum((s) => payslipPfAndPt(s).pt);
+  // Opening YTD: paid by this company before its payroll ran here (tax-opening.ts).
+  const opening = await countedOpening(tx, companyId, fy, employeeId, slips.map((s) => s.payrollRun.month));
+  const slipGross = sum(payslipTaxableGross);
+  const ytdGross = r2(slipGross + (opening?.salary ?? 0)), ytdTds = r2(sum(payslipTds) + (opening?.tds ?? 0));
+  const ytdPf = r2(sum((s) => payslipPfAndPt(s).pf) + (opening?.pf ?? 0)), ytdPt = r2(sum((s) => payslipPfAndPt(s).pt) + (opening?.pt ?? 0));
   const prior = settlementTotals(earlier.get(employeeId));
   const deductions = salaryDeductions(rules, { items: basis.items, employeePf: ytdPf, professionalTax: ytdPt });
   const previousIncome = basis.previous?.income ?? 0, previousTds = basis.previous?.tds ?? 0;
@@ -172,7 +176,7 @@ export async function computeFnfTax(tx: Db, input: {
   const tds = Math.max(0, Math.min(Math.round(due), Math.round(gross)));
   const working = [
     `FY ${fy}, ${basis.regime} regime (${basis.basis})`,
-    `salary of the year INR ${r2(ytdGross).toFixed(2)} on payslips${prior.taxable ? ` + INR ${prior.taxable.toFixed(2)} earlier settlements` : ""} + INR ${taxable.toFixed(2)} taxable in this settlement (INR ${gross.toFixed(2)} less exempt INR ${(exempt.gratuity + exempt.leave).toFixed(2)})`,
+    `salary of the year INR ${r2(slipGross).toFixed(2)} on payslips${opening ? ` + INR ${opening.salary.toFixed(2)} opening YTD to ${opening.throughMonth}` : ""}${prior.taxable ? ` + INR ${prior.taxable.toFixed(2)} earlier settlements` : ""} + INR ${taxable.toFixed(2)} taxable in this settlement (INR ${gross.toFixed(2)} less exempt INR ${(exempt.gratuity + exempt.leave).toFixed(2)})`,
     `${previousIncome ? `previous employer INR ${previousIncome.toFixed(2)}, ` : ""}standard deduction INR ${rules.standardDeduction.toFixed(2)}, deductions INR ${deductions.total.toFixed(2)}${deductions.professionalTax ? ` (incl. professional tax INR ${deductions.professionalTax.toFixed(2)})` : ""}`,
     `taxable income INR ${income.toFixed(2)}, tax for the year INR ${tax.total.toFixed(2)}`,
     `less TDS deducted INR ${r2(ytdTds + prior.tds + previousTds).toFixed(2)} = INR ${tds.toFixed(2)}${Math.round(due) > Math.round(gross) ? " (limited to the taxable settlement amount)" : ""}`,

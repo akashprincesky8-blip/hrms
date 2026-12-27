@@ -46,12 +46,12 @@ describe("wages and divisors", () => {
 });
 
 describe("computeEncashment", () => {
-  it("rounds the day rate to paise and multiplies by the days", () => {
+  it("multiplies the wage by the days before dividing, rounding once to paise", () => {
     const r = computeEncashment({ basic: 20000, components: [DA], policy: DEFAULT_ENCASHMENT_POLICY, workingDaysPerMonth: 26, days: 5, monthDays: 31 });
     expect(r.ratePerDay).toBe(846.15); // 22000 / 26 = 846.1538
-    expect(r.amount).toBe(4230.75);
+    expect(r.amount).toBe(4230.77); // 22000 x 5 / 26 = 4230.769
     expect(r.basisJson).toMatchObject({ basis: "BASIC_DA", wage: 22000, divisor: 26, divisorRule: "WORKING_DAYS", days: 5, ratePerDay: 846.15 });
-    expect(r.basisJson.formula).toBe("basic + DA INR 22000.00 / 26 working days = INR 846.15 a day x 5 day(s) = INR 4230.75");
+    expect(r.basisJson.formula).toBe("basic + DA INR 22000.00 x 5 day(s) / 26 working days = INR 4230.77 (INR 846.15 a day)");
   });
 
   it("supports half days, gross and calendar divisors", () => {

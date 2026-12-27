@@ -17,6 +17,7 @@ vi.mock("@/lib/logger", () => ({ logError: vi.fn(), logInfo: vi.fn() }));
 
 import { GET as getDeclarations, POST as actDeclaration, PUT as saveDeclaration } from "../src/app/api/tax/declarations/route";
 import { GET as getRegister } from "../src/app/api/tax/register/route";
+import { projectedGross } from "../src/app/api/tax/_shared";
 import { employeeTaxContext, fyOf, monthlyTds } from "../src/lib/income-tax";
 import { getCompanySettings } from "../src/lib/attendance";
 import { dateOnlyInTimeZone } from "../src/lib/utils";
@@ -207,5 +208,22 @@ describe("tax declarations", () => {
 
     as(HR_PLANT_B);
     expect((await (await getRegister(send("GET", `/api/tax/register?fy=${fy}`), undefined)).json()).rows).toEqual([]);
+  });
+
+  it("projects the months after the last paid one, last month included before its payroll runs", async () => {
+    const start = Number(fy.slice(0, 4));
+    const july10 = new Date(Date.UTC(start, 6, 10));
+    // e-emp2: April is paid (LOCKED), May is only a DRAFT. On 10 July, May and June
+    // still pay salary: May..March are projected, not just July..March.
+    const paid = await projectedGross(shared.db, "c", { id: "e-emp2", baseSalary: 60_000, dateOfJoining: new Date("2019-01-01"), dateOfLeaving: null }, fy, july10);
+    expect(paid.slips).toHaveLength(1);
+    expect(paid.futureMonths).toBe(11);
+    expect(paid.projectedAnnualGross).toBe(59_000 + 11 * 60_000);
+    // Nothing paid or entered yet: last month (June, its payroll not yet run) and on.
+    const none = await projectedGross(shared.db, "c", { id: "e-hrb", baseSalary: 60_000, dateOfJoining: new Date("2019-01-01"), dateOfLeaving: null }, fy, july10);
+    expect(none.futureMonths).toBe(10);
+    // Never before the joining month.
+    const joiner = await projectedGross(shared.db, "c", { id: "e-hrb", baseSalary: 60_000, dateOfJoining: new Date(Date.UTC(start, 7, 15)), dateOfLeaving: null }, fy, july10);
+    expect(joiner.futureMonths).toBe(8);
   });
 });

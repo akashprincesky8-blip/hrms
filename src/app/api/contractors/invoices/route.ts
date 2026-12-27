@@ -3,14 +3,14 @@ import { db } from '@/lib/db';
 import { writeAudit } from '@/lib/audit';
 import { ApiError, handle, jsonError, requireAuth } from '@/lib/api';
 import { dateOnlySchema, monthSchema } from '@/lib/validation';
-import { monthStart, monthEnd, todayISO } from '@/lib/utils';
+import { monthStart, todayISO } from '@/lib/utils';
 import { getCompanySettings } from '@/lib/attendance';
 import { getBillingConfig } from '@/lib/billing-server';
 import { requireModule } from '@/lib/modules';
 import { requirePermission } from '@/lib/permissions';
 import { assertCompanyWide, scopedEmployeeWhere } from '@/lib/plant-scope';
 import { withTxRetry } from '@/lib/tx-retry';
-import { companyGstState, supplierGstProblem } from '@/lib/contractor-invoice';
+import { companyGstState, supplierGstProblem, supplierInvoiceDateProblem } from '@/lib/contractor-invoice';
 
 /**
  * Contractor (supplier) invoices. Employee payroll and supplier invoices are
@@ -113,7 +113,10 @@ export const POST = handle(async (req) => {
         if (!contractor) throw new ApiError(404, 'Select an active contractor of this company');
         const month = monthStart(d.month);
         const day = new Date(d.date);
-        if (day < month || day > monthEnd(d.month)) throw new ApiError(400, 'Invoice date must fall in its supply month');
+        // Invoices for a month are often dated after it ends (SUPPLIER_INVOICE_GRACE_DAYS).
+        const dateProblem = supplierInvoiceDateProblem(d.month, d.date);
+        if (dateProblem) throw new ApiError(400, dateProblem);
+        if (d.date > todayISO(new Date(), settings.timezone)) throw new ApiError(400, 'The invoice date cannot be after today');
         if (d.gst > 0) {
           const [plants, gstLicence] = await Promise.all([
             tx.location.findMany({ where: { companyId, isActive: true }, select: { state: true } }),

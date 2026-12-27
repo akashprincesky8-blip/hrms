@@ -323,12 +323,32 @@ export async function moveStage(tx: Tx, viewer: RecruitViewer, id: string, to: S
     where: { id },
     data: { stage: to, rejectReason: to === "REJECTED" ? note : null },
   });
+  if (to === "REJECTED") await closePendingInterviews(tx, companyId, sub, id, "rejected");
   await writeAudit({ companyId, userId: sub, action: to === "REJECTED" ? "CANDIDATE_REJECTED" : "CANDIDATE_STAGE_CHANGED", entity: "JobApplication", entityId: id,
     meta: { from: application.stage, to, ...(to === "REJECTED" ? { reason: note } : {}) } }, tx);
   return updated;
 }
 
 // ---------- Interviews ----------
+
+/**
+ * A candidate who leaves the pipeline (hired or rejected) has no interview
+ * left to hold: rounds still waiting for a result are cancelled (removed, as
+ * a cancel by HR does), their interviewers are told, and each is audited.
+ * Rounds with a result stay as the record.
+ */
+export async function closePendingInterviews(tx: Tx, companyId: string, actorId: string, applicationId: string, outcome: "hired" | "rejected") {
+  const pending = await tx.interview.findMany({ where: { companyId, applicationId, result: "PENDING" }, select: { id: true, round: true, interviewerUserId: true } });
+  if (!pending.length) return 0;
+  await tx.interview.deleteMany({ where: { id: { in: pending.map((row) => row.id) } } });
+  for (const row of pending) {
+    if (row.interviewerUserId && row.interviewerUserId !== actorId) {
+      await notifyUsers(tx, [row.interviewerUserId], { type: "INFO", title: `Interview cancelled (round ${row.round}): the candidate was ${outcome}`, link: `${RECRUITMENT_LINK}?tab=interviews` });
+    }
+    await writeAudit({ companyId, userId: actorId, action: "INTERVIEW_CANCELLED", entity: "Interview", entityId: row.id, meta: { applicationId, round: row.round, reason: `candidate ${outcome}` } }, tx);
+  }
+  return pending.length;
+}
 
 /** Active company login that may record interview feedback. */
 export async function assertInterviewer(tx: Pick<Tx, "user">, companyId: string, userId: string) {
@@ -386,7 +406,7 @@ export async function updateInterview(tx: Tx, viewer: RecruitViewer, id: string,
   if (reschedule && !viewer.canManage) throw new ApiError(403, "Only HR can reschedule an interview");
   if (feedback && !mine && !viewer.canManage) throw new ApiError(403, "Only the interviewer or HR can record feedback");
   if (reschedule && interview.result !== "PENDING") throw new ApiError(409, "This interview already has a result; schedule a new round instead");
-  if (["HIRED", "REJECTED"].includes(interview.application.stage) && feedback) throw new ApiError(409, "This candidate is no longer in the pipeline");
+  if (["HIRED", "REJECTED"].includes(interview.application.stage) && (feedback || reschedule)) throw new ApiError(409, "This candidate is no longer in the pipeline");
   if (input.interviewerUserId) await assertInterviewer(tx, companyId, input.interviewerUserId);
   const result = input.result ?? interview.result;
   const text = input.feedback !== undefined ? input.feedback?.trim() || null : interview.feedback;

@@ -90,16 +90,16 @@ describe("computed full and final settlement", () => {
     expect(c.fields.salary).toMatchObject({ amount: 0 });
     expect(c.fields.salary.working).toMatch(/2024-03 payslip \(paid\) covers/);
     expect(c.fields.leave).toMatchObject({ amount: 13200, lines: [expect.objectContaining({ code: "EL", days: 12, ratePerDay: 1100, amount: 13200 })] });
-    expect(c.fields.leave.working).toBe("EL: basic + DA INR 28600.00 / 26 working days = INR 1100.00 a day x 12 day(s) = INR 13200.00");
-    // Gross 32600 / 31 calendar days (March) = 1051.61 x 8 short.
-    expect(c.fields.notice).toMatchObject({ amount: 8412.88, shortfallDays: 8, ratePerDay: 1051.61 });
+    expect(c.fields.leave.working).toBe("EL: basic + DA INR 28600.00 x 12 day(s) / 26 working days = INR 13200.00 (INR 1100.00 a day)");
+    // Gross 32600 x 8 short / 31 calendar days (March) = 8412.90 (1051.61 a day).
+    expect(c.fields.notice).toMatchObject({ amount: 8412.9, shortfallDays: 8, ratePerDay: 1051.61 });
     expect(c.fields.notice.working).toMatch(/notice 30 day\(s\), waived 2, shortfall 8/);
     expect(c.fields.noticePay.amount).toBe(0);
     expect(c.fields.gratuity.amount).toBe(148500);
     expect(c.heldSalaries).toMatchObject({ total: 30000, rows: [expect.objectContaining({ month: "2024-02", status: "HELD", netPay: 30000 })] });
     expect(c.heldSalaries.working).toMatch(/released via approval/);
     expect(c.advance).toMatchObject({ amount: 500, count: 1 });
-    expect(c.proposedNet).toBe(152787.12); // 13200 + 148500 - 8412.88 - 500
+    expect(c.proposedNet).toBe(152787.1); // 13200 + 148500 - 8412.90 - 500
     expect(c).not.toHaveProperty("assetRecovery");
     // Held salaries are listed, never released by the preview.
     expect((await shared.db.salaryHold.findFirstOrThrow({ where: { employeeId: "a" } })).status).toBe("HELD");
@@ -111,17 +111,19 @@ describe("computed full and final settlement", () => {
     expect(c.fields.salary).toMatchObject({ amount: 5500, days: 5.5, ratePerDay: 1000, payslipId: null });
     expect(c.fields.salary.working).toMatch(/No 2024-03 payslip/);
     expect(c.fields.notice.amount).toBe(0);
-    expect(c.fields.noticePay).toMatchObject({ amount: 16774.2, shortfallDays: 20, ratePerDay: 838.71 });
+    expect(c.fields.noticePay).toMatchObject({ amount: 16774.19, shortfallDays: 20, ratePerDay: 838.71 });
     expect(c.fields.leave).toMatchObject({ amount: 15000, lines: [expect.objectContaining({ days: 15, ratePerDay: 1000 })] }); // no DA on baseSalary
     expect(c.fields.gratuity.amount).toBe(0);
     // The final-month payroll is still required before preparing.
-    const refused = await exit({ ...base, code: "B", leave: 15000, notice: 0, noticePay: 16774.2, gratuity: 0 });
+    // The preview already says so (C17), before anyone fills the form.
+    expect((await (await look("B")).json()).blocker).toMatch(/pay the 2024-03 payroll \(the final month\) first/);
+    const refused = await exit({ ...base, code: "B", leave: 15000, notice: 0, noticePay: 16774.19, gratuity: 0 });
     expect(refused.status).toBe(409);
-    expect((await refused.json()).error).toMatch(/final-month/);
+    expect((await refused.json()).error).toMatch(/pay the 2024-03 payroll \(the final month\) first/);
   });
 
   it("needs a reason to change a computed figure and stores it with the computed values", async () => {
-    const entered = { ...base, code: "A", leave: 12000, notice: 8412.88, gratuity: 148500 };
+    const entered = { ...base, code: "A", leave: 12000, notice: 8412.9, gratuity: 148500 };
     const refused = await exit(entered);
     expect(refused.status).toBe(409);
     expect((await refused.json()).error).toMatch(/reason for changing the computed leave encashment \(computed INR 13200\.00\)/);
@@ -129,10 +131,10 @@ describe("computed full and final settlement", () => {
     const res = await exit({ ...entered, reasons: { leave: "One day availed after the last working day is forfeited" } });
     expect(res.status, await res.clone().text()).toBe(200);
     const row = await shared.db.exitCase.findFirstOrThrow({ where: { employeeId: "a" } });
-    expect(Number(row.net)).toBe(151587.12); // 12000 + 148500 - 8412.88 - 500
+    expect(Number(row.net)).toBe(151587.1); // 12000 + 148500 - 8412.90 - 500
     expect(row.breakdown).toMatchObject({
-      leave: 12000, notice: 8412.88, advance: 500,
-      computed: { salary: 0, leave: 13200, notice: 8412.88, noticePay: 0, gratuity: 148500 },
+      leave: 12000, notice: 8412.9, advance: 500,
+      computed: { salary: 0, leave: 13200, notice: 8412.9, noticePay: 0, gratuity: 148500 },
       overrideReasons: { leave: "One day availed after the last working day is forfeited" },
       heldSalaryToRelease: 30000, heldSalaryMonths: "2024-02",
     });
@@ -162,11 +164,11 @@ describe("computed full and final settlement", () => {
     await shared.db.payslip.create({ data: { payrollRunId: run.id, employeeId: "b", workedDays: 6, paidDays: 6, lopDays: 0, grossEarnings: 5500, totalDeductions: 0, netPay: 5500, componentsJson: { lines: [] } } });
     const c = (await (await look("B")).json()).computed;
     expect(c.fields.salary.amount).toBe(0); // covered by the payslip now
-    const res = await exit({ ...base, code: "B", leave: 15000, notice: 0, noticePay: 16774.2, gratuity: 0 });
+    const res = await exit({ ...base, code: "B", leave: 15000, notice: 0, noticePay: 16774.19, gratuity: 0 });
     expect(res.status, await res.clone().text()).toBe(200);
     const row = await shared.db.exitCase.findFirstOrThrow({ where: { employeeId: "b" } });
-    expect(Number(row.net)).toBe(31774.2);
-    expect(row.breakdown).toMatchObject({ noticePay: 16774.2, computed: { noticePay: 16774.2, leave: 15000 } });
+    expect(Number(row.net)).toBe(31774.19);
+    expect(row.breakdown).toMatchObject({ noticePay: 16774.19, computed: { noticePay: 16774.19, leave: 15000 } });
     expect(row.breakdown).not.toHaveProperty("overrideReasons");
     expect(Number((await balance("b")).pending)).toBe(15);
     shared.role = "ADMIN"; shared.sub = "reviewer";

@@ -6,6 +6,7 @@ import { Search, Settings2 } from "lucide-react";
 import { api } from "@/lib/client";
 import { Badge, Card, EmptyState, Spinner } from "@/components/ui";
 import { fmtDate } from "@/lib/utils";
+import { IssueLetterButton } from "./issue-letter";
 
 interface Row {
   id: string; kind: string; refNo: string; subject: string; issuedOn: string; recipient: string | null;
@@ -41,7 +42,12 @@ export default function LettersPage() {
           <h1 className="text-xl font-bold text-slate-800">Letters</h1>
           <p className="text-sm text-slate-500">{manage ? "Letters issued by the company" : "Letters issued to you"}</p>
         </div>
-        {manage && <Link href="/settings/letters" className="btn-secondary"><Settings2 size={15} /> Templates</Link>}
+        {manage && (
+          <div className="flex flex-wrap gap-2">
+            <Link href="/settings/letters" className="btn-secondary"><Settings2 size={15} /> Templates</Link>
+            <IssueLetterButton onIssued={() => void load()} />
+          </div>
+        )}
       </div>
       {error && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
       <div className="flex flex-wrap items-center gap-3">

@@ -14,6 +14,7 @@ import { notifyRequestApprovers } from "@/lib/notify";
 import { permissionScope, requirePermission } from "@/lib/permissions";
 import { allOf, approverEmployeeWhere, scopedEmployeeWhere } from "@/lib/plant-scope";
 import { withTxRetry } from "@/lib/tx-retry";
+import { attendanceLockedMessage, lockedAttendanceMonth } from "@/lib/attendance-lock";
 
 /** Pending approvals are listed in full up to this many (the count is always exact). */
 const PENDING_LIMIT = 1000;
@@ -104,6 +105,8 @@ export const GET = handle(async (req: Request) => {
     leaveTypes, balances: allBalances, requests, total, page, pageSize,
     pending, pendingCount, isApprover,
     canReverseApproved: ["ADMIN", "HR"].includes(session.role) && isApprover,
+    // Leave documents open for HR / admin only (GET /api/documents), not for managers.
+    canOpenAttachments: ["ADMIN", "HR"].includes(session.role),
     viewerEmployeeId: session.employeeId, year, compOffExpiring,
   });
 });
@@ -111,7 +114,16 @@ export const GET = handle(async (req: Request) => {
 const applySchema = z.object({
   leaveTypeId: z.string().min(1), startDate: dateOnlySchema, endDate: dateOnlySchema,
   isHalfDay: z.boolean().default(false), reason: z.string().min(3).max(500),
+  /** A document the employee uploaded (POST /api/documents) for a leave type that needs one. */
+  documentId: z.string().min(1).max(64).optional(),
 });
+
+/** Every "YYYY-MM-01" from start's month to end's month. */
+function monthsOf(start: Date, end: Date) {
+  const out: Date[] = [];
+  for (let d = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), 1)); d <= end; d = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1))) out.push(d);
+  return out;
+}
 
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth();
@@ -133,6 +145,32 @@ export const POST = handle(async (req: Request) => {
     getCompanySettings(session.companyId),
   ]);
   if (!leaveType) return jsonError("Leave type not found", 404);
+  // A locked attendance month cannot take new leave: its approval would be refused later.
+  for (const month of monthsOf(start, end)) {
+    const locked = await lockedAttendanceMonth(db, session.companyId, employeeId, month);
+    if (locked) return jsonError(attendanceLockedMessage(locked), 409);
+  }
+  // A full day of leave on a day the employee already punched in is a contradiction.
+  if (!input.isHalfDay) {
+    const worked = await db.attendanceRecord.findFirst({
+      // A day demoted to ABSENT (below the half-day minimum) was not worked: leave may cover it.
+      where: { employeeId, date: { gte: start, lte: end }, checkInAt: { not: null }, status: { in: ["PRESENT", "LATE", "HALF_DAY"] } },
+      select: { date: true }, orderBy: { date: "asc" },
+    });
+    if (worked) {
+      return jsonError(`You punched in on ${worked.date.toISOString().slice(0, 10)}. Apply half-day leave for that day, or ask HR to correct the attendance first.`, 409);
+    }
+  }
+  let attachmentUrl: string | null = null;
+  if (leaveType.requiresDocument) {
+    if (!input.documentId) return jsonError(`${leaveType.name} needs a supporting document (for example a medical certificate). Attach it to apply.`);
+    const document = await db.document.findFirst({
+      where: { id: input.documentId, companyId: session.companyId, ownerKind: "EMPLOYEE", employeeId },
+      select: { id: true },
+    });
+    if (!document) return jsonError("Attach the document again: the uploaded file was not found", 400);
+    attachmentUrl = `/api/documents?id=${document.id}`;
+  }
   const workingDays = await leaveCalendar(session.companyId, employeeId, start, end, settings.weekOffDay);
   const days = chargeableLeaveDays(workingDays, { sandwichRule: leaveType.sandwichRule, isHalfDay: input.isHalfDay });
   if (days <= 0) return jsonError("The selected range contains no working days");
@@ -153,7 +191,7 @@ export const POST = handle(async (req: Request) => {
     const created = await tx.leaveRequest.create({
       data: {
         employeeId, leaveTypeId: leaveType.id, startDate: start, endDate: end,
-        days, isHalfDay: input.isHalfDay, reason: input.reason, status: "PENDING",
+        days, isHalfDay: input.isHalfDay, reason: input.reason, status: "PENDING", attachmentUrl,
       },
       include: { leaveType: true },
     });

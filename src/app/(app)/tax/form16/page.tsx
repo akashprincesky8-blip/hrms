@@ -163,7 +163,7 @@ function Manage({ data, setFy, reload }: { data: ManageData; setFy: (fy: string)
       </Card>
 
       <Card title="Employees with payroll and no Form 16" subtitle="Prepare Part B from completed and approved payroll for the year.">
-        {data.candidates.length === 0 ? <EmptyState title="Everyone with payroll this year has a Form 16 record" /> : (
+        {data.candidates.length === 0 ? <EmptyState title={data.forms.length === 0 ? `No approved payroll in FY ${data.fy}` : "Everyone with payroll this year has a Form 16 record"} /> : (
           <>
             <div className="mb-2 flex items-center gap-2">
               <label className="flex items-center gap-1.5 text-xs text-slate-600">

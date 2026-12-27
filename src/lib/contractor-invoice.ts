@@ -8,7 +8,7 @@
  * else from the company GSTIN, else from the plants when they all lie in one
  * state. Nothing is assumed about which state a company is in.
  */
-import { gstinProblem, stateCodeFromGstin, stateCodeFromName, type BillingConfig } from "./billing";
+import { SUPPLIER_INVOICE_GRACE_DAYS, gstinProblem, stateCodeFromGstin, stateCodeFromName, type BillingConfig } from "./billing";
 import { INDIAN_STATES, normalizeStateCode } from "./plant-scope";
 
 const STATE_NAMES = new Map<string, string>(INDIAN_STATES.map(([code, name]) => [code, name]));
@@ -50,6 +50,24 @@ export function supplierGstProblem(input: SupplierGstInput): string | null {
   const supplierState = stateCodeFromGstin(input.supplierGstin);
   if (supplierState !== input.companyState)
     return `The provider's GSTIN is registered in state ${supplierState}, the company in state ${input.companyState}. Only intra-state (CGST + SGST) provider invoices can be booked here.`;
+  return null;
+}
+
+export { SUPPLIER_INVOICE_GRACE_DAYS };
+
+/** Why `date` (YYYY-MM-DD) cannot be the date of a provider invoice for supply month `month` (YYYY-MM), or null. */
+export function supplierInvoiceDateProblem(month: string, date: string): string | null {
+  const [y, m] = month.split("-").map(Number);
+  const first = Date.UTC(y, m - 1, 1);
+  const last = Date.UTC(y, m, 0);
+  const latest = last + SUPPLIER_INVOICE_GRACE_DAYS * 86_400_000;
+  const [dy, dm, dd] = date.split("-").map(Number);
+  const day = Date.UTC(dy, dm - 1, dd);
+  if (day < first) return "The invoice date cannot be before its supply month";
+  if (day > latest) {
+    const until = new Date(latest).toISOString().slice(0, 10);
+    return `The invoice date must be in the supply month or within ${SUPPLIER_INVOICE_GRACE_DAYS} days after it (by ${until})`;
+  }
   return null;
 }
 

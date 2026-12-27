@@ -14,7 +14,7 @@ import { useCallback, useEffect, useState } from "react";
 import { AlarmClock, Check, Clock, Hourglass, X } from "lucide-react";
 import { api, post } from "@/lib/client";
 import { Badge, Card, EmptyState, Field, Modal, Spinner, statusTone } from "@/components/ui";
-import { fmtDate, fmtMinutes } from "@/lib/utils";
+import { currentMonth, fmtDate, fmtMinutes } from "@/lib/utils";
 
 interface Eligibility {
   eligible: boolean;
@@ -54,7 +54,7 @@ interface Policy {
 }
 
 export default function HourExtensionPanel({ self = false }: { self?: boolean }) {
-  const [month, setMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [month, setMonth] = useState(() => currentMonth());
   const [rows, setRows] = useState<Row[]>([]);
   const [isApprover, setIsApprover] = useState(false);
   const [policy, setPolicy] = useState<Policy | null>(null);
@@ -306,7 +306,7 @@ export default function HourExtensionPanel({ self = false }: { self?: boolean })
                     label="Of which compensatory off (minutes)"
                     hint={policy.compOffLeaveType === false
                       ? "No Comp Off leave type (code CO) is set up in Settings → Leave types, so comp-off cannot be credited — approve the time as paid overtime."
-                      : `Credited to the employee's Comp Off (CO) leave balance in tenths of a day${policy.dayMinutes ? ` (1 day = ${policy.dayMinutes} min × rate ${policy.compOffRate})` : ""}; the rest is paid at the applicable overtime rate.`}
+                      : `Credited to the employee's Comp Off (CO) leave balance to the nearest hundredth of a day${policy.dayMinutes ? ` (1 day = ${policy.dayMinutes} min × rate ${policy.compOffRate}; ${reviewForm.compOffMinutes || 60} min = ${(Math.round(((reviewForm.compOffMinutes || 60) * policy.compOffRate / policy.dayMinutes) * 100) / 100).toFixed(2)} day)` : ""}; the rest is paid at the applicable overtime rate.`}
                   >
                     <input
                       type="number"

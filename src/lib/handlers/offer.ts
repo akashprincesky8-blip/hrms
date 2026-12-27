@@ -10,7 +10,7 @@ import { issueLetter, missingVars, type LetterVars } from "../letters";
 import { createEmployeeTx } from "../employee-create";
 import {
   LIVE_OFFER, OFFER_ENTITY, OFFER_STATUS_LABELS, RECRUITMENT_LINK, assertManage, assertPlant, iso, lockRow, num, offerWhere, applicationWhere,
-  remainingHeadcount, round2, validateOrg, type RecruitViewer,
+  remainingHeadcount, round2, validateOrg, closePendingInterviews, type RecruitViewer,
 } from "../recruitment";
 import { heldByOpenings } from "./requisition";
 
@@ -346,6 +346,7 @@ export async function convertOffer(tx: Tx, viewer: RecruitViewer, id: string, in
 
   const updatedOffer = await tx.offer.update({ where: { id }, data: { status: "CONVERTED", employeeId: employee.id } });
   await tx.jobApplication.update({ where: { id: offer.applicationId }, data: { stage: "HIRED", employeeId: employee.id } });
+  await closePendingInterviews(tx, companyId, sub, offer.applicationId, "hired");
   const filledCount = requisition.filledCount + 1;
   await tx.jobRequisition.update({ where: { id: requisition.id }, data: { filledCount, ...(filledCount >= requisition.headcount ? { status: "FILLED" } : {}) } });
   if (opening.isOpen) {

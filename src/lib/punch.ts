@@ -320,7 +320,9 @@ export async function performCheckOut(actor: Actor, targetEmployeeId: string, bo
   // Approved half-day leave: the other half was leave, so neither a late
   // arrival nor an early leave is counted and the day stays HALF_DAY.
   if (record.status === "HALF_DAY" || await approvedHalfDayLeave(db, actor.companyId, targetEmployeeId, record.date)) {
-    computed.status = "HALF_DAY";
+    // The worked half still needs the minimum for a half day; below it the
+    // day stays ABSENT (the leave half is paid from the leave itself).
+    if (computed.status !== "ABSENT") computed.status = "HALF_DAY";
     computed.lateMinutes = 0;
     computed.earlyLeaveMinutes = 0;
     computed.isEscalation = false;

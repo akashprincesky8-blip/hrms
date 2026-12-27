@@ -15,7 +15,7 @@ type Bonus={eligible:boolean|null;minimum:number|null;maximum:number|null;workin
 type Computed={lastDay:string;wageError?:string;fields:Record<ComputedKey,Field>;inServiceEncashments:{id:string;days:number;amount:number;status:string}[];inServicePayable?:Lines;recoveries?:{canteen:Lines;fines:Lines&{warnings:string[]};benefits:Lines};fineRefunds?:Lines;bonus?:Bonus;tax?:Tax;heldSalaries:{rows:{id:string;month:string;reason:string;status:string;netPay:number|null}[];total:number;working:string};advance:{amount:number;count:number;working:string};assets?:Assets;proposedNet:number};
 // Unreturned assets and approved asset recoveries (deducted as assetRecovery; a different figure needs a reason).
 type Assets={unreturned:{assignmentId:string;name:string;assetTag:string|null;assignedAt:string;dueBackOn:string|null}[];recoveries:{id:string;name:string;assetTag:string|null;reason:string;amount:number;workingLines:string[]}[];pending:{id:string;name:string;assetTag:string|null;reason:string;proposedAmount:number}[];amount:number;working:string};
-type Preview={employee:{code:string;name:string};eligible:boolean;amount:number;gross:number;ceiling:number;capped:boolean;completedYears:number;basis:string;reason?:string;basicMonthly:number;computed:Computed};
+type Preview={employee:{code:string;name:string};eligible:boolean;amount:number;gross:number;ceiling:number;capped:boolean;completedYears:number;basis:string;reason?:string;basicMonthly:number;computed:Computed;blocker?:string|null};
 type Case={id:string;employee:{employeeCode:string;firstName:string;lastName:string};lastDay:string;status:string;preparedBy:string;net:string;paymentRef?:string;note?:string;breakdown:Record<string,string|number>&{computed?:Partial<Record<ComputedKey,number|null>>;overrideReasons?:Partial<Record<ComputedKey|'assetRecovery'|'tds',string>>;tax?:Tax}};
 // Fields of the prepare form that are not plain amounts.
 const EXTRA=['tds','exemptGratuity','exemptLeave','exemptBasis','assetRecovery'];
@@ -114,6 +114,7 @@ function FnfPreview({onResult}:{onResult:(p:Preview|null)=>void}){
    <p>Statutory payable <b>₹{result.amount.toLocaleString('en-IN')}</b>{result.capped&&<> (gross ₹{result.gross.toLocaleString('en-IN')} capped at ₹{result.ceiling.toLocaleString('en-IN')})</>}</p>
    <p className="text-xs text-slate-500">{result.basis}</p>
    {result.reason&&<p className="text-xs text-amber-700">{result.reason}</p>}
+   {result.blocker&&<p className="rounded bg-amber-50 px-2 py-1 text-xs font-medium text-amber-800">Not ready to submit: {result.blocker}</p>}
   </div>}
   {c&&<div className="mt-3 space-y-1 border-t border-slate-200 pt-2">
    <p className="font-medium">Computed for last working day {fmtDate(c.lastDay)} · proposed net <b>{c.proposedNet<0?`recoverable ${fmtMoney(-c.proposedNet)}`:fmtMoney(c.proposedNet)}</b></p>

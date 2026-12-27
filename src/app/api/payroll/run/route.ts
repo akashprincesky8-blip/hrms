@@ -6,7 +6,7 @@ import { lockKey, periodLockKey, withTxFlag } from "@/lib/db-lock";
 import { ApiError, handle, requireAuth, jsonError } from "@/lib/api";
 import { getCompanySettings } from "@/lib/attendance";
 import { payrollLockBlock } from "@/lib/attendance-lock";
-import { aggregateLateMonth, computePayroll, maxDeductionPercent, paidHalfDayFraction, pfWages, shiftWindow } from "@/lib/rules";
+import { aggregateLateMonth, computePayroll, maxDeductionPercent, paidHalfDayFraction, pfWages, roundTo, shiftWindow } from "@/lib/rules";
 import { benefitDeductions } from "@/lib/benefits";
 import { canteenArrears, canteenDeductions } from "@/lib/canteen";
 import { allocateFines, FINE_STATUSES, loadDisciplinePolicy, loadFineCases, loadFineRefunds, loadSuspensions, settledFineRecoveries, subsistenceFor, type SuspensionDay } from "@/lib/discipline-pay";
@@ -19,6 +19,7 @@ import { loadPayrollCalendar, payrollDay } from "@/lib/payroll/calendar";
 import { DEFAULT_ESI_CONTRIBUTION_PERIODS, earlierPeriodMonths, employeeStatutory, esiCoveredEarlier, loadStatutoryBook } from "@/lib/payroll/statutory";
 import { capOvertime, otExcessWarning, overtimeRate, quarterStart, type OtLimit } from "@/lib/payroll/overtime";
 import { loadRunTax, tdsHook, type EmployeeTax } from "@/lib/payroll/tax";
+import { fyOf } from "@/lib/income-tax";
 import { todayISO, addCalendarDays, currentMonth, monthEnd, monthStart, weekStart } from "@/lib/utils";
 import { dateOnlySchema, monthSchema } from "@/lib/validation";
 import { logError } from "@/lib/logger";
@@ -273,7 +274,7 @@ export const POST = handle(async (req: Request) => {
           dateOfJoining: { lte: end },
           OR: [{ dateOfLeaving: null }, { dateOfLeaving: { gte: start } }],
         },
-        include: { salary: { include: { structure: true } }, defaultShift: true, location: { select: { state: true, minWageIndustry: true, minWageZone: true } },
+        include: { salary: { include: { structure: true } }, defaultShift: true, location: { select: { name: true, state: true, minWageIndustry: true, minWageZone: true } },
           policies:{where:{status:"APPROVED",date:{lte:start}},orderBy:{date:"desc"},take:1},
           siteAssignments:{where:{date:{gte:start,lte:end}},include:{shift:true}},
           contractorMonths: { where: { date:start, isActive:true }, select: {contractorId:true} },
@@ -474,6 +475,9 @@ export const POST = handle(async (req: Request) => {
     const policy6 = discipline.policy;
     const blockOnMinWage = minWageBlocks(settings.payrollRules);
     const belowMinimum: string[] = [];
+    // Run-level warnings collected per employee (shown at the top of the run).
+    const noStatePt: { code: string; plant: string }[] = [];
+    const taxNotComputed: { code: string; regime: string }[] = [];
     // Fine instalments the final transaction records (employeeId → rows).
     const fineLinks = new Map<string, { caseId: string; caseNo: string; amount: number }[]>();
     // Refunds of fines lowered on appeal; someone without a slip in this run
@@ -517,8 +521,9 @@ export const POST = handle(async (req: Request) => {
       // Days actually worked (workedMinutes > 0) must not also be paid as
       // leave: a regularization can legitimately overwrite an ON_LEAVE
       // record, and counting both would pay the day twice.
+      // A day demoted to ABSENT (minutes below the half-day minimum) was not worked: its leave is paid.
       const workedDateSet = new Set(
-        records.filter((row) => row.workedMinutes > 0).map((row) => row.date.toISOString().slice(0, 10)),
+        records.filter((row) => row.workedMinutes > 0 && row.status !== "ABSENT").map((row) => row.date.toISOString().slice(0, 10)),
       );
       let paidLeaveDays = 0;
       for (const leave of (leaveByEmployee.get(employee.id) ?? []).filter((item) => item.leaveType.isPaid)) {
@@ -542,6 +547,10 @@ export const POST = handle(async (req: Request) => {
       const suspensionPaid = policy6.suspensionCountsAsLop ? 0 : suspendedDays.length;
       paidLeaveDays += suspensionPaid;
       const unpaidActualDays = Math.max(0, fullExpected - presentDays - paidLeaveDays);
+      // Unpaid working days while employed (no days before joining or after
+      // leaving): PF ECR NCP days and ESI days are read from this
+      // (statutory-files.ts paidCalendarDays), not re-derived from lopDays.
+      const unpaidEmployedDays = Math.max(0, Math.round((workDates.size - presentDays - paidLeaveDays) * 100) / 100);
       // Normalize calendar working days to the company's payroll denominator;
       // this also prorates joiners and leavers without hardcoding 26 days.
       const lopDays = fullExpected > 0
@@ -580,7 +589,10 @@ export const POST = handle(async (req: Request) => {
         const scheduled = row.shiftType?.startTime && row.shiftType.endTime
           ? shiftWindow(row.shiftType.startTime, row.shiftType.endTime, row.shiftType.breakMinutes ?? 0).scheduledMinutes
           : settings.payrollRules.hoursPerDay * 60;
-        workedOt.set(key, Math.max(0, offDay ? row.workedMinutes : row.workedMinutes - scheduled));
+        // Rounded like approval (settings.otRules.roundingMinutes, nearest
+        // step; src/app/api/overtime/[id]/route.ts), so minutes an approver
+        // could approve from these punches are payable in full.
+        workedOt.set(key, roundTo(Math.max(0, offDay ? row.workedMinutes : row.workedMinutes - scheduled), settings.otRules.roundingMinutes));
       }
       for (const log of logs) {
         const weekKey = weekStart(log.date).toISOString().slice(0, 10);
@@ -654,6 +666,7 @@ export const POST = handle(async (req: Request) => {
       }
       const employeeTax = tax.get(employee.id);
       if (employeeTax?.warning) slipWarnings.push(employeeTax.warning);
+      if (employeeTax && !employeeTax.engine) taxNotComputed.push({ code: employee.employeeCode, regime: employeeTax.regime });
       const encashed = encashByEmployee.get(employee.id) ?? [];
       const encashTotal = Math.round(encashed.reduce((sum, row) => sum + row.amount, 0) * 100) / 100;
       const nonWageEarnings = encashTotal > 0 ? [{ code: "LEAVE_ENC", name: "Leave encashment", amount: encashTotal }] : [];
@@ -778,6 +791,11 @@ export const POST = handle(async (req: Request) => {
       // Employer LWF follows the published rule only (none without one).
       const overrides = {
         nonWage: encashTotal,
+        // Employer share of benefit premiums and EDLI / PF admin charges: the
+        // payslip's cost to company (payslip-view.ts) counts them, so the
+        // stored employer cost (contractor invoice reconciliation) does too.
+        benefitsEmployer: Math.round(employerBenefits.reduce((sum, b) => sum + b.employer, 0) * 100) / 100,
+        pfExtras: Math.round(((result.statutory?.edli ?? 0) + (result.statutory?.adminCharges ?? 0)) * 100) / 100,
         ...(stat ? { pf: stat.employer.pf, esi: stat.employer.esi, esiContinuing: stat.employer.esiContinuing, pfMember: stat.employer.pfMember, ptFromRule: stat.employer.ptFromRule,
           welfareEmployer: stat.employer.lwfRule ? result.statutory?.lwfEmployer ?? 0 : 0 } : {}),
       };
@@ -792,6 +810,7 @@ export const POST = handle(async (req: Request) => {
         cases: [...new Set(suspendedDays.map((day) => day.caseNo))], subsistence,
       } : null;
       for (const warning of slipWarnings) warnings.push(`${employee.employeeCode}: ${warning}`);
+      if (book && !state && (result.lines.find((l) => l.code === "PT")?.amount ?? 0) > 0) noStatePt.push({ code: employee.employeeCode, plant: employee.location?.name ?? "no plant" });
       payslipData.push({
         payrollRunId: run.id, employeeId: employee.id, locationId: employee.locationId ?? null, workedDays: result.workedDays,
         paidDays: result.paidDays, lopDays: result.lopDays, grossEarnings: result.grossEarnings,
@@ -800,7 +819,7 @@ export const POST = handle(async (req: Request) => {
         componentsJson: { ...result, ...(statutory ? { statutory } : {}), cost, policyId:version?.id??null,
           ...(employerBenefits.length ? { employerBenefits } : {}), ...(slipWarnings.length ? { warnings: slipWarnings } : {}),
           ...(minWage ? { minWage } : {}), ...(suspension ? { suspension } : {}), ...(fineRecoveries.length ? { fineRecoveries } : {}),
-          inputs: { contractorId:employee.contractorMonths[0]?.contractorId ?? null, employeeCode: employee.employeeCode, basic, components, workDates: [...workDates], effectiveLate, buckets,
+          inputs: { contractorId:employee.contractorMonths[0]?.contractorId ?? null, employeeCode: employee.employeeCode, basic, components, workDates: [...workDates], unpaidDays: unpaidEmployedDays, effectiveLate, buckets,
             ...(otRule && buckets.length ? { otRule } : {}), ...(otExcessNote ? { otStatutoryExcess: { ...otExcess, rule: otTerms } } : {}), advanceDueIds: recovered.map(d=>d.id), advanceDuesDeferred: employeeDues.length - recovered.length,
             ...(canteenLinks.has(employee.id) ? { canteenEntryIds: canteenLinks.get(employee.id) } : {}),
             ...(canteenOld && canteenLinks.get(employee.id)?.includes(canteenOld.entryIds[0]) ? { canteenArrearsEntryIds: canteenOld.entryIds } : {}),
@@ -809,6 +828,28 @@ export const POST = handle(async (req: Request) => {
       totalGross += result.grossEarnings;
       totalNet += result.netPay;
       totalOt += result.otPay;
+    }
+
+    const codeList = (codes: string[]) => `${codes.slice(0, 20).join(", ")}${codes.length > 20 ? ", ..." : ""}`;
+    // PT/LWF returns are filed by plant state (statutory-files.ts slipState).
+    if (noStatePt.length) {
+      const plants = [...new Set(noStatePt.map((row) => row.plant))];
+      warnings.push(`Professional tax was deducted for ${noStatePt.length} employee(s) at a plant with no State/UT (${plants.join(", ")}): ${codeList(noStatePt.map((row) => row.code))}. Their PT came from the compensation schedule slabs, and the PT return is filed by plant state. Set the state in Settings → Plants, then discard and recalculate before approval.`);
+    }
+    // An old-regime choice without a published old-regime rule is never
+    // computed silently with the new-regime settings slabs.
+    if (taxNotComputed.length) {
+      const old = taxNotComputed.filter((row) => row.regime === "OLD").map((row) => row.code);
+      const other = taxNotComputed.filter((row) => row.regime !== "OLD").map((row) => row.code);
+      if (old.length) warnings.push(`Income tax rule missing: ${old.length} employee(s) chose the old regime but FY ${fyOf(month)} has no published old-regime income tax rule: ${codeList(old)}. Their TDS is only the company-settings estimate (new-regime slabs), not old-regime tax. Publish the old-regime rule under Statutory rules (Income tax), then discard and recalculate before approval.`);
+      if (other.length) warnings.push(`Income tax rule missing: TDS for ${other.length} employee(s) used the company-settings estimate (no published rule for their regime in FY ${fyOf(month)}): ${codeList(other)}.`);
+    }
+    // Contract workers off every roster: the provider invoice for the month
+    // can only reconcile workers on its roster, and the roster locks once
+    // this month's payroll is calculated.
+    const offRoster = employees.filter((e) => e.employmentType === "CONTRACT" && !e.contractorMonths.length).map((e) => e.employeeCode);
+    if (offRoster.length && await db.contractor.count({ where: { companyId: session.companyId, isActive: true } })) {
+      warnings.push(`${offRoster.length} contract employee(s) are not on any contractor roster for ${month}: ${codeList(offRoster)}. Their provider's invoice for ${month} cannot be approved for them, and the roster locks once payroll is calculated. To bill them, discard this calculation, assign them under Contractors for ${month}, and recalculate.`);
     }
 
     // Company policy payrollRules.minWage.block: a payslip below the notified

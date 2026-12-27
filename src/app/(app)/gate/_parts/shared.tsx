@@ -49,7 +49,9 @@ export function localInput(date: Date): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 export const toIso = (local: string) => (local ? new Date(local).toISOString() : undefined);
-export const label = (value: string) => value.replace(/_/g, " ").toLowerCase().replace(/^./, (c) => c.toUpperCase());
+/** Codes whose plain sentence case would be wrong (acronyms, proper names). */
+const LABELS: Record<string, string> = { PAN: "PAN", VOTER_ID: "Voter ID", COMPANY_ID: "Company ID", AADHAAR: "Aadhaar" };
+export const label = (value: string) => LABELS[value] ?? value.replace(/_/g, " ").toLowerCase().replace(/^./, (c) => c.toUpperCase());
 
 export function ErrorNote({ message }: { message: string | null }) {
   return message ? <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{message}</p> : null;

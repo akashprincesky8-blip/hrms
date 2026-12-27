@@ -51,6 +51,15 @@ export const GST_RATES = [0, 5, 18, 40] as const;
 export const LEGACY_GST_RATES = [12, 28] as const;
 export const ALLOWED_GST_RATES: readonly number[] = [...GST_RATES, ...LEGACY_GST_RATES].sort((a, b) => a - b);
 
+/**
+ * Providers usually raise the invoice for a supply month after it ends (for
+ * November, an invoice dated in early December). A provider invoice may be
+ * dated in its supply month or up to this many days after the month's last
+ * day (see supplierInvoiceDateProblem in contractor-invoice.ts). A product
+ * setting, not a statutory figure: change it here if providers bill later.
+ */
+export const SUPPLIER_INVOICE_GRACE_DAYS = 45;
+
 /** GST state codes by state / union territory name (GSTN list). */
 const GST_STATE_CODES: Record<string, string> = {
   "jammu and kashmir": "01", "himachal pradesh": "02", "punjab": "03", "chandigarh": "04", "uttarakhand": "05",

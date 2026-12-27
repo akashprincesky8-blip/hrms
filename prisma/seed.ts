@@ -104,10 +104,10 @@ async function main() {
 
   // Locations (geo-fenced punch zones)
   const plant = await db.location.create({
-    data: { companyId: company.id, name: "Plant 1 — Gate A", address: "MIDC Bhosari Industrial Area, Pune", geoLat: 18.6346, geoLng: 73.8467, geoFenceRadiusM: 300 },
+    data: { companyId: company.id, name: "Plant 1 — Gate A", address: "MIDC Bhosari Industrial Area, Pune", state: "MH", geoLat: 18.6346, geoLng: 73.8467, geoFenceRadiusM: 300 },
   });
   const office = await db.location.create({
-    data: { companyId: company.id, name: "Head Office", address: "B-7, Business Park, Hinjewadi, Pune", geoLat: 18.5913, geoLng: 73.7389, geoFenceRadiusM: 150 },
+    data: { companyId: company.id, name: "Head Office", address: "B-7, Business Park, Hinjewadi, Pune", state: "MH", geoLat: 18.5913, geoLng: 73.7389, geoFenceRadiusM: 150 },
   });
 
   // Departments & designations
@@ -244,10 +244,11 @@ async function main() {
     employees.push({ id: emp.id, def });
   }
 
-  // Manager: Ravi Patel supervises production operators
+  // Manager: Ravi Patel supervises the production operators and the plant
+  // maintenance technician (so Vikram's requests reach a manager too).
   const supervisor = employees.find((e) => e.def.code === "NYP003")!;
   for (const e of employees) {
-    if (["NYP005", "NYP006", "NYP007", "NYP009", "NYP011"].includes(e.def.code)) {
+    if (["NYP004", "NYP005", "NYP006", "NYP007", "NYP009", "NYP011"].includes(e.def.code)) {
       await db.employee.update({ where: { id: e.id }, data: { managerId: supervisor.id } });
     }
   }
@@ -270,6 +271,11 @@ async function main() {
       employeeId: amit.id, leaveTypeId: leaveTypes["CL"], startDate: addDays(new Date(), 3), endDate: addDays(new Date(), 4),
       days: 2, reason: "Family function at hometown", status: "PENDING",
     },
+  });
+  // A pending request reserves its days, exactly as POST /api/leave does.
+  await db.leaveBalance.updateMany({
+    where: { employeeId: amit.id, leaveTypeId: leaveTypes["CL"], year: addDays(new Date(), 3).getUTCFullYear() },
+    data: { pending: { increment: 2 } },
   });
   await db.leaveRequest.create({
     data: {
@@ -422,12 +428,14 @@ async function main() {
   });
   await db.contractor.update({ where: { id: contractor.id }, data: { userId: providerUser.id } });
 
+  // Numbered like the app numbers reports (INC/<year>/<4 digits>, src/lib/safety.ts).
+  const incidentReportedAt = addDays(new Date(), -12);
   await db.safetyIncident.create({
     data: {
-      companyId: company.id, locationId: plant.id, employeeId: supervisor.id,
+      companyId: company.id, incidentNo: `INC/${incidentReportedAt.getUTCFullYear()}/0001`, locationId: plant.id, employeeId: supervisor.id,
       type: "NEAR_MISS", severity: "LOW", description: "Pallet near miss at loading bay — no injury",
       correctiveAction: "Floor markings repainted; fork-lift speed limiter set", status: "CLOSED",
-      reportedAt: addDays(new Date(), -12), closedAt: addDays(new Date(), -9),
+      reportedAt: incidentReportedAt, closedAt: addDays(new Date(), -9),
     },
   });
 

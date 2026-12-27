@@ -10,6 +10,7 @@ import { compensation } from "@/lib/payroll-inputs";
 import { paidSettlementTax, settlementTotals } from "@/lib/settlement-tax";
 import { TAX_SECTIONS } from "@/lib/statutory-rules";
 import { hiddenFromEmployee } from "@/lib/form16-visibility";
+import { loadOpeningBalances, type OpeningBalance } from "@/lib/tax-opening";
 
 /**
  * Helpers shared by the tax APIs (declarations, TDS register, Form 16).
@@ -86,6 +87,13 @@ export interface RegimeProjection {
   balance?: number;
 }
 
+/** "YYYY-MM" moved by n months. */
+function monthAfter(month: string, n: number) {
+  const [y, m] = month.split("-").map(Number);
+  const d = new Date(Date.UTC(y, m - 1 + n, 1));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+}
+
 type ProjectionEmployee = { id: string; baseSalary: Prisma.Decimal | number; dateOfJoining: Date; dateOfLeaving: Date | null };
 
 /**
@@ -120,13 +128,17 @@ async function monthlyGrossOf(client: TaxClient, employeeIds: string[], on: Date
  * Estimated salary for the year, for many employees with a fixed number of
  * queries: taxable gross already paid (completed or approved payroll, plus
  * paid full and final settlements of the year) plus the contracted monthly
- * gross for each month not yet paid from this month (or the joining month)
- * to March or the leaving month.
+ * gross for each month not yet paid, from the month after the last one paid
+ * or covered by the opening YTD (with neither, from last month: its payroll
+ * is usually run early in this one), never before the joining month, to March
+ * or the leaving month. So last month counts before its payroll is run. An
+ * opening YTD (src/lib/tax-opening.ts) adds what was paid before payroll ran
+ * here, and its months are not projected.
  */
 export async function projectedGrossBatch(client: TaxClient, companyId: string, employees: ProjectionEmployee[], fy: string, today: Date) {
   const { startMonth, endMonth } = fyRange(fy);
   const ids = employees.map((e) => e.id);
-  const [slips, monthly, settlements] = await Promise.all([
+  const [slips, monthly, settlements, openings] = await Promise.all([
     ids.length
       ? client.payslip.findMany({
           where: { employeeId: { in: ids }, payrollRun: { companyId, status: { in: [...TAX_RUN_STATUSES] }, month: { gte: startMonth, lte: endMonth } } },
@@ -136,6 +148,7 @@ export async function projectedGrossBatch(client: TaxClient, companyId: string, 
       : Promise.resolve([]),
     monthlyGrossOf(client, ids, today, new Map(employees.map((e) => [e.id, Number(e.baseSalary)]))),
     paidSettlementTax(client, companyId, ids, fy),
+    loadOpeningBalances(client, companyId, fy, ids),
   ]);
   const slipsOf = new Map<string, typeof slips>();
   for (const slip of slips) {
@@ -148,24 +161,32 @@ export async function projectedGrossBatch(client: TaxClient, companyId: string, 
     /** Employee PF and professional tax: deducted so far plus the latest payslip's amounts for each month still to pay. */
     projectedPf: number; projectedPt: number;
     settlement: ReturnType<typeof settlementTotals>;
+    /** Opening YTD entered by HR (already inside ytdGross, ytdTds and the PF / PT projection). */
+    opening: OpeningBalance | null;
   }>();
   for (const employee of employees) {
     const own = slipsOf.get(employee.id) ?? [];
     const paid = new Set(own.map((s) => s.payrollRun.month));
-    const from = [iso(today).slice(0, 7), iso(employee.dateOfJoining).slice(0, 7)].sort().at(-1)!;
+    // Left out when it overlaps payroll calculated here (as payroll's TDS does, loadRunTax).
+    const entered = openings.get(employee.id) ?? null;
+    const opening = entered && !own.some((s) => s.payrollRun.month <= entered.throughMonth) ? entered : null;
+    const thisMonth = iso(today).slice(0, 7);
+    const lastCovered = [own.at(-1)?.payrollRun.month, opening?.throughMonth].filter((m): m is string => !!m).sort().at(-1);
+    const start = [lastCovered ? monthAfter(lastCovered, 1) : monthAfter(thisMonth, -1), thisMonth].sort()[0];
+    const from = [start, iso(employee.dateOfJoining).slice(0, 7)].sort().at(-1)!;
     const until = employee.dateOfLeaving ? iso(employee.dateOfLeaving).slice(0, 7) : "9999-12";
-    const future = fyMonths(fy).filter((m) => !paid.has(m) && m >= from && m <= until);
+    const future = fyMonths(fy).filter((m) => !paid.has(m) && m >= from && m <= until && (!opening || m > opening.throughMonth));
     const settlement = settlementTotals(settlements.get(employee.id));
-    const ytdGross = own.reduce((sum, s) => sum + payslipTaxableGross(s), 0) + settlement.taxable;
-    const ytdTds = own.reduce((sum, s) => sum + payslipTds(s), 0) + settlement.tds;
+    const ytdGross = own.reduce((sum, s) => sum + payslipTaxableGross(s), 0) + settlement.taxable + (opening?.salary ?? 0);
+    const ytdTds = own.reduce((sum, s) => sum + payslipTds(s), 0) + settlement.tds + (opening?.tds ?? 0);
     const monthlyGross = monthly.get(employee.id) ?? Number(employee.baseSalary);
     const last = own.length ? payslipPfAndPt(own[own.length - 1]) : { pf: 0, pt: 0 };
-    const projectedPf = own.reduce((sum, s) => sum + payslipPfAndPt(s).pf, 0) + last.pf * future.length;
-    const projectedPt = own.reduce((sum, s) => sum + payslipPfAndPt(s).pt, 0) + last.pt * future.length;
+    const projectedPf = own.reduce((sum, s) => sum + payslipPfAndPt(s).pf, 0) + last.pf * future.length + (opening?.pf ?? 0);
+    const projectedPt = own.reduce((sum, s) => sum + payslipPfAndPt(s).pt, 0) + last.pt * future.length + (opening?.pt ?? 0);
     out.set(employee.id, {
       slips: own, ytdGross, ytdTds, futureMonths: future.length, monthlyGross, projectedPf, projectedPt,
       projectedAnnualGross: Math.round(ytdGross + future.length * monthlyGross),
-      settlement,
+      settlement, opening,
     });
   }
   return out;

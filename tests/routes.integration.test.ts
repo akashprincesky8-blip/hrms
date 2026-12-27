@@ -675,7 +675,6 @@ describe("database-backed route workflows", () => {
     expect((await review(true)).status).toBe(409);
     const run=await shared.db.payrollRun.create({data:{companyId:'c',month:'2025-06',status:'LOCKED',processedById:'u',approvedById:'u',approvedAt:new Date('2025-07-02'),paidAt:new Date('2025-07-03'),paymentReference:'NEFT-90'}});
     const slip=await shared.db.payslip.create({data:{payrollRunId:run.id,employeeId:'e',workedDays:1,paidDays:1,lopDays:0,grossEarnings:1600,totalDeductions:0,netPay:1600,componentsJson:{cost:{employerCost:150},lines:[{code:'BASIC',name:'Basic',type:'EARNING',amount:1600}]} as never}});
-    console.log('DBG',await shared.db.contractorWorker.count({where:{contractorId:provider.id}}),await shared.db.payslip.count({where:{employeeId:'e'}}),await shared.db.supplierInvoice.findFirstOrThrow({where:{id:row.id}}).then(r=>r.month.toISOString()));
     expect((await review(true)).status).toBe(200);
     const reconciliation=await shared.db.invoiceReconciliation.findFirstOrThrow({where:{invoiceId:row.id}});
     expect(reconciliation).toMatchObject({workerId:worker.id,payslipId:slip.id,employeeId:'e'});

@@ -24,7 +24,8 @@ import type {PermissionScope,Prisma} from '@prisma/client';
 const text=z.string().trim().min(1).max(250);
 const amount=z.number().positive().max(99999999).multipleOf(0.01);
 const action=z.discriminatedUnion('action',[
- z.object({action:z.literal('expense'),category:text,reason:text,amount,date:dateOnlySchema}),
+ // documentId: an optional receipt the claimant uploaded first (POST /api/documents).
+ z.object({action:z.literal('expense'),category:text,reason:text,amount,date:dateOnlySchema,documentId:z.string().trim().min(1).max(64).optional()}),
  z.object({action:z.literal('advance'),reason:text,amount}),
  z.object({action:z.literal('cash'),category:text,reason:text,amount,date:dateOnlySchema,voucher:text,direction:z.enum(['IN','OUT'])}),
  z.object({action:z.literal('review'),type:z.enum(['expense','advance','cash']),id:text,note:text,approve:z.boolean()}),
@@ -49,7 +50,7 @@ export const GET=handle(async()=>{
   db.salaryAdvance.findMany({where,include:{employee,dues:{select:{date:true,amount:true,settlement:{select:{paidAt:true}},run:{select:{paidAt:true}}},orderBy:{date:'asc'}}},orderBy:{createdAt:'desc'}}),
   admin?db.cashEntry.findMany({where:{companyId},orderBy:{date:'desc'}}):[],
  ]);
- const expenses=claims.map(c=>({id:c.id,type:'expense',category:c.category,reason:c.title,amount:c.amount,date:c.expenseDate,status:c.status,employee:c.employee,canReview:reviewer&&employeeId!==c.employeeId,canPay:payer&&employeeId!==c.employeeId,paidAt:c.paidAt,note:c.reviewNote}));
+ const expenses=claims.map(c=>({id:c.id,type:'expense',category:c.category,reason:c.title,amount:c.amount,date:c.expenseDate,status:c.status,employee:c.employee,canReview:reviewer&&employeeId!==c.employeeId,canPay:payer&&employeeId!==c.employeeId,paidAt:c.paidAt,note:c.reviewNote,receipt:c.receiptUrl}));
  const loans=advances.map(a=>({id:a.id,type:'advance',reason:a.reason,amount:a.amount,date:a.createdAt,status:a.status,employee:a.employee,canReview:reviewer&&employeeId!==a.employeeId,canPay:payer&&employeeId!==a.employeeId,paidAt:a.paidAt,note:a.note,...(reviewer||payer?{dues:a.dues,outstanding:a.dues.reduce((s,r)=>s+(r.run?.paidAt||r.settlement?.paidAt?0:Math.round(Number(r.amount)*100)),0)/100}:{})}));
  return Response.json({admin,review:reviewer,payments:payer,expenses,advances:loans,cash:cash.map(c=>({...c,type:'cash',reason:c.purpose,canReview:c.createdBy!==sub})),balance:cash.reduce((s,c)=>s+(c.status==='APPROVED'?Math.round(Number(c.amount)*100):0),0)/100});
 });
@@ -70,7 +71,14 @@ export const POST=handle(async req=>{
   if('date' in d && new Date(d.date)>dateOnlyInTimeZone(now,timezone))throw new ApiError(400,'Future transactions are not permitted');
   if(d.action==='expense'||d.action==='advance'){
    if(!employeeId)throw new ApiError(403,'Employee profile required');
-   id=d.action==='expense'?(await tx.expenseClaim.create({data:{employeeId,category:d.category,amount:d.amount,expenseDate:new Date(d.date),title:d.reason}})).id:
+   // A receipt must be the claimant's own upload in this company (the documents API then lets reviewers open it).
+   let receiptUrl:string|null=null;
+   if(d.action==='expense'&&d.documentId){
+    const receipt=await tx.document.findFirst({where:{id:d.documentId,companyId,ownerKind:'EMPLOYEE',employeeId,encrypted:{not:null}},select:{id:true}});
+    if(!receipt)throw new ApiError(400,'Attach the receipt again: the uploaded file was not found');
+    receiptUrl=`/api/documents?id=${receipt.id}`;
+   }
+   id=d.action==='expense'?(await tx.expenseClaim.create({data:{employeeId,category:d.category,amount:d.amount,expenseDate:new Date(d.date),title:d.reason,receiptUrl}})).id:
     (await tx.salaryAdvance.create({data:{employeeId,amount:d.amount,reason:d.reason}})).id;
    // Finance is reviewed by HR/administrators only; amounts stay out of alerts.
    await notifyRequestApprovers(tx,companyId,employeeId,{title:`${name} submitted ${d.action==='expense'?'an expense claim':'a salary advance request'}`,body:d.action==='expense'?d.category:null,link:'/finance',type:'APPROVAL'},{managers:false});

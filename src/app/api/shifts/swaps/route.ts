@@ -30,8 +30,10 @@ async function withShifts<T extends { fromShiftTypeId: string | null; toShiftTyp
 
 /**
  * My swap requests, requests waiting for me, and (ADMIN/HR) recent company swaps.
- * ?view=colleagues&date=YYYY-MM-DD: colleagues at my plant who could take a
- * swap that day, with their shift and mine (names and shifts only).
+ * ?view=colleagues&date=YYYY-MM-DD: colleagues at my plant and in my
+ * department who could take a swap that day, with their shift and mine
+ * (names and shifts only). None when my own day cannot be swapped (leave,
+ * week-off, holiday, no shift): `reason` says why.
  */
 export const GET = handle(async (req: Request) => {
   const session = await requireAuth();
@@ -54,18 +56,23 @@ async function colleagues(session: Session, dateParam: string | null) {
   const date = dateParam ? parseDateOnly(dateParam) : null;
   if (!date) return jsonError("Choose a date");
   const { settings } = await companyTodayFor(session.companyId);
-  const me = await db.employee.findFirst({ where: { id: session.employeeId, companyId: session.companyId }, select: { id: true, locationId: true, defaultShiftId: true } });
+  const me = await db.employee.findFirst({ where: { id: session.employeeId, companyId: session.companyId }, select: { id: true, locationId: true, departmentId: true, defaultShiftId: true } });
   if (!me) return jsonError("Employee not found", 404);
+  const mine = (await buildCalendar(session.companyId, [me], date, date, settings.weekOffDay)).get(me.id)?.[0];
+  const view = (day: CalendarDay | undefined) => (day ? { status: day.status, shift: day.shift ? { id: day.shift.id, code: day.shift.code, name: day.shift.name } : null } : null);
+  if (mine?.status !== "SHIFT") {
+    const reason = mine?.status === "LEAVE" ? "You are on approved leave that day" : mine?.status === "HOLIDAY" ? "That day is a holiday" : mine?.status === "WEEK_OFF" ? "That day is your week-off" : "You have no shift that day";
+    return Response.json({ me: view(mine), colleagues: [], reason });
+  }
   const people = await db.employee.findMany({
-    where: { companyId: session.companyId, locationId: me.locationId, status: { not: "EXITED" }, userId: { not: null }, id: { not: me.id } },
+    where: { companyId: session.companyId, locationId: me.locationId, departmentId: me.departmentId, status: { not: "EXITED" }, userId: { not: null }, id: { not: me.id } },
     select: { id: true, firstName: true, lastName: true, employeeCode: true, locationId: true, defaultShiftId: true },
     orderBy: { firstName: "asc" },
     take: 500,
   });
-  const calendar = await buildCalendar(session.companyId, [me, ...people], date, date, settings.weekOffDay);
-  const view = (day: CalendarDay | undefined) => (day ? { status: day.status, shift: day.shift ? { id: day.shift.id, code: day.shift.code, name: day.shift.name } : null } : null);
+  const calendar = await buildCalendar(session.companyId, people, date, date, settings.weekOffDay);
   return Response.json({
-    me: view(calendar.get(me.id)?.[0]),
+    me: view(mine),
     colleagues: people.map((p) => ({ id: p.id, firstName: p.firstName, lastName: p.lastName, employeeCode: p.employeeCode, day: view(calendar.get(p.id)?.[0]) })),
   });
 }
@@ -76,9 +83,9 @@ const createSchema = z.object({
   reason: z.string().trim().max(500).optional(),
 });
 
-const swapParty = { id: true, firstName: true, lastName: true, locationId: true, defaultShiftId: true, companyId: true, status: true, userId: true } as const;
+const swapParty = { id: true, firstName: true, lastName: true, locationId: true, departmentId: true, defaultShiftId: true, companyId: true, status: true, userId: true } as const;
 
-/** Ask a colleague at the same plant to trade shifts on a future date. */
+/** Ask a colleague at the same plant and department to trade shifts on a future date. */
 export const POST = handle(async (req: Request) => {
   const session = await requireAuth();
   if (!session.employeeId) return jsonError("Your login is not linked to an employee record", 403);
@@ -96,6 +103,7 @@ export const POST = handle(async (req: Request) => {
   ]);
   if (!requester || !target || target.status === "EXITED") return jsonError("Colleague not found", 404);
   if (requester.locationId !== target.locationId) return jsonError("You can only swap with a colleague at your plant", 409);
+  if (requester.departmentId !== target.departmentId) return jsonError("You can only swap with a colleague in your department", 409);
   if (!target.userId) return jsonError(`${personName(target)} has no login to accept the swap`, 409);
   const { mine, theirs } = await swappableDays(db, session.companyId, requester, target, date);
 

@@ -17,6 +17,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
         email: session.email,
         company: session.companyName || "Nypun HRMS",
         modules,
+        mustChangePassword: !!session.mustChangePassword,
       }}
     >
       {children}

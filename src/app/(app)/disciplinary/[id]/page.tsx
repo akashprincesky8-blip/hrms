@@ -300,6 +300,7 @@ function ActionDialog({ kind, detail, onClose, onDone }: { kind: DialogKind; det
               <Field label="Template">
                 <select className="input" value={form.templateId ?? ""} onChange={set("templateId")}>
                   <option value="">{templates.length ? "First active template" : "Built-in wording"}</option>
+                  {templates.length > 0 && <option value="builtin">Built-in wording</option>}
                   {templates.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
                 </select>
               </Field>
@@ -370,6 +371,7 @@ function ActionDialog({ kind, detail, onClose, onDone }: { kind: DialogKind; det
               <Field label="Template">
                 <select className="input" value={form.templateId ?? ""} onChange={set("templateId")}>
                   <option value="">First active template</option>
+                  <option value="builtin">Built-in wording</option>
                   {templates.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
                 </select>
               </Field>

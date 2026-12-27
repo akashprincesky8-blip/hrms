@@ -113,6 +113,12 @@ export const POST = handle(async (req: Request) => {
   if (existing) return jsonError("An overtime entry already exists for this date");
   const worked = await db.attendanceRecord.count({ where: { companyId: session.companyId, employeeId, date, checkOutAt: { not: null } } });
   if (worked) return jsonError("This day is already worked: its overtime comes from your punches. Ask for the extra time with an hour-extension request instead.", 409);
+  // A full day of approved leave has no shift to work overtime after.
+  const onLeave = await db.leaveRequest.findFirst({
+    where: { employeeId, employee: { companyId: session.companyId }, status: "APPROVED", isHalfDay: false, startDate: { lte: date }, endDate: { gte: date } },
+    select: { id: true },
+  });
+  if (onLeave) return jsonError("You are on approved leave on this date. Cancel the leave first to request overtime for it.", 409);
 
   const settings = await getCompanySettings(session.companyId);
   if (!settings.otRules.enabled) return jsonError("Overtime is disabled for this company");

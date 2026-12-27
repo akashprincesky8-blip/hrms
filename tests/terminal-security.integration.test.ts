@@ -21,7 +21,7 @@ const shared = vi.hoisted(() => ({
   employeeId: "admin-emp" as string | null,
 }));
 vi.mock("@/lib/db", () => ({ get db() { return shared.db; } }));
-vi.mock("next/headers", () => ({ cookies: async () => ({ get: () => undefined }) }));
+vi.mock("next/headers", () => ({ cookies: async () => ({ get: () => undefined }), headers: async () => new Headers({ "x-nypun-terminal": "1" }) }));
 vi.mock("@/lib/auth", async () => {
   const actual = await vi.importActual<typeof import("@/lib/auth")>("@/lib/auth");
   return {

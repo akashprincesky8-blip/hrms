@@ -49,13 +49,17 @@ export const GET = handle(async (req) => {
   }
 
   return Response.json({
-    interviews: rows.map((row) => ({
-      id: row.id, round: row.round, mode: row.mode, scheduledAt: row.scheduledAt, rating: row.rating, feedback: row.feedback, result: row.result,
-      interviewerUserId: row.interviewerUserId, interviewer: nameOf(row.interviewerUserId), mine: row.interviewerUserId === session.sub,
-      application: { id: row.application.id, candidateName: row.application.candidateName, stage: row.application.stage, opening: row.application.opening },
-      canFeedback: viewer.canManage || (row.interviewerUserId === session.sub && viewer.interview !== "NONE"),
-      canReschedule: viewer.canManage && row.result === "PENDING",
-    })),
+    interviews: rows.map((row) => {
+      // A hired or rejected candidate is out of the pipeline: feedback and rescheduling would be refused.
+      const closed = row.application.stage === "HIRED" || row.application.stage === "REJECTED";
+      return {
+        id: row.id, round: row.round, mode: row.mode, scheduledAt: row.scheduledAt, rating: row.rating, feedback: row.feedback, result: row.result,
+        interviewerUserId: row.interviewerUserId, interviewer: nameOf(row.interviewerUserId), mine: row.interviewerUserId === session.sub,
+        application: { id: row.application.id, candidateName: row.application.candidateName, stage: row.application.stage, opening: row.application.opening },
+        canFeedback: !closed && (viewer.canManage || (row.interviewerUserId === session.sub && viewer.interview !== "NONE")),
+        canReschedule: !closed && viewer.canManage && row.result === "PENDING",
+      };
+    }),
     interviewers,
     modes: INTERVIEW_MODES, results: INTERVIEW_RESULTS,
     viewer: { canManage: viewer.canManage, canInterview: viewer.interview !== "NONE" },

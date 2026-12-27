@@ -119,5 +119,7 @@ export const GET = handle(async () => {
     otMonthHours: Math.round(((otMonth._sum.actualMinutes ?? 0) / 60) * 10) / 10,
     trend, myToday, pendingLate, pendingApprovals: pendingLate + pendingRegularizations + pendingLeaves + pendingOt + pendingExtensions, teamScope: isAdmin ? "company" : isManager ? "team" : "self", plantLimited, timezone: settings.timezone,
     announcements, upcomingHoliday, notifications, role: session.role, name: session.name,
+    // Logins without an employee record (a tenant's first admin) have no own attendance.
+    hasEmployee: !!session.employeeId, company: session.companyName ?? null,
   });
 });

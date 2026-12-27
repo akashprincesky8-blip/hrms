@@ -3,11 +3,11 @@ import type { AuthenticationResponseJSON } from "@simplewebauthn/server";
 import type { PunchDevice } from "@prisma/client";
 import { db } from "@/lib/db";
 import { ApiError, handle, jsonError } from "@/lib/api";
-import { getCompanySettings, distanceMeters } from "@/lib/attendance";
+import { getCompanySettings, distanceMeters, resolveShift } from "@/lib/attendance";
 import { assertFreshCapture, identifyFace, resolveBiometricPolicy } from "@/lib/biometrics";
 import { kioskPunchState, NoOpenCheckInError, performCheckIn, performCheckOut } from "@/lib/punch";
-import { assertPunchSlipUsable, burnPunchSlip, issuePunchSlip } from "@/lib/presence";
-import { minutesSinceMidnight } from "@/lib/rules";
+import { assertPunchSlipUsable, burnPunchSlip, issuePunchSlip, markPunchDeviceSeen } from "@/lib/presence";
+import { inOvernightTail, minutesSinceMidnight, shiftWindow } from "@/lib/rules";
 import { addCalendarDays, dateOnlyInTimeZone, todayISO } from "@/lib/utils";
 import { authenticateKiosk, buddySecretValid, KIOSK_EMPLOYEE_LIMIT, KIOSK_ROSTER_LIMIT, signIdentity, verifyIdentity } from "@/lib/kiosk";
 import { guardLimit, readBodyOrNull, reportBurst, type BurstInfo } from "@/lib/kiosk-guard";
@@ -45,6 +45,8 @@ export const GET = handle(async (req: Request) => {
       where: { companyId: device.companyId, status: "ACTIVE", employee: { status: { in: ["ACTIVE", "ON_LEAVE"] } } },
     }),
     deviceFence(device),
+    // Opening /clock counts as the phone being seen (Attendance devices page).
+    markPunchDeviceSeen(device),
   ]);
   const employeesTruncated = fetched.length > KIOSK_EMPLOYEE_LIMIT;
   const employees = employeesTruncated ? fetched.slice(0, KIOSK_EMPLOYEE_LIMIT) : fetched;
@@ -141,6 +143,31 @@ function wrongPhone(fixed: "IN" | "OUT"): string {
     : "This phone only records check-out. Use the check-in phone to check in.";
 }
 
+/**
+ * An OUT-only phone scanned by someone with no check-in today: until the
+ * middle of their shift that is someone who has not checked in yet (wrong
+ * phone), not a lost check-in, when the same office has a check-in phone.
+ * Later in the day (or during last night's shift) it stays a missed-IN report.
+ */
+async function checkInPhoneFirst(device: PunchDevice, employeeId: string, timezone: string): Promise<boolean> {
+  if (device.direction !== "OUT") return false;
+  const inPhone = await db.punchDevice.findFirst({
+    where: { companyId: device.companyId, isActive: true, direction: { in: ["IN", "BOTH"] }, locationId: device.locationId, id: { not: device.id } },
+    select: { id: true },
+  });
+  if (!inPhone) return false;
+  const now = new Date();
+  const today = dateOnlyInTimeZone(now, timezone);
+  const minute = minutesSinceMidnight(now, timezone);
+  if (inOvernightTail(await resolveShift(device.companyId, employeeId, addCalendarDays(today, -1)), minute)) return false;
+  const shift = await resolveShift(device.companyId, employeeId, today);
+  if (!shift) return false;
+  const win = shiftWindow(shift.startTime, shift.endTime, shift.breakMinutes);
+  return minute < win.start + Math.round(win.scheduledMinutes / 2);
+}
+
+const CHECK_IN_FIRST = "No check-in today. Check in at the check-in phone first.";
+
 /** This employee's punch state right now, by the same rules as /api/punch/status. */
 async function serverPunchState(companyId: string, employeeId: string, timezone: string): Promise<{ moment: "IN" | "OUT"; checkedIn: boolean; checkedOut: boolean }> {
   const now = new Date();
@@ -206,6 +233,9 @@ export const POST = handle(async (req: Request) => {
         : `${name} is already checked in. Use the check-out phone to check out.`);
     }
     if (fixed === "OUT" && state.checkedIn && state.checkedOut) throw new ApiError(409, `${name} has already checked out today.`);
+    if (fixed === "OUT" && !state.checkedIn && await checkInPhoneFirst(device, employee.id, settings.timezone)) {
+      throw new ApiError(409, `${name}: ${CHECK_IN_FIRST}`);
+    }
     const moment = fixed ?? d.moment ?? state.moment;
     // Server-issued, single-use, 2-minute code: the punch below is refused
     // without it, so a replayed request or a copied device key alone cannot
@@ -325,6 +355,8 @@ export const POST = handle(async (req: Request) => {
     // low quality, a check-in too old to close, a geofence or payroll lock
     // error is returned to the kiosk as an error like any other.
     if (error instanceof NoOpenCheckInError && d.moment === "OUT") {
+      // Not yet checked in (before mid-shift, with a check-in phone here): no HR report.
+      if (await checkInPhoneFirst(device, employee.id, settings.timezone)) throw new ApiError(409, CHECK_IN_FIRST);
       // One report per code: a replayed request cannot flood HR.
       if (!(await burnPunchSlip(device.companyId, d.slip))) throw new ApiError(400, "This punch code was already used. Scan again.");
       await reportMissedCheckIn({ device, employee, actorUserId: actor.userId, timezone: settings.timezone, attemptedOutAt: new Date() });

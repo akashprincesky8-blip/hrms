@@ -151,11 +151,46 @@ export function lockStructures(tx: LockTx, companyId: string) {
   return lockKey(tx, `salary-structures:${companyId}`);
 }
 
+/** SalaryIncrement.sourceRef of a structure assignment waiting for the previous month's payroll. */
+export const STRUCTURE_ASSIGNMENT_REF = "structure-assignment";
+
+const monthKey = (date: Date) => `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`;
+
+/**
+ * Payroll reads the CURRENT structure and refuses a month that starts before
+ * EmployeeSalary.effectiveFrom (it cannot rebuild an older structure). So a
+ * structure change from `effectiveFrom` must wait while the month before it
+ * can still be calculated on the old structure: the employee was employed
+ * before that date, the month before has no calculated or approved run, and
+ * either the company has earlier payroll history or the employee's
+ * attendance is recorded in that month (it is going to be paid).
+ * Returns the month that must be calculated first, or null (move now).
+ */
+export async function structureChangeWaitsFor(tx: Pick<Tx, "payrollRun" | "attendanceRecord">, input: { companyId: string; employeeId: string; effectiveFrom: Date; dateOfJoining: Date }): Promise<string | null> {
+  const from = input.effectiveFrom;
+  if (from <= input.dateOfJoining) return null;
+  const prevStart = new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth() - 1, 1));
+  const prevMonth = monthKey(prevStart);
+  if (await tx.payrollRun.count({ where: { companyId: input.companyId, month: prevMonth, status: { in: ["COMPLETED", "LOCKED"] } } })) return null;
+  if (await tx.payrollRun.count({ where: { companyId: input.companyId, month: { lt: prevMonth } } })) return prevMonth;
+  const since = input.dateOfJoining > prevStart ? input.dateOfJoining : prevStart;
+  const worked = await tx.attendanceRecord.count({ where: { companyId: input.companyId, employeeId: input.employeeId, date: { gte: since, lt: from } } });
+  return worked ? prevMonth : null;
+}
+
 /**
  * Put an employee on a structure (first time or a change) from `effectiveFrom`,
  * optionally with a new basic. The date must be the joining date or the first
  * of a month, on or after joining, not after today (unless the employee joins
  * later and it is the joining date), and outside every processed payroll.
+ *
+ * When the month before `effectiveFrom` still has to be calculated on the old
+ * structure (structureChangeWaitsFor), the basic revision is written now but
+ * the structure change is scheduled like an approved increment (kind
+ * RESTRUCTURE, sourceRef STRUCTURE_ASSIGNMENT_REF): applyDueIncrements moves
+ * it once that month is calculated, or the payroll run of the effective
+ * month does. `scheduled` then describes it and `salary` is the unchanged
+ * current salary (null when the employee had none).
  */
 export async function assignStructure(tx: Tx, input: {
   companyId: string; employeeId: string; structureId: string; effectiveFrom: Date; basic?: number | null; actorUserId: string; reason?: string | null;
@@ -180,10 +215,44 @@ export async function assignStructure(tx: Tx, input: {
   const basicChanged = basic !== oldBasic;
   const before = employee.salary?.structureId ?? null;
   if (before === structure.id && !basicChanged) throw new ApiError(409, `This employee is already on ${structure.name} with that basic`);
+  const waitsFor = before !== structure.id
+    ? await structureChangeWaitsFor(tx, { companyId: input.companyId, employeeId: employee.id, effectiveFrom, dateOfJoining: joined })
+    : null;
+  if (waitsFor) {
+    const pending = await tx.salaryIncrement.findFirst({ where: { employeeId: employee.id, status: { in: ["PENDING", "APPROVED"] }, OR: [{ effectiveFrom }, { sourceRef: STRUCTURE_ASSIGNMENT_REF }] }, select: { effectiveFrom: true, sourceRef: true } });
+    if (pending) {
+      throw new ApiError(409, pending.sourceRef === STRUCTURE_ASSIGNMENT_REF
+        ? `A structure change from ${isoDay(pending.effectiveFrom)} is already scheduled for this employee; withdraw it under Payroll → Increments before assigning another`
+        : "This employee already has an increment pending or approved from that date; decide it first");
+    }
+  }
   if (basicChanged) await writeBasicRevision(tx, { employee, effectiveFrom, basic, actorUserId: input.actorUserId });
   // A first assignment or a structure change: payroll reads the structure from this date on.
   // A future joiner's basic is the one from their joining date.
   const asOf = effectiveFrom > today ? effectiveFrom : today;
+  if (waitsFor) {
+    // Basic in step today; the structure follows once `waitsFor` is calculated.
+    await syncCurrentSalary(tx, { employee, today: asOf });
+    const scheduled = await tx.salaryIncrement.create({
+      data: {
+        companyId: input.companyId, employeeId: employee.id, kind: "RESTRUCTURE", effectiveFrom, oldBasic, newBasic: basic,
+        percent: oldBasic > 0 && basicChanged ? round2(((basic - oldBasic) / oldBasic) * 100) : null,
+        oldStructureId: before, newStructureId: structure.id,
+        reason: input.reason?.trim() || `Structure assignment: ${structure.name}`,
+        sourceRef: STRUCTURE_ASSIGNMENT_REF, status: "APPROVED", requestedById: input.actorUserId,
+      },
+    }).catch((error: unknown) => {
+      if ((error as { code?: string }).code === "P2002") throw new ApiError(409, "This employee already has an increment pending or approved from that date; decide it first");
+      throw error;
+    });
+    await writeAudit({
+      companyId: input.companyId, userId: input.actorUserId, action: "SALARY_STRUCTURE_SCHEDULED", entity: "SalaryIncrement", entityId: scheduled.id,
+      meta: { employeeId: employee.id, fromStructureId: before, toStructureId: structure.id, effectiveFrom: isoDay(effectiveFrom), waitsFor,
+        basicBefore: oldBasic, basicAfter: basic, reason: input.reason ?? null },
+    }, tx);
+    const salary = await tx.employeeSalary.findUnique({ where: { employeeId: employee.id } });
+    return { salary, scheduled: { id: scheduled.id, effectiveFrom, waitsFor, structureName: structure.name } };
+  }
   await syncCurrentSalary(tx, before === structure.id ? { employee, today: asOf } : { employee, today: asOf, structureId: structure.id, structureFrom: effectiveFrom });
   const salary = await tx.employeeSalary.findUniqueOrThrow({ where: { employeeId: employee.id } });
   await writeAudit({
@@ -191,7 +260,7 @@ export async function assignStructure(tx: Tx, input: {
     meta: { employeeId: employee.id, fromStructureId: before, toStructureId: structure.id, effectiveFrom: isoDay(effectiveFrom),
       basicBefore: oldBasic, basicAfter: basic, reason: input.reason ?? null },
   }, tx);
-  return salary;
+  return { salary, scheduled: null };
 }
 
 /**

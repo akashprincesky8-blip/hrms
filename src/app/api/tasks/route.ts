@@ -5,6 +5,7 @@ import {ApiError,handle,jsonError,requireAuth} from '@/lib/api';
 import {todayISO} from '@/lib/utils';
 import {dateOnlySchema} from '@/lib/validation';
 import {getCompanySettings} from '@/lib/attendance';
+import {approvalPeople} from '@/lib/approvals';
 
 const text=z.string().trim().min(1).max(500);
 const change=z.discriminatedUnion('action',[
@@ -17,18 +18,23 @@ const change=z.discriminatedUnion('action',[
 ]);
 export const GET=handle(async()=>{
  const {companyId,sub,role}=await requireAuth(['ADMIN','HR']);
- const users=await db.user.findMany({where:{companyId,isActive:true,role:'HR'},select:{id:true,email:true}});
+ const hr=await db.user.findMany({where:{companyId,isActive:true,role:'HR'},select:{id:true,email:true}});
 
  const tasks=await db.hRTask.findMany({where:{companyId,...(role==='HR'?{assignedTo:sub}:{})},orderBy:{updatedAt:'desc'},include:{comments:{orderBy:{createdAt:'asc'}}}});
  
  const today=todayISO(new Date(),(await getCompanySettings(companyId)).timezone);
  const overdue=tasks.filter(t=>t.status!=='DONE'&&t.due<new Date(`${today}T00:00:00Z`)).length;
- return Response.json({users,tasks,admin:role==='ADMIN',sub,overdue});
+ // Show people by name (employee name, else email) rather than raw emails.
+ const named=await approvalPeople(companyId,[...hr.map(u=>u.id),...tasks.flatMap(t=>[t.assignedTo,t.createdBy,...t.comments.map(c=>c.author)])]);
+ const people=Object.fromEntries(Object.entries(named).map(([id,p])=>[id,p.name]));
+ const users=hr.map(u=>({id:u.id,email:u.email,name:people[u.id]??u.email}));
+ return Response.json({users,people,tasks,admin:role==='ADMIN',sub,overdue,today});
 });
 export const POST=handle(async req=>{
  const parsed=change.safeParse(await req.json().catch(()=>null));if(!parsed.success)return jsonError('Check task details and message');
  const d=parsed.data;
  const {companyId,sub,role}=await requireAuth(d.action==='comment'?['ADMIN','HR']:d.action==='submit'?['HR']:['ADMIN']);
+ if(d.action==='create'&&d.due<todayISO(new Date(),(await getCompanySettings(companyId)).timezone))return jsonError('Due date cannot be in the past');
  await db.$transaction(async tx=>{
  if(d.action==='remind'){
  const task=await tx.hRTask.findFirst({where:{companyId,id:d.id,status:{in:['OPEN','SUBMITTED']}}});

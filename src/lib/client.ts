@@ -50,10 +50,14 @@ export function expiredSessionRedirect(apiUrl: string, location: { pathname: str
 
 let redirecting = false;
 
+/** The shared terminal page marks its calls so the server uses the terminal sign-in (see getPunchSession). */
+const terminalHeader = (): Record<string, string> =>
+  typeof window !== "undefined" && under(window.location.pathname, "/attendance-app") ? { "x-nypun-terminal": "1" } : {};
+
 export async function api<T = unknown>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
-    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    headers: { "Content-Type": "application/json", ...terminalHeader(), ...(init?.headers ?? {}) },
   });
   if (!res.ok) {
     let message = "Request failed";

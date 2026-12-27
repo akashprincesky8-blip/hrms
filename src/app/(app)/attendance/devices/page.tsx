@@ -1,7 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { RefreshCw, Upload, Wifi, WifiOff } from "lucide-react";
+import Link from "next/link";
+import { RefreshCw, Settings, Upload, Wifi, WifiOff } from "lucide-react";
 import { api, post } from "@/lib/client";
 import { Badge, Card, EmptyState, Field, Spinner, StatCard } from "@/components/ui";
 import { currentMonth } from "@/lib/utils";
@@ -25,6 +26,8 @@ interface DeviceRow {
   location: string | null;
   status: Health;
   last24h: Record<string, number>;
+  /** Applied punches of the last 24 h by direction (check-ins / check-outs). */
+  recorded24h?: { IN: number; OUT: number };
 }
 
 interface LogRow {
@@ -51,7 +54,23 @@ interface ImportResult {
 }
 
 const MACHINE_TYPES = ["BIOMETRIC_MACHINE", "RFID_READER", "PIN_TERMINAL"];
-const TYPE_LABEL: Record<string, string> = { FACE_KIOSK: "Face kiosk", BIOMETRIC_MACHINE: "Biometric", RFID_READER: "RFID reader", PIN_TERMINAL: "PIN terminal" };
+const TYPE_LABEL: Record<string, string> = { FACE_KIOSK: "Face phone / kiosk", BIOMETRIC_MACHINE: "Biometric machine", RFID_READER: "RFID reader", PIN_TERMINAL: "PIN terminal" };
+const SETTINGS_DEVICES = "/settings?section=devices";
+
+function directionBadge(direction: string) {
+  if (direction === "IN") return <Badge tone="green">check-in only</Badge>;
+  if (direction === "OUT") return <Badge tone="red">check-out only</Badge>;
+  return <Badge tone="blue">in &amp; out</Badge>;
+}
+
+/** "4 in · 3 out", then anything that was not applied (duplicates, errors, …). */
+function last24hText(d: DeviceRow) {
+  const parts: string[] = [];
+  if (d.recorded24h && (d.recorded24h.IN || d.recorded24h.OUT)) parts.push(`${d.recorded24h.IN} in · ${d.recorded24h.OUT} out`);
+  else if (d.last24h.PROCESSED) parts.push(`${d.last24h.PROCESSED} applied`);
+  for (const [status, n] of Object.entries(d.last24h)) if (status !== "PROCESSED") parts.push(`${n} ${status.toLowerCase()}`);
+  return parts.join(", ") || "—";
+}
 const EXCEPTION_LABEL: Record<string, string> = {
   IN_WITHOUT_OUT: "IN without OUT",
   OUT_WITHOUT_IN: "OUT without IN",
@@ -83,6 +102,7 @@ export default function AttendanceDevicesPage() {
   const [rows, setRows] = useState<ExceptionRow[]>([]);
   const [summary, setSummary] = useState<Record<string, number>>({});
   const [unmatched, setUnmatched] = useState<Unmatched[]>([]);
+  const [truncated, setTruncated] = useState(false);
   const [month, setMonth] = useState(currentMonth());
   const [logDevice, setLogDevice] = useState("");
   const [logStatus, setLogStatus] = useState("");
@@ -107,8 +127,9 @@ export default function AttendanceDevicesPage() {
   }, [logDevice, logStatus]);
 
   const loadExceptions = useCallback(async () => {
-    const data = await api<{ rows: ExceptionRow[]; summary: Record<string, number>; unmatched: Unmatched[] }>(`/api/devices/exceptions?month=${month}`);
+    const data = await api<{ rows: ExceptionRow[]; summary: Record<string, number>; unmatched: Unmatched[]; truncated?: boolean }>(`/api/devices/exceptions?month=${month}`);
     setRows(data.rows);
+    setTruncated(!!data.truncated);
     setSummary(data.summary);
     setUnmatched(data.unmatched);
   }, [month]);
@@ -129,6 +150,8 @@ export default function AttendanceDevicesPage() {
   }, [loadAll]);
 
   const machines = useMemo(() => devices.filter((d) => MACHINE_TYPES.includes(d.deviceType)), [devices]);
+  // Machine-only tools (CSV import, unknown codes) stay hidden for a face-phone-only setup.
+  const showUnknownCodes = machines.length > 0 || unmatched.length > 0;
   const counts = useMemo(() => ({
     online: devices.filter((d) => d.status === "online").length,
     offline: devices.filter((d) => d.status === "offline").length,
@@ -162,11 +185,16 @@ export default function AttendanceDevicesPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold text-slate-800">Attendance devices</h1>
-          <p className="text-sm text-slate-500">Machines, kiosks, raw punch logs and missing-punch exceptions</p>
+          <p className="text-sm text-slate-500">Is every check-in / check-out phone working, and which punches need fixing before payroll</p>
         </div>
-        <button className="btn-secondary" onClick={() => void loadAll()} disabled={loading}>
-          <RefreshCw size={14} /> Refresh
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <Link className="btn-secondary" href={SETTINGS_DEVICES}>
+            <Settings size={14} /> Register or edit devices
+          </Link>
+          <button className="btn-secondary" onClick={() => void loadAll()} disabled={loading}>
+            <RefreshCw size={14} /> Refresh
+          </button>
+        </div>
       </div>
 
       {error && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
@@ -178,20 +206,28 @@ export default function AttendanceDevicesPage() {
         <StatCard label="Never connected" value={counts.never} tone="amber" />
       </div>
 
-      <Card title="Devices" subtitle="Offline = no heartbeat or punch for twice the heartbeat interval. Register and edit devices in Settings.">
+      <Card
+        title="Devices"
+        subtitle="Online = the device checked in within twice its heartbeat interval. A face phone stays online while /clock is open on it; it goes offline when the phone is off, /clock is closed or there is no internet."
+      >
         {devices.length === 0 ? (
-          <EmptyState title="No devices registered" hint="Register a kiosk or machine in Settings → Attendance devices." />
+          <div className="py-8 text-center">
+            <p className="text-sm font-medium text-slate-600">No devices registered</p>
+            <p className="mx-auto mt-1 max-w-lg text-xs text-slate-400">
+              Register one phone with direction &quot;IN only&quot; (check-in) and one with &quot;OUT only&quot; (check-out). Then open /clock on each phone and paste its device key.
+            </p>
+            <Link className="btn-primary mt-3 inline-flex" href={SETTINGS_DEVICES}>Register a device</Link>
+          </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full min-w-[760px]">
               <thead className="border-b border-slate-100">
                 <tr>
                   <th className="th">Device</th>
-                  <th className="th">Type / direction</th>
-                  <th className="th">Vendor / model</th>
+                  <th className="th">Records</th>
                   <th className="th">Location</th>
                   <th className="th">Status</th>
-                  <th className="th">Last heartbeat</th>
+                  <th className="th">Last seen</th>
                   <th className="th">Last 24 h</th>
                 </tr>
               </thead>
@@ -201,14 +237,13 @@ export default function AttendanceDevicesPage() {
                     <td className="td">
                       <p className="font-medium">{d.label}</p>
                       <p className="font-mono text-xs text-slate-400">{d.code}{d.serialNo ? ` · S/N ${d.serialNo}` : ""}</p>
+                      <p className="text-[11px] text-slate-400">
+                        {TYPE_LABEL[d.deviceType] ?? d.deviceType}
+                        {[d.vendor, d.model].filter(Boolean).length > 0 && ` · ${[d.vendor, d.model].filter(Boolean).join(" ")}`}
+                        {d.ipAddress && <span className="font-mono"> · {d.ipAddress}</span>}
+                      </p>
                     </td>
-                    <td className="td">
-                      {TYPE_LABEL[d.deviceType] ?? d.deviceType} <Badge tone="blue">{d.direction}</Badge>
-                    </td>
-                    <td className="td text-xs text-slate-500">
-                      {[d.vendor, d.model].filter(Boolean).join(" · ") || "—"}
-                      {d.ipAddress && <span className="block font-mono">{d.ipAddress}</span>}
-                    </td>
+                    <td className="td">{directionBadge(d.direction)}</td>
                     <td className="td text-xs">{d.location ?? "—"}</td>
                     <td className="td">
                       <span className="inline-flex items-center gap-1">
@@ -218,12 +253,13 @@ export default function AttendanceDevicesPage() {
                       <span className="block text-[11px] text-slate-400">every {d.heartbeatIntervalMin} min</span>
                     </td>
                     <td className="td text-xs text-slate-500">
-                      {when(d.lastHeartbeatAt)}
-                      <span className="block text-[11px] text-slate-400">last activity {when(d.lastActivityAt)}</span>
+                      {when(d.lastActivityAt)}
+                      {d.lastPunchAt && <span className="block text-[11px] text-slate-400">last punch {when(d.lastPunchAt)}</span>}
+                      {d.status === "never" && d.deviceType === "FACE_KIOSK" && (
+                        <span className="block text-[11px] text-amber-700">Open /clock on the phone and paste its key</span>
+                      )}
                     </td>
-                    <td className="td text-xs text-slate-500">
-                      {Object.keys(d.last24h).length === 0 ? "—" : Object.entries(d.last24h).map(([k, v]) => `${v} ${k.toLowerCase()}`).join(", ")}
-                    </td>
+                    <td className="td text-xs text-slate-500">{last24hText(d)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -232,10 +268,8 @@ export default function AttendanceDevicesPage() {
         )}
       </Card>
 
-      <Card title="Import a machine export (CSV)" subtitle="Columns: employee code, date-time, optional direction (IN/OUT). Times without an offset are company local time.">
-        {machines.length === 0 ? (
-          <EmptyState title="No attendance machine registered" hint="Set a device's type to biometric machine, RFID reader or PIN terminal first." />
-        ) : (
+      {machines.length > 0 && (
+        <Card title="Import a machine export (CSV)" subtitle="Columns: employee code, date-time, optional direction (IN/OUT). Times without an offset are company local time.">
           <div className="grid gap-3 md:grid-cols-[1fr_1fr_auto] md:items-end">
             <Field label="Device the file came from">
               <select className="input" value={importDevice} onChange={(e) => setImportDevice(e.target.value)}>
@@ -252,41 +286,42 @@ export default function AttendanceDevicesPage() {
               <Upload size={15} /> {importing ? "Importing…" : "Import"}
             </button>
           </div>
-        )}
-        {imported && (
-          <div className="mt-4 space-y-2 text-sm" aria-live="polite">
-            <p className="rounded-lg bg-emerald-50 px-3 py-2 text-emerald-800">
-              Batch <span className="font-mono">{imported.importBatch}</span>: {imported.summary.stored ?? 0} stored, {imported.summary.processed ?? 0} applied,{" "}
-              {imported.summary.duplicate ?? 0} duplicates, {imported.summary.unmatched ?? 0} unmatched, {imported.summary.error ?? 0} not applied,{" "}
-              {imported.summary.resent ?? 0} already imported, {imported.summary.invalid ?? 0} invalid lines.
-            </p>
-            {imported.errors.length > 0 && (
-              <ul className="max-h-40 overflow-y-auto rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700">
-                {imported.errors.map((e) => <li key={e.line}>Line {e.line}: {e.error}</li>)}
-              </ul>
-            )}
-            {imported.results.filter((r) => !r.resent).length > 0 && (
-              <ul className="max-h-40 overflow-y-auto rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-900">
-                {imported.results.filter((r) => !r.resent).map((r) => (
-                  <li key={`${r.line}-${r.punchedAt}`}>Line {r.line}: {r.employeeCode} — {r.status}{r.error ? `: ${r.error}` : ""}</li>
-                ))}
-              </ul>
-            )}
-          </div>
-        )}
-      </Card>
+          {imported && (
+            <div className="mt-4 space-y-2 text-sm" aria-live="polite">
+              <p className="rounded-lg bg-emerald-50 px-3 py-2 text-emerald-800">
+                Batch <span className="font-mono">{imported.importBatch}</span>: {imported.summary.stored ?? 0} stored, {imported.summary.processed ?? 0} applied,{" "}
+                {imported.summary.duplicate ?? 0} duplicates, {imported.summary.unmatched ?? 0} unmatched, {imported.summary.error ?? 0} not applied,{" "}
+                {imported.summary.resent ?? 0} already imported, {imported.summary.invalid ?? 0} invalid lines.
+              </p>
+              {imported.errors.length > 0 && (
+                <ul className="max-h-40 overflow-y-auto rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700">
+                  {imported.errors.map((e) => <li key={e.line}>Line {e.line}: {e.error}</li>)}
+                </ul>
+              )}
+              {imported.results.filter((r) => !r.resent).length > 0 && (
+                <ul className="max-h-40 overflow-y-auto rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                  {imported.results.filter((r) => !r.resent).map((r) => (
+                    <li key={`${r.line}-${r.punchedAt}`}>Line {r.line}: {r.employeeCode} — {r.status}{r.error ? `: ${r.error}` : ""}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </Card>
+      )}
 
       <Card
         title={`Punch exceptions — ${month}`}
-        subtitle="Missing and repeated punches to review before payroll"
+        subtitle="Check-ins with no check-out (forgot the OUT phone), check-outs with no check-in, and repeated scans. Fix them before payroll."
         action={<input type="month" aria-label="Exceptions month" className="input w-40" value={month} onChange={(e) => setMonth(e.target.value)} />}
       >
         <div className="mb-3 flex flex-wrap gap-2">
           {Object.entries(EXCEPTION_LABEL).map(([key, label]) => (
             <Badge key={key} tone={summary[key] ? "amber" : "slate"}>{label}: {summary[key] ?? 0}</Badge>
           ))}
-          <Badge tone={summary.UNMATCHED_CODES ? "red" : "slate"}>Unknown codes: {summary.UNMATCHED_CODES ?? 0}</Badge>
+          {showUnknownCodes && <Badge tone={summary.UNMATCHED_CODES ? "red" : "slate"}>Unknown codes: {summary.UNMATCHED_CODES ?? 0}</Badge>}
         </div>
+        {truncated && <p className="mb-2 text-xs text-amber-700">Showing the first {rows.length} exceptions; fix these and refresh to see the rest.</p>}
         {rows.length === 0 ? (
           <EmptyState title="No exceptions this month" />
         ) : (
@@ -320,43 +355,45 @@ export default function AttendanceDevicesPage() {
         )}
       </Card>
 
-      <Card title="Unknown employee codes" subtitle="Machine punches whose code matches no employee. Fix the code on the machine or in the employee record.">
-        {unmatched.length === 0 ? (
-          <EmptyState title="Every punched code matches an employee" />
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[520px]">
-              <thead className="border-b border-slate-100">
-                <tr>
-                  <th className="th">Code</th>
-                  <th className="th">Punches</th>
-                  <th className="th">First / last</th>
-                  <th className="th">Devices</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-50">
-                {unmatched.map((u) => (
-                  <tr key={u.employeeCode}>
-                    <td className="td font-mono">{u.employeeCode}</td>
-                    <td className="td">{u.count}</td>
-                    <td className="td text-xs text-slate-500">{when(u.firstAt)} → {when(u.lastAt)}</td>
-                    <td className="td text-xs">{u.devices.join(", ") || "—"}</td>
+      {showUnknownCodes && (
+        <Card title="Unknown employee codes" subtitle="Machine punches whose code matches no employee. Fix the code on the machine or in the employee record.">
+          {unmatched.length === 0 ? (
+            <EmptyState title="Every punched code matches an employee" />
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[520px]">
+                <thead className="border-b border-slate-100">
+                  <tr>
+                    <th className="th">Code</th>
+                    <th className="th">Punches</th>
+                    <th className="th">First / last</th>
+                    <th className="th">Devices</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </Card>
+                </thead>
+                <tbody className="divide-y divide-slate-50">
+                  {unmatched.map((u) => (
+                    <tr key={u.employeeCode}>
+                      <td className="td font-mono">{u.employeeCode}</td>
+                      <td className="td">{u.count}</td>
+                      <td className="td text-xs text-slate-500">{when(u.firstAt)} → {when(u.lastAt)}</td>
+                      <td className="td text-xs">{u.devices.join(", ") || "—"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Card>
+      )}
 
       <Card
         title="Recent punch logs"
-        subtitle="Raw punches as received. Logs are never edited or deleted."
+        subtitle="Every scan and punch as received, newest first. Logs are never edited or deleted."
         action={
           <div className="flex flex-wrap gap-2">
             <select aria-label="Filter by device" className="input w-40" value={logDevice} onChange={(e) => setLogDevice(e.target.value)}>
               <option value="">All devices</option>
-              {devices.map((d) => <option key={d.id} value={d.id}>{d.code}</option>)}
+              {devices.map((d) => <option key={d.id} value={d.id}>{d.label}</option>)}
             </select>
             <select aria-label="Filter by status" className="input w-36" value={logStatus} onChange={(e) => setLogStatus(e.target.value)}>
               {LOG_STATUSES.map((s) => <option key={s} value={s}>{s || "All statuses"}</option>)}
@@ -385,8 +422,8 @@ export default function AttendanceDevicesPage() {
                     <td className="td">
                       {l.employeeName ?? <span className="text-slate-400">unknown</span>} <span className="font-mono text-xs text-slate-400">{l.employeeCode ?? ""}</span>
                     </td>
-                    <td className="td">{l.direction}</td>
-                    <td className="td text-xs">{l.device?.code ?? "app"} · {l.source}{l.importBatch ? ` · ${l.importBatch}` : ""}</td>
+                    <td className="td">{l.direction === "IN" ? "Check-in" : l.direction === "OUT" ? "Check-out" : l.direction}</td>
+                    <td className="td text-xs">{l.device?.label ?? "employee app"} · {l.source}{l.importBatch ? ` · ${l.importBatch}` : ""}</td>
                     <td className="td">
                       <Badge tone={logTone(l.status)}>{l.status}</Badge>
                       {l.error && <span className="block text-[11px] text-red-600">{l.error}</span>}

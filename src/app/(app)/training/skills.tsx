@@ -5,7 +5,7 @@ import { Plus } from "lucide-react";
 import { api, del, patch, post } from "@/lib/client";
 import { Card, EmptyState, Field, Modal, Spinner } from "@/components/ui";
 import { fmtDate } from "@/lib/utils";
-import { Notice, Table, useSubmit, type Named } from "./shared";
+import { categoryLabel, Notice, Table, useSubmit, type Named } from "./shared";
 
 interface Skill { id: string; name: string; category: string; targetLevel: number; holders?: number; programs?: { id: string; title: string }[] }
 interface Cell { skillId: string; level: number | null; effective: number; expired: boolean; expiryAt: string | null; gap: number }
@@ -105,7 +105,7 @@ export function SkillsTab() {
             {master.skills.map((s) => (
               <tr key={s.id}>
                 <td className="td font-medium">{s.name}</td>
-                <td className="td text-xs">{s.category}</td>
+                <td className="td text-xs">{categoryLabel(s.category)}</td>
                 <td className="td">{s.targetLevel}</td>
                 <td className="td">{s.holders ?? 0}</td>
                 <td className="td text-xs">{s.programs?.map((p) => p.title).join(", ") || "—"}</td>
@@ -129,7 +129,7 @@ function SkillDialog({ skill, categories, onClose, onDone }: { skill: Skill | nu
     <Modal open onClose={onClose} title={skill ? `Edit ${skill.name}` : "New skill"}>
       <div className="space-y-3 text-sm">
         <Field label="Name"><input className="input" value={form.name} maxLength={120} onChange={(e) => setForm({ ...form, name: e.target.value })} /></Field>
-        <Field label="Category"><select className="input" value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })}>{categories.map((c) => <option key={c} value={c}>{c}</option>)}</select></Field>
+        <Field label="Category"><select className="input" value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })}>{categories.map((c) => <option key={c} value={c}>{categoryLabel(c)}</option>)}</select></Field>
         <Field label="Target level (1-5)" hint="Blank: the default target"><input type="number" min={1} max={5} className="input" value={form.targetLevel} onChange={(e) => setForm({ ...form, targetLevel: e.target.value })} /></Field>
         {errorView}
         <div className="flex justify-end gap-2">

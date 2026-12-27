@@ -191,13 +191,13 @@ describe("employee lifecycle", () => {
     expect(meta.changes.baseSalary).toEqual({ changed: true });
     expect(JSON.stringify(meta)).not.toMatch(/000011112222|999988887777|45678/);
 
-    const created = await create({ firstName: "Aud", email: "aud@example.test", employeeCode: "aud1", panNumber: "abcde1234z", bankAccount: "55556666", baseSalary: 30000 });
+    const created = await create({ firstName: "Aud", email: "aud@example.test", employeeCode: "aud1", panNumber: "abcde1234z", bankAccount: "555566667", baseSalary: 30000 });
     expect(created.status).toBe(201);
     const { employee } = await created.json();
     expect(employee.panNumber).toBe("ABCDE1234Z");
     const createdAudit = await shared.db.auditLog.findFirstOrThrow({ where: { entityId: employee.id, action: "EMPLOYEE_CREATED" } });
     expect(createdAudit.metaJson).toMatchObject({ employeeCode: "AUD1", name: "Aud Test", sensitiveFieldsSet: expect.arrayContaining(["panNumber", "bankAccount", "baseSalary"]) });
-    expect(JSON.stringify(createdAudit.metaJson)).not.toMatch(/ABCDE1234Z|55556666|30000/);
+    expect(JSON.stringify(createdAudit.metaJson)).not.toMatch(/ABCDE1234Z|555566667|30000/);
   });
 
   it("validates PAN, IFSC and UAN formats and refuses a PAN or account used by another current employee", async () => {
