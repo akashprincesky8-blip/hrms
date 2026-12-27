@@ -68,6 +68,9 @@ test.describe.serial("Invoices & Tally", () => {
   test("Tally tab shows connection status and pending sync", async ({ page }) => {
     await page.goto("/invoices");
     await page.getByRole("tab", { name: "Tally sync" }).click();
+    // Opening the tab never contacts Tally: the card says so until asked.
+    await expect(page.getByText(/not checked (yet|now)/i).first()).toBeVisible();
+    await page.getByRole("button", { name: /^(re-)?check connection$/i }).click();
     // localhost:9000 is not running in the sandbox → the status card shows the
     // reachability verdict (refused / no listener / resolved-but-closed…).
     await expect(page.getByText(/no listener|listening on|connection( to \S+)? failed|could not reach|resolve|not enabled/i).first()).toBeVisible();
